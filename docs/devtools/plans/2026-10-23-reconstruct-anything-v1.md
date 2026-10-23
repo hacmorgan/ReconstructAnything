@@ -19,7 +19,7 @@ geometry wheels); `mcp` (official Python SDK) for the server; `pydantic` for rec
 is chosen by Spike 3; SAM 2 as an optional extra (`[masking]`); `pytest`, `ruff`.
 
 **Hosts**: code is written in `~/src/personal/ReconstructAnything` (this machine) and pushed to a
-working copy on `enzo` at `~/src/ReconstructAnything` (git remote `enzo`, pushed with
+working copy on `enzo` at `~/src/personal/ReconstructAnything` (git remote `enzo`, pushed with
 `receive.denyCurrentBranch=updateInstead`). Deterministic tests run on either host; tests marked
 `engine` or `gpu` run only on enzo.
 
@@ -48,7 +48,7 @@ Phase 0.
 **Steps**: create package with `uv init --package`; add dev deps; configure ruff and pytest; add
 the enzo remote and set `receive.denyCurrentBranch=updateInstead` on enzo's working copy; commit.
 
-**Verify**: `uv run pytest -q && uv run ruff check . && scripts/sync-enzo.sh && ssh enzo 'cd ~/src/ReconstructAnything && uv run pytest -q'`
+**Verify**: `uv run pytest -q && uv run ruff check . && scripts/sync-enzo.sh && ssh enzo 'cd ~/src/personal/ReconstructAnything && uv run pytest -q'`
 
 **Acceptance Criteria**:
 - [ ] `uv run pytest` passes (zero tests collected is fine) on both hosts
@@ -143,7 +143,7 @@ on enzo without a display.
 fallback) on the Task 4 fixture mesh/points; render from a solved camera pose with its intrinsics;
 check the render overlays the source photo; time it.
 
-**Verify**: `ssh enzo 'cd ~/src/ReconstructAnything && uv run python scripts/spikes/render_headless.py --out /tmp/r.png'` writes a non-blank PNG over SSH (no display).
+**Verify**: `ssh enzo 'cd ~/src/personal/ReconstructAnything && uv run python scripts/spikes/render_headless.py --out /tmp/r.png'` writes a non-blank PNG over SSH (no display).
 
 **Acceptance Criteria**:
 - [ ] Renderer chosen and pinned in `pyproject.toml`
@@ -417,7 +417,7 @@ survive server restarts.
 
 **Steps**: TDD — write failing test → implement → verify → commit
 
-**Verify**: `uv run pytest tests/experiments/test_failures.py -x && ssh enzo 'cd ~/src/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/experiments/test_meshroom_runner.py -x'`
+**Verify**: `uv run pytest tests/experiments/test_failures.py -x && ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/experiments/test_meshroom_runner.py -x'`
 
 **Acceptance Criteria**:
 - [ ] Start returns immediately; wait-with-timeout returns progress, current node and a log excerpt
@@ -437,7 +437,7 @@ survive server restarts.
 
 **Steps**: write the test; run on enzo; record timings into the cost history.
 
-**Verify**: `ssh enzo 'cd ~/src/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/integration/test_sample_dataset.py -x'`
+**Verify**: `ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/integration/test_sample_dataset.py -x'`
 
 **Acceptance Criteria**:
 - [ ] Spec test 13 passes; a child experiment changing only dense parameters reuses S1
@@ -478,7 +478,7 @@ Frame.
 
 **Steps**: TDD — write failing test → implement → verify → commit
 
-**Verify**: `uv run pytest tests/evaluation/test_views.py -x && ssh enzo 'cd ~/src/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/evaluation/test_render.py -x'`
+**Verify**: `uv run pytest tests/evaluation/test_views.py -x && ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/evaluation/test_render.py -x'`
 
 **Acceptance Criteria**:
 - [ ] The view set (top, front, back, two sides, two obliques, low oblique) is identical across a Job's experiments
