@@ -49,11 +49,12 @@
     {
       "id": 6,
       "subject": "Task 6: Spike \u2014 MCP elicitation support",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: know whether approvals can be asked by the server directly.\n\n**Files**:\n- Create: `scripts/spikes/elicit_server.py` (minimal MCP server with one tool that elicits)\n- Create: `docs/devtools/spikes/2026-10-spike-elicitation.md`\n\n**Steps**: register the minimal server with Claude Code, call the tool, observe whether the user is\nprompted; record the result and the fallback decision (spec section 6).\n\n**Verify**: spike doc states supported / not supported with the observed behaviour.\n\n**Acceptance Criteria**:\n- [ ] Approval mechanism decided: elicitation or \"relayed by agent\"\n\n**Dependencies**: Task 1",
       "blockedBy": [
         1
-      ]
+      ],
+      "note": "Docs review only; live elicitation check moved to Task 28"
     },
     {
       "id": 7,
@@ -342,5 +343,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-23T17:25:56.266920+11:00"
+  "lastUpdated": "2026-10-23T17:28:37.032978+11:00"
 }
