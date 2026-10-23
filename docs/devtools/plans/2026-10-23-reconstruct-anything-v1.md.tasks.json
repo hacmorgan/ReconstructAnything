@@ -4,7 +4,7 @@
     {
       "id": 1,
       "subject": "Task 1: Project scaffold",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: an installable, testable, empty package on both hosts.\n\n**Files**:\n- Create: `pyproject.toml`, `README.md`, `.gitignore`, `src/reconstruct_anything/__init__.py`\n- Create: `tests/conftest.py` (registers `engine` and `gpu` markers; skips them unless\n  `RA_ENGINE_TESTS=1`)\n- Create: `scripts/sync-enzo.sh` (push to the `enzo` remote and run `uv sync` there)\n\n**Steps**: create package with `uv init --package`; add dev deps; configure ruff and pytest; add\nthe enzo remote and set `receive.denyCurrentBranch=updateInstead` on enzo's working copy; commit.\n\n**Verify**: `uv run pytest -q && uv run ruff check . && scripts/sync-enzo.sh && ssh enzo 'cd ~/src/personal/ReconstructAnything && uv run pytest -q'`\n\n**Acceptance Criteria**:\n- [ ] `uv run pytest` passes (zero tests collected is fine) on both hosts\n- [ ] engine/gpu-marked tests are skipped by default and run with `RA_ENGINE_TESTS=1`",
       "blockedBy": []
     },
@@ -342,5 +342,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-23T17:20:02.292774+11:00"
+  "lastUpdated": "2026-10-23T17:25:56.266920+11:00"
 }
