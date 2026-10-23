@@ -1,0 +1,346 @@
+{
+  "planPath": "docs/devtools/plans/2026-10-23-reconstruct-anything-v1.md",
+  "tasks": [
+    {
+      "id": 1,
+      "subject": "Task 1: Project scaffold",
+      "status": "pending",
+      "description": "**Goal**: an installable, testable, empty package on both hosts.\n\n**Files**:\n- Create: `pyproject.toml`, `README.md`, `.gitignore`, `src/reconstruct_anything/__init__.py`\n- Create: `tests/conftest.py` (registers `engine` and `gpu` markers; skips them unless\n  `RA_ENGINE_TESTS=1`)\n- Create: `scripts/sync-enzo.sh` (push to the `enzo` remote and run `uv sync` there)\n\n**Steps**: create package with `uv init --package`; add dev deps; configure ruff and pytest; add\nthe enzo remote and set `receive.denyCurrentBranch=updateInstead` on enzo's working copy; commit.\n\n**Verify**: `uv run pytest -q && uv run ruff check . && scripts/sync-enzo.sh && ssh enzo 'cd ~/src/ReconstructAnything && uv run pytest -q'`\n\n**Acceptance Criteria**:\n- [ ] `uv run pytest` passes (zero tests collected is fine) on both hosts\n- [ ] engine/gpu-marked tests are skipped by default and run with `RA_ENGINE_TESTS=1`",
+      "blockedBy": []
+    },
+    {
+      "id": 2,
+      "subject": "Task 2: Spike 0 \u2014 engine version on the GTX 980",
+      "status": "pending",
+      "description": "**Goal**: a pinned, working engine install on enzo with GPU depth maps, and a written finding.\n\n**Files**:\n- Create: `docs/devtools/spikes/2026-10-spike0-engine.md`\n- Create: `scripts/spikes/check_cuda_arch.sh` (lists GPU architectures in an install's CUDA libraries)\n\n**Steps**, in order, stopping at the first that works:\n1. Download the official prebuilt Meshroom Linux release into\n   `~/opt/meshroom-<version>` on enzo; check its bundled depth-map library includes `sm_52`; run\n   its photogrammetry pipeline on Meshroom's sample dataset (`alicevision/dataset_monstree`) through\n   DepthMap.\n2. Fallback: confirm `meshroom-bin` 2021.1 runs the same dataset through DepthMap headless.\n3. Last resort: record what a CUDA 12 container build would need, and stop for a decision.\n\nRecord: chosen version, install path, headless entry points, wall-clock per stage on the sample\ndataset, peak VRAM (via `nvidia-smi` sampling). Also record whether the stalled `yay -S meshroom`\nbuild should be cancelled (ask the user; do not cancel it unasked).\n\n**Verify**: the spike doc names a version that produced a non-empty depth-map folder on enzo, with\nthe command used.\n\n**Acceptance Criteria**:\n- [ ] One engine version pinned, with install path and headless commands documented\n- [ ] Sample-dataset stage timings and peak VRAM recorded (seed data for the Cost Model)\n\n**Dependencies**: Task 1",
+      "blockedBy": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "subject": "Task 3: Spike 1 \u2014 catalogue source",
+      "status": "pending",
+      "description": "**Goal**: a script that dumps the pinned engine's node catalogue to JSON.\n\n**Files**:\n- Create: `scripts/spikes/dump_catalogue.py`\n- Create: `docs/devtools/spikes/2026-10-spike1-catalogue.md`\n- Create: `tests/fixtures/catalogue/<version>.json` (the dump, committed as a fixture)\n\n**Steps**: try, in order: the pinned release's Python node descriptors; the matching Meshroom source\ntag's `meshroom/nodes/aliceVision/*.py` loaded with a stubbed `meshroom.core`; AliceVision CLI\n`--help` output. Dump node type, parameter name, type, default, range/choices, group (advanced or\nnot), description.\n\n**Verify**: `uv run python scripts/spikes/dump_catalogue.py --out /tmp/cat.json && python -c \"import json;d=json.load(open('/tmp/cat.json'));assert 'DepthMap' in d['nodes']\"` (on enzo)\n\n**Acceptance Criteria**:\n- [ ] Every node in the default photogrammetry pipeline is present with its parameters\n- [ ] The doc states which source worked and its known gaps\n\n**Dependencies**: Task 2",
+      "blockedBy": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "subject": "Task 4: Spike 2 \u2014 headless graph execution to a stage",
+      "status": "pending",
+      "description": "**Goal**: a generated graph that runs headless up to StructureFromMotion, with known output\nlocations and formats.\n\n**Files**:\n- Create: `scripts/spikes/run_to_sfm.py`\n- Create: `docs/devtools/spikes/2026-10-spike2-graph.md`\n- Create: `tests/fixtures/sample_sfm/` (small committed outputs: SfM in JSON form, sparse PLY,\n  camera poses \u2014 via a ConvertSfMFormat node if the engine writes Alembic by default)\n\n**Steps**: write a graph (`.mg`) programmatically, override two parameters, run it to SfM with the\npinned version's headless CLI, find each node's cache folder from its parameters, and confirm a\nsecond run with an unchanged upstream reuses the cache. Record how to: run to a given node, read\nprogress and logs, cancel, and detect node failure.\n\n**Verify**: the script, run twice on enzo, completes S1 and the second run reports cached nodes.\n\n**Acceptance Criteria**:\n- [ ] Generated graph runs to SfM headless; output paths are derivable without parsing logs\n- [ ] Cache reuse across runs confirmed; cancel and failure detection documented\n- [ ] Fixture SfM outputs committed for deterministic tests\n\n**Dependencies**: Tasks 2, 3",
+      "blockedBy": [
+        2,
+        3
+      ]
+    },
+    {
+      "id": 5,
+      "subject": "Task 5: Spike 3 \u2014 headless rendering on enzo",
+      "status": "pending",
+      "description": "**Goal**: a chosen renderer that produces PNGs of a point cloud and a mesh from given camera poses\non enzo without a display.\n\n**Files**:\n- Create: `scripts/spikes/render_headless.py`\n- Create: `docs/devtools/spikes/2026-10-spike3-render.md`\n\n**Steps**: try candidate renderers (EGL-backed offscreen rendering first, then a software\nfallback) on the Task 4 fixture mesh/points; render from a solved camera pose with its intrinsics;\ncheck the render overlays the source photo; time it.\n\n**Verify**: `ssh enzo 'cd ~/src/ReconstructAnything && uv run python scripts/spikes/render_headless.py --out /tmp/r.png'` writes a non-blank PNG over SSH (no display).\n\n**Acceptance Criteria**:\n- [ ] Renderer chosen and pinned in `pyproject.toml`\n- [ ] Render from a solved camera visibly aligns with its photo (overlay saved in the spike doc)\n\n**Dependencies**: Task 4 (fixture), Task 1",
+      "blockedBy": [
+        1,
+        4
+      ]
+    },
+    {
+      "id": 6,
+      "subject": "Task 6: Spike \u2014 MCP elicitation support",
+      "status": "pending",
+      "description": "**Goal**: know whether approvals can be asked by the server directly.\n\n**Files**:\n- Create: `scripts/spikes/elicit_server.py` (minimal MCP server with one tool that elicits)\n- Create: `docs/devtools/spikes/2026-10-spike-elicitation.md`\n\n**Steps**: register the minimal server with Claude Code, call the tool, observe whether the user is\nprompted; record the result and the fallback decision (spec section 6).\n\n**Verify**: spike doc states supported / not supported with the observed behaviour.\n\n**Acceptance Criteria**:\n- [ ] Approval mechanism decided: elicitation or \"relayed by agent\"\n\n**Dependencies**: Task 1",
+      "blockedBy": [
+        1
+      ]
+    },
+    {
+      "id": 7,
+      "subject": "Task 7: Gate \u2014 revise this plan against spike findings",
+      "status": "pending",
+      "description": "**Goal**: Phases 2\u20135 reflect the real engine version, catalogue format, graph mechanics and\nrenderer.\n\n**Files**:\n- Modify: `docs/devtools/plans/2026-10-23-reconstruct-anything-v1.md`\n- Modify: `docs/devtools/specs/2026-10-23-reconstruct-anything-design.md` (section 9/10 findings)\n\n**Steps**: update file lists, verify commands and acceptance criteria of Tasks 14\u201328 for what the\nspikes found; get user sign-off before continuing.\n\n**Verify**: user has approved the revised plan.\n\n**Acceptance Criteria**:\n- [ ] No engine-facing task still assumes an unverified mechanism\n\n**Dependencies**: Tasks 2\u20136",
+      "blockedBy": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "id": 8,
+      "subject": "Task 8: Job, Budget and Ledger",
+      "status": "pending",
+      "description": "**Goal**: create, persist, reopen and inspect a Job; every mutation lands in an append-only ledger.\n\n**Files**:\n- Create: `src/reconstruct_anything/job/job.py`, `job/budget.py`, `job/ledger.py`, `job/__init__.py`\n- Test: `tests/job/test_job.py`, `tests/job/test_budget.py`, `tests/job/test_ledger.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/job -x`\n\n**Acceptance Criteria**:\n- [ ] A Job created with prompt, data path, optional goals and budget reopens from disk identically\n- [ ] Ledger entries carry timestamp, actor (agent/user/server), action and stated reason; existing entries cannot be rewritten\n- [ ] Budget reports used/remaining for iterations, wall-clock, GPU-hours (hard) and tokens, images (advisory)\n- [ ] Ask-threshold and plateau length (default 3) are stored per Job\n- [ ] Approvals record their source: \"user (elicited)\" or \"relayed by agent\"\n\n**Dependencies**: Task 1",
+      "blockedBy": [
+        1
+      ]
+    },
+    {
+      "id": 9,
+      "subject": "Task 9: Storage policy and disk checks",
+      "status": "pending",
+      "description": "**Goal**: know free space and per-experiment usage, and refuse work that would breach the floor.\n\n**Files**:\n- Create: `src/reconstruct_anything/storage/policy.py`, `storage/usage.py`, `storage/__init__.py`\n- Test: `tests/storage/test_policy.py`, `tests/storage/test_usage.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/storage -x`\n\n**Acceptance Criteria**:\n- [ ] Policy loads hot root, archive root, free-space floor and optional per-Job quota from config, with enzo defaults\n- [ ] A disk check given an estimated size answers allowed / refused-with-reason against floor and quota\n- [ ] An unmounted archive root is reported as unavailable, never written into as a plain directory\n- [ ] Usage is reported per Job and per experiment\n\n**Dependencies**: Task 1",
+      "blockedBy": [
+        1
+      ]
+    },
+    {
+      "id": 10,
+      "subject": "Task 10: Image Set and Capture Inspector",
+      "status": "pending",
+      "description": "**Goal**: load a photo folder and produce Findings with severity, affected images and evidence.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/image_set.py`, `capture/inspector.py`, `capture/findings.py`, `capture/__init__.py`\n- Test: `tests/capture/test_image_set.py`, `tests/capture/test_inspector.py`\n- Create: `tests/fixtures/images/` (small synthetic JPEGs incl. one with EXIF focal of an ultra-wide, one blurred, one with a trailing motion-photo payload)\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_image_set.py tests/capture/test_inspector.py -x`\n\n**Acceptance Criteria**:\n- [ ] Per-image facts: EXIF focal length, lens identity, resolution, motion-photo flag, content hash\n- [ ] Findings for blur, exposure spread, lens/focal switches, near-duplicates and motion-photo payloads\n- [ ] Ultra-wide frames mixed into a main-camera set are flagged as a lens switch (spec test 6)\n- [ ] Inspector suggests a small set of images worth the agent's attention (contact sheet + outliers)\n\n**Dependencies**: Task 1",
+      "blockedBy": [
+        1
+      ]
+    },
+    {
+      "id": 11,
+      "subject": "Task 11: Curation and image sampling",
+      "status": "pending",
+      "description": "**Goal**: named image selections with normalised working copies, and budgeted image sampling for\nthe agent.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/curation.py`, `capture/sampling.py`\n- Test: `tests/capture/test_curation.py`, `tests/capture/test_sampling.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_curation.py tests/capture/test_sampling.py -x`\n\n**Acceptance Criteria**:\n- [ ] Source images are byte-identical after curation (spec test 5)\n- [ ] Working copies of motion photos open as plain JPEGs with EXIF preserved\n- [ ] Selections record included images and a reason for each exclusion; several coexist on a Job\n- [ ] Contact sheets are composited server-side at capped resolution and debit the Job's image budget\n\n**Dependencies**: Tasks 8, 10",
+      "blockedBy": [
+        8,
+        10
+      ]
+    },
+    {
+      "id": 12,
+      "subject": "Task 12: Scene Assessment record",
+      "status": "pending",
+      "description": "**Goal**: the agent's scene traits, confidence and doubts are stored and cite their evidence.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/scene_assessment.py`\n- Test: `tests/capture/test_scene_assessment.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_scene_assessment.py -x`\n\n**Acceptance Criteria**:\n- [ ] Traits come from a fixed vocabulary shared with the Recipe Library; unknown traits are rejected with the valid list\n- [ ] Each trait cites finding ids and/or image ids that exist on the Job\n- [ ] Assessments are versioned; the latest is current and earlier ones remain readable\n\n**Dependencies**: Tasks 8, 10",
+      "blockedBy": [
+        8,
+        10
+      ]
+    },
+    {
+      "id": 13,
+      "subject": "Task 13: Recipe Library",
+      "status": "pending",
+      "description": "**Goal**: versioned, data-defined recipes with traits, rationale, effects, conflicts and supported\nengine versions.\n\n**Files**:\n- Create: `src/reconstruct_anything/engine/recipes.py`, `engine/__init__.py`\n- Create: `src/reconstruct_anything/engine/recipes/thin-structures.yaml`, `reflective.yaml`, `textured-background.yaml`, `low-vram.yaml`, `draft.yaml`\n- Test: `tests/engine/test_recipes.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit. Starter recipe parameter names\nare filled in from the Task 3 catalogue fixture once available; until then tests use a fixture\nrecipe set.\n\n**Verify**: `uv run pytest tests/engine/test_recipes.py -x`\n\n**Acceptance Criteria**:\n- [ ] Each recipe declares targeted traits, parameter changes each with a reason, expected effect on time/VRAM/noise, conflicts, supported engine versions\n- [ ] Composing two conflicting recipes is rejected naming the conflict (spec test 2)\n- [ ] A recipe not supporting the pinned engine version is rejected\n- [ ] Every starter recipe validates against the pinned catalogue (once Task 3 lands)\n\n**Dependencies**: Task 1 (Task 3 for real parameter names)",
+      "blockedBy": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": 14,
+      "subject": "Task 14: Engine Catalogue",
+      "status": "pending",
+      "description": "**Goal**: load the pinned catalogue and validate / search parameters.\n\n**Files**:\n- Create: `src/reconstruct_anything/engine/catalogue.py`\n- Test: `tests/engine/test_catalogue.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/engine/test_catalogue.py -x`\n\n**Acceptance Criteria**:\n- [ ] Loads the Task 3 dump; reports engine version\n- [ ] An unknown or misspelt node/parameter is rejected with nearest valid names (spec test 1)\n- [ ] Values are checked against type and range/choices\n- [ ] Search by keyword returns nodes/parameters with defaults and descriptions\n\n**Dependencies**: Tasks 3, 7",
+      "blockedBy": [
+        3,
+        7
+      ]
+    },
+    {
+      "id": 15,
+      "subject": "Task 15: Pipeline Configuration",
+      "status": "pending",
+      "description": "**Goal**: compose base pipeline + recipes + overrides + selection + mask set + target stage into a\nvalidated, fingerprinted graph.\n\n**Files**:\n- Create: `src/reconstruct_anything/engine/pipeline_config.py`, `engine/stages.py`, `engine/graph_writer.py`\n- Test: `tests/engine/test_pipeline_config.py`, `tests/engine/test_graph_writer.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/engine/test_pipeline_config.py tests/engine/test_graph_writer.py -x`\n\n**Acceptance Criteria**:\n- [ ] Stages S1\u2013S4 map to engine nodes per the Task 4 findings\n- [ ] Changing a dense-only parameter invalidates only dense-and-later stages (spec test 3)\n- [ ] Identical configurations produce identical fingerprints (spec test 10)\n- [ ] The written graph matches the format proven in Task 4 and opens in the Meshroom GUI\n\n**Dependencies**: Tasks 13, 14",
+      "blockedBy": [
+        13,
+        14
+      ]
+    },
+    {
+      "id": 16,
+      "subject": "Task 16: Experiment model and hard rules",
+      "status": "pending",
+      "description": "**Goal**: experiments with hypothesis, lineage and state machine; the server's hard rules enforced.\n\n**Files**:\n- Create: `src/reconstruct_anything/experiments/experiment.py`, `experiments/rules.py`, `experiments/__init__.py`\n- Test: `tests/experiments/test_experiment.py`, `tests/experiments/test_rules.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/experiments/test_experiment.py tests/experiments/test_rules.py -x`\n\n**Acceptance Criteria**:\n- [ ] States and transitions match spec 4.2; invalid transitions are rejected\n- [ ] A run experiment's record is immutable\n- [ ] Over-budget start refused without a recorded approval; S3 refused without an evaluated S2 in its lineage unless an override reason is given (spec test 4)\n- [ ] Start refused when the disk estimate breaches the floor (spec test 11, first half)\n- [ ] Lineage tree lists hypothesis, status and headline metrics per experiment\n\n**Dependencies**: Tasks 8, 9, 15",
+      "blockedBy": [
+        8,
+        9,
+        15
+      ]
+    },
+    {
+      "id": 17,
+      "subject": "Task 17: Cost Model",
+      "status": "pending",
+      "description": "**Goal**: time, VRAM and disk estimates per stage with uncertainty, learning from history.\n\n**Files**:\n- Create: `src/reconstruct_anything/experiments/cost_model.py`\n- Create: `src/reconstruct_anything/experiments/cost_seed.json` (from Task 2 timings)\n- Test: `tests/experiments/test_cost_model.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/experiments/test_cost_model.py -x`\n\n**Acceptance Criteria**:\n- [ ] Estimates cover only stages a configuration invalidates\n- [ ] Uncertainty narrows as completed experiments are recorded\n- [ ] Disk estimate is produced alongside time and VRAM\n\n**Dependencies**: Tasks 2, 15",
+      "blockedBy": [
+        2,
+        15
+      ]
+    },
+    {
+      "id": 18,
+      "subject": "Task 18: Meshroom Runner and failure classification",
+      "status": "pending",
+      "description": "**Goal**: run a configuration to a stage asynchronously on enzo, report progress, classify failures,\nsurvive server restarts.\n\n**Files**:\n- Create: `src/reconstruct_anything/experiments/runner.py` (port), `experiments/meshroom_runner.py`, `experiments/failures.py`\n- Test: `tests/experiments/test_failures.py` (log fixtures), `tests/experiments/test_meshroom_runner.py` (`engine` marker)\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/experiments/test_failures.py -x && ssh enzo 'cd ~/src/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/experiments/test_meshroom_runner.py -x'`\n\n**Acceptance Criteria**:\n- [ ] Start returns immediately; wait-with-timeout returns progress, current node and a log excerpt\n- [ ] Failures classified: out of GPU memory, SfM not converged, too few cameras, empty dense cloud, out of disk, other \u2014 each with suggested remedies; never retried automatically\n- [ ] Free space is monitored during a run; reaching the floor cancels cleanly as out of disk (spec test 11)\n- [ ] A server killed mid-run reattaches to the run on Job reopen (spec test 9)\n- [ ] A forced OOM is classified with a remedy and not retried (spec test 14)\n\n**Dependencies**: Tasks 4, 16",
+      "blockedBy": [
+        4,
+        16
+      ]
+    },
+    {
+      "id": 19,
+      "subject": "Task 19: Engine integration on the sample dataset",
+      "status": "pending",
+      "description": "**Goal**: the sample dataset runs to S2 through the domain layer within the default budget.\n\n**Files**:\n- Test: `tests/integration/test_sample_dataset.py` (`engine` marker)\n\n**Steps**: write the test; run on enzo; record timings into the cost history.\n\n**Verify**: `ssh enzo 'cd ~/src/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/integration/test_sample_dataset.py -x'`\n\n**Acceptance Criteria**:\n- [ ] Spec test 13 passes; a child experiment changing only dense parameters reuses S1\n\n**Dependencies**: Tasks 17, 18",
+      "blockedBy": [
+        17,
+        18
+      ]
+    },
+    {
+      "id": 20,
+      "subject": "Task 20: Output readers and Metrics",
+      "status": "pending",
+      "description": "**Goal**: stage metrics computed from engine outputs, with deltas from a parent.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/outputs.py`, `evaluation/metrics.py`, `evaluation/__init__.py`\n- Test: `tests/evaluation/test_metrics.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_metrics.py -x`\n\n**Acceptance Criteria**:\n- [ ] S1, S2/S3 and S4 metrics per spec 5.2 computed from fixtures\n- [ ] On-object share computed when an Object Frame or Mask Set exists, reported absent otherwise\n- [ ] Deltas from a parent experiment are reported\n\n**Dependencies**: Tasks 4, 7",
+      "blockedBy": [
+        4,
+        7
+      ]
+    },
+    {
+      "id": 21,
+      "subject": "Task 21: Renderer and fixed views",
+      "status": "pending",
+      "description": "**Goal**: contact sheets of point cloud and mesh from the fixed viewpoint set, framed on the Object\nFrame.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/render.py`, `evaluation/views.py`\n- Test: `tests/evaluation/test_views.py`, `tests/evaluation/test_render.py` (`gpu` marker if the renderer needs it)\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_views.py -x && ssh enzo 'cd ~/src/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/evaluation/test_render.py -x'`\n\n**Acceptance Criteria**:\n- [ ] The view set (top, front, back, two sides, two obliques, low oblique) is identical across a Job's experiments\n- [ ] A contact sheet is one composited image at capped resolution and debits the image budget\n- [ ] Renders from a solved camera's pose and intrinsics are supported (used by reprojection)\n\n**Dependencies**: Tasks 5, 11",
+      "blockedBy": [
+        5,
+        11
+      ]
+    },
+    {
+      "id": 22,
+      "subject": "Task 22: Object Frame",
+      "status": "pending",
+      "description": "**Goal**: derive, adjust and accept the Object Frame from the sparse reconstruction (spec 3.5.1).\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/object_frame.py`\n- Test: `tests/evaluation/test_object_frame.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_object_frame.py -x`\n\n**Acceptance Criteria**:\n- [ ] Centre from optical-axis convergence; floor plane fitted; object cluster boxed and oriented to the floor normal\n- [ ] With leg points the box reaches the floor; with them removed it stops short and reports it (spec test 7)\n- [ ] Adjustments in object-relative terms (extend/shrink a face by a fraction) produce a new frame version\n- [ ] Proposal returns one annotated top+side render sheet\n\n**Dependencies**: Tasks 20, 21",
+      "blockedBy": [
+        20,
+        21
+      ]
+    },
+    {
+      "id": 23,
+      "subject": "Task 23: Masking",
+      "status": "pending",
+      "description": "**Goal**: mask sets seeded from the Object Frame, with optional segmenter refinement that cannot\ndrop reconstructed parts.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/masking.py`, `capture/segmenter.py` (optional SAM 2 adapter, `[masking]` extra)\n- Test: `tests/capture/test_masking.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_masking.py -x`\n\n**Acceptance Criteria**:\n- [ ] Projecting the Object Frame into each solved camera yields a coarse mask per image\n- [ ] A refined mask is the union of the segmenter's mask and the dilated projection of the object's points\n- [ ] The segmenter never runs on the GPU while an engine run is active\n- [ ] Mask sets record provenance and coverage; a composited overlay spot-check is available\n\n**Dependencies**: Task 22",
+      "blockedBy": [
+        22
+      ]
+    },
+    {
+      "id": 24,
+      "subject": "Task 24: Reprojection",
+      "status": "pending",
+      "description": "**Goal**: per-camera comparison of the model against the photos, with a sampled composite for the\nagent.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/reprojection.py`\n- Test: `tests/evaluation/test_reprojection.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_reprojection.py -x`\n\n**Acceptance Criteria**:\n- [ ] With masks: silhouette agreement and \"present in photo, missing in model\" score per camera\n- [ ] Removing part of a fixture mesh raises the missing score only for cameras that see it (spec test 8)\n- [ ] Default sample is 4 spread cameras plus the 2 worst, composited into one image with missing regions highlighted\n- [ ] Without masks, overlays only, and the evidence says so\n\n**Dependencies**: Tasks 21, 23",
+      "blockedBy": [
+        21,
+        23
+      ]
+    },
+    {
+      "id": 25,
+      "subject": "Task 25: Evidence, comparison and goals",
+      "status": "pending",
+      "description": "**Goal**: one Evidence bundle per experiment, diffs between experiments, and goal verdicts.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/evidence.py`, `evaluation/goals.py`\n- Test: `tests/evaluation/test_evidence.py`, `tests/evaluation/test_goals.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_evidence.py tests/evaluation/test_goals.py -x`\n\n**Acceptance Criteria**:\n- [ ] Tier 1 (numbers) by default; tier 2/3 only on request\n- [ ] Every bundle records what was sampled and why\n- [ ] Comparing two experiments gives metric deltas and same-view render pairs\n- [ ] Goals: presence and completeness verdicts with evidence references; dimensional goals evaluate to cannot-evaluate\n\n**Dependencies**: Tasks 20, 21, 24",
+      "blockedBy": [
+        20,
+        21,
+        24
+      ]
+    },
+    {
+      "id": 26,
+      "subject": "Task 26: Pruning and archiving",
+      "status": "pending",
+      "description": "**Goal**: retention classes, safe pruning with reference counting, auto-prune at Job end, archive\nto the NTFS disk, and a CLI.\n\n**Files**:\n- Create: `src/reconstruct_anything/storage/prune.py`, `storage/archive.py`, `src/reconstruct_anything/cli.py`\n- Modify: `pyproject.toml` (console script `reconstruct-anything`)\n- Test: `tests/storage/test_prune.py`, `tests/storage/test_archive.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/storage -x && uv run reconstruct-anything prune --dry-run --job tests/fixtures/job_with_experiments`\n\n**Acceptance Criteria**:\n- [ ] Ending a Job prunes failed and superseded experiments to evidence-only; best and pinned are kept (spec test 12)\n- [ ] No cache entry used by a kept, queued or running experiment is deleted\n- [ ] Pruned experiments are marked pruned and re-run from their record\n- [ ] Dry run lists items and sizes; deletion outside auto-prune happens only on request\n- [ ] Archiving is deferred when the archive root is unavailable\n\n**Dependencies**: Tasks 9, 16",
+      "blockedBy": [
+        9,
+        16
+      ]
+    },
+    {
+      "id": 27,
+      "subject": "Task 27: MCP server \u2014 Job, Capture, Engine, Storage tools",
+      "status": "pending",
+      "description": "**Goal**: an MCP server exposing those tool groups and the read-only resources.\n\n**Files**:\n- Create: `src/reconstruct_anything/mcp/server.py`, `mcp/tools_job.py`, `mcp/tools_capture.py`, `mcp/tools_engine.py`, `mcp/tools_storage.py`, `mcp/__init__.py`\n- Test: `tests/mcp/test_tools_job.py`, `tests/mcp/test_tools_capture.py`, `tests/mcp/test_tools_engine.py`, `tests/mcp/test_tools_storage.py`\n\n**Steps**: TDD \u2014 write failing test (in-process MCP client) \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/mcp -x`\n\n**Acceptance Criteria**:\n- [ ] Tools per spec 6 for these groups; every mutation writes a ledger entry with the stated reason\n- [ ] Image-returning tools report image budget used and remaining\n- [ ] Errors name the problem and valid alternatives\n- [ ] Recipes, ledger and report are exposed as resources\n\n**Dependencies**: Tasks 8\u201315, 26",
+      "blockedBy": [
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        26
+      ]
+    },
+    {
+      "id": 28,
+      "subject": "Task 28: MCP server \u2014 Experimentation, Evaluation, approvals",
+      "status": "pending",
+      "description": "**Goal**: the remaining tool groups, including approvals per the Task 6 decision.\n\n**Files**:\n- Create: `src/reconstruct_anything/mcp/tools_experiments.py`, `mcp/tools_evaluation.py`, `mcp/approvals.py`\n- Test: `tests/mcp/test_tools_experiments.py`, `tests/mcp/test_tools_evaluation.py`, `tests/mcp/test_approvals.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/mcp -x`\n\n**Acceptance Criteria**:\n- [ ] Propose never runs; start enforces hard rules and returns immediately; wait has a timeout\n- [ ] Object-frame propose/adjust/accept, evidence, reprojection, render view, compare, goals all available\n- [ ] Approvals are elicited from the user where supported, otherwise recorded as \"relayed by agent\"\n\n**Dependencies**: Tasks 16\u201325, 27",
+      "blockedBy": [
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        27
+      ]
+    },
+    {
+      "id": 29,
+      "subject": "Task 29: Playbook prompt and Report",
+      "status": "pending",
+      "description": "**Goal**: the `reconstruct` MCP prompt encoding the agent's operating rules, and the Markdown\nreport writer.\n\n**Files**:\n- Create: `src/reconstruct_anything/mcp/playbook.md`, `mcp/prompts.py`, `src/reconstruct_anything/report.py`\n- Test: `tests/test_report.py`, `tests/mcp/test_prompts.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/test_report.py tests/mcp/test_prompts.py -x`\n\n**Acceptance Criteria**:\n- [ ] Playbook covers evidence tiers, when to ask (spec 4.3), hypotheses, stopping (spec 4.4) and the token/image budgets\n- [ ] Report contains best experiment and artefacts, lineage narrative, approvals, capture advice and open issues\n- [ ] Ending a Job writes the report and triggers auto-prune\n\n**Dependencies**: Tasks 26, 28",
+      "blockedBy": [
+        26,
+        28
+      ]
+    },
+    {
+      "id": 30,
+      "subject": "Task 30: End-to-end runs (user-judged)",
+      "status": "pending",
+      "description": "**Goal**: v1 success criteria checked on real captures.\n\n**Files**:\n- Create: `docs/devtools/e2e/xylophone.md`, `docs/devtools/e2e/easy-capture.md` (run notes)\n- Create: `.mcp.json` example for Claude Code on enzo in `README.md`\n\n**Steps**: register the server with Claude Code on enzo; run the xylophone Job and an easy-capture\nJob; record the agent's decisions, cost and outcome; the user judges.\n\n**Verify**: user sign-off on both run notes.\n\n**Acceptance Criteria**:\n- [ ] Spec test 15 (xylophone) and spec test 16 (easy capture, no questions asked) judged passed by the user\n- [ ] Recipes and playbook adjusted from what the runs taught, with tests updated\n\n**Dependencies**: Task 29",
+      "blockedBy": [
+        29
+      ]
+    },
+    {
+      "id": 31,
+      "subject": "Task 31: Coverage",
+      "status": "pending",
+      "description": "**Goal**: deterministic code is well covered and gaps are deliberate.\n\n**Files**:\n- Modify: `pyproject.toml` (coverage config, excluding spike scripts)\n- Test: additions where gaps are found\n\n**Steps**: run coverage; add tests for uncovered common paths; document deliberate exclusions\n(engine/gpu-only paths).\n\n**Verify**: `uv run pytest --cov=reconstruct_anything --cov-report=term-missing --cov-fail-under=85`\n\n**Acceptance Criteria**:\n- [ ] \u226585% line coverage on deterministic modules\n- [ ] Exclusions listed in `pyproject.toml` with a reason each\n\n**Dependencies**: Tasks 8\u201329",
+      "blockedBy": [
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ]
+    }
+  ],
+  "lastUpdated": "2026-10-23T17:20:02.292774+11:00"
+}
