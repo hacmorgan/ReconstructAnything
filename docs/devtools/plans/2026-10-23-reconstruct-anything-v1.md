@@ -15,8 +15,12 @@ execution behind a Runner port.
 
 **Tech stack**: Python 3.12 managed by `uv` (enzo's system Python is 3.14, too new for some
 geometry wheels); `mcp` (official Python SDK) for the server; `pydantic` for records; `numpy`,
-`scipy`, `Pillow`, `opencv-python-headless` for inspection and geometry; the mesh/point renderer
-is chosen by Spike 3; SAM 2 as an optional extra (`[masking]`); `pytest`, `ruff`.
+`scipy`, `Pillow`, `opencv-python-headless` for inspection and geometry; `moderngl` 5.13 on a
+standalone EGL context for rendering (Spike 3); segmenter chosen in Task 23; `pytest`, `ruff`.
+
+**Engine (Spike 0)**: Meshroom 2025.1.0 (AliceVision 3.3.0) at `~/opt/meshroom-2025.1.0` on enzo,
+run with `meshroom_compute`; the matching Meshroom source tag at `~/opt/meshroom-src-2025.1.0` is
+imported (with small Python 3.12 shims) to resolve node cache folders. Both paths are config.
 
 **Hosts**: code is written in `~/src/personal/ReconstructAnything` (this machine) and pushed to a
 working copy on `enzo` at `~/src/personal/ReconstructAnything` (git remote `enzo`, pushed with
@@ -32,6 +36,25 @@ engine-facing task starts. Phase 1 tasks that do not depend on the spikes may ru
 Phase 0.
 
 ---
+
+## Revisions after Phase 0 (Task 7 gate, 2026-10-23)
+
+Findings are in `docs/devtools/spikes/`. What changed in this plan:
+
+- **Engine pinned**: Meshroom 2025.1.0; catalogue fixture `tests/fixtures/catalogue/2025.1.0.json`
+  (103 nodes). Never use `meshroom_batch --cache` (ignored; falls back to `/tmp/MeshroomCache`).
+- **Graphs** (Task 15): template-style `.mg` written from the catalogue; node cache folders
+  resolved with the source-tag graph code in one isolated module; image paths are part of every
+  uid, so a Job's working images live at fixed paths.
+- **Runner** (Task 18): cancel and stale-status handling spelled out from Spike 2 — signalling
+  `meshroom_compute` alone orphans the AliceVision child and blocks the next run.
+- **Rendering** (Tasks 21, 22, 24): moderngl + EGL, camera convention from Spike 3; Meshroom's
+  OBJ meshes are in a frame flipped to `(x, -y, -z)` relative to the SfM frame.
+- **Fixtures**: SfM is not bit-reproducible, so deterministic tests use committed fixtures only. A
+  mesh fixture with matching cameras (Task 20) and a synthetic object-on-floor scene (Task 22)
+  are added, since the sample dataset is a tree trunk, not an object on a floor.
+- **Masking** (Task 23): evaluate the release's bundled image-segmentation nodes before adding SAM 2.
+- **Approvals** (Task 28): elicitation supported by Claude Code; live check added.
 
 ## Phase 0 — scaffold and spikes
 
@@ -316,7 +339,9 @@ recipe set.
 - [ ] Each recipe declares targeted traits, parameter changes each with a reason, expected effect on time/VRAM/noise, conflicts, supported engine versions
 - [ ] Composing two conflicting recipes is rejected naming the conflict (spec test 2)
 - [ ] A recipe not supporting the pinned engine version is rejected
-- [ ] Every starter recipe validates against the pinned catalogue (once Task 3 lands)
+- [ ] Every starter recipe validates against `tests/fixtures/catalogue/2025.1.0.json`, using exact
+      catalogue paths (e.g. `DepthMap.sgm.sgmWSH`, `DepthMapFilter.minNumOfConsistentCams`,
+      `DepthMap.tiling.tileBufferWidth`) — no names from memory or forum advice
 
 **Dependencies**: Task 1 (Task 3 for real parameter names)
 
@@ -351,17 +376,26 @@ validated, fingerprinted graph.
 
 **Files**:
 - Create: `src/reconstruct_anything/engine/pipeline_config.py`, `engine/stages.py`, `engine/graph_writer.py`
-- Test: `tests/engine/test_pipeline_config.py`, `tests/engine/test_graph_writer.py`
+- Create: `src/reconstruct_anything/engine/meshroom_api.py` (the only module that imports Meshroom's
+  source-tag code: shims, graph load, uid / cache-folder resolution; promoted from
+  `scripts/spikes/run_to_sfm.py`)
+- Test: `tests/engine/test_pipeline_config.py`, `tests/engine/test_graph_writer.py`,
+  `tests/engine/test_meshroom_api.py` (`engine` marker: needs the source tag on enzo)
 
 **Steps**: TDD — write failing test → implement → verify → commit
 
-**Verify**: `uv run pytest tests/engine/test_pipeline_config.py tests/engine/test_graph_writer.py -x`
+**Verify**: `uv run pytest tests/engine/test_pipeline_config.py tests/engine/test_graph_writer.py -x && ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/engine/test_meshroom_api.py -x'`
 
 **Acceptance Criteria**:
 - [ ] Stages S1–S4 map to engine nodes per the Task 4 findings
 - [ ] Changing a dense-only parameter invalidates only dense-and-later stages (spec test 3)
 - [ ] Identical configurations produce identical fingerprints (spec test 10)
-- [ ] The written graph matches the format proven in Task 4 and opens in the Meshroom GUI
+- [ ] The written graph is template-style (`header.template: true`, pinned `nodesVersions`,
+      complete groups), contains only the nodes the target stage needs plus ConvertSfMFormat for S1
+- [ ] The resolved `{node name: cache folder}` map matches what the engine computes for
+      `tests/fixtures/sample_sfm/project.mg`; a `CompatibilityNode` is a validation error
+- [ ] Node names stay stable (`<Type>_1`) between parent and child configurations
+- [ ] Image paths in the graph are the Job's fixed working paths, never temporary or symlinked
 
 **Dependencies**: Tasks 13, 14
 
@@ -403,6 +437,9 @@ validated, fingerprinted graph.
 - [ ] Estimates cover only stages a configuration invalidates
 - [ ] Uncertainty narrows as completed experiments are recorded
 - [ ] Disk estimate is produced alongside time and VRAM
+- [ ] Seeded from the Spike 0 stage timings (mini6: DepthMap 45 s and +1.2 GiB VRAM at defaults)
+- [ ] VRAM admission uses free VRAM measured at start time (the desktop holds ~2 GiB and varies),
+      and covers every GPU node: DepthMap, and FeatureExtraction when GPU SIFT is enabled (~1.4 GiB)
 
 **Dependencies**: Tasks 2, 15
 
@@ -425,6 +462,15 @@ survive server restarts.
 - [ ] Free space is monitored during a run; reaching the floor cancels cleanly as out of disk (spec test 11)
 - [ ] A server killed mid-run reattaches to the run on Job reopen (spec test 9)
 - [ ] A forced OOM is classified with a remedy and not retried (spec test 14)
+- [ ] Runs `meshroom_compute <experiment>/project.mg --cache <job>/cache --toNode <stage leaf>`
+      on a copy of the project file (the engine rewrites the file it is given); never `meshroom_batch --cache`
+- [ ] Launched via a new process session; a per-job lock refuses a second concurrent run
+- [ ] Progress and "cached vs computed" come from per-node status files in the precomputed folders
+      (stdout is block-buffered); failure reports the first non-SUCCESS node, its return code and log tail
+- [ ] Cancel sends SIGTERM to the AliceVision children of `meshroom_compute`, found by parent PID —
+      never by command-line pattern matching — or SIGINT when it is between nodes; then records
+      "cancelled" and deletes the run's non-SUCCESS node folders so the next run starts clean
+- [ ] Reopening a Job with stale SUBMITTED/RUNNING status files and no live process cleans them up
 
 **Dependencies**: Tasks 4, 16
 
@@ -454,6 +500,8 @@ survive server restarts.
 
 **Files**:
 - Create: `src/reconstruct_anything/evaluation/outputs.py`, `evaluation/metrics.py`, `evaluation/__init__.py`
+- Create: `tests/fixtures/sample_mesh/` (from the Spike 0 run on enzo: decimated mesh, its own SfM
+  as JSON, a dense-point subset; ≤ 5 MB; README with provenance)
 - Test: `tests/evaluation/test_metrics.py`
 
 **Steps**: TDD — write failing test → implement → verify → commit
@@ -464,6 +512,9 @@ survive server restarts.
 - [ ] S1, S2/S3 and S4 metrics per spec 5.2 computed from fixtures
 - [ ] On-object share computed when an Object Frame or Mask Set exists, reported absent otherwise
 - [ ] Deltas from a parent experiment are reported
+- [ ] SfM JSON is parsed with every value as a string; S1 statistics read from the SfM node's `stats.json`
+- [ ] Dense clouds are converted with `aliceVision_convertSfMFormat --describerTypes unknown`
+      (with `LD_LIBRARY_PATH` and `ALICEVISION_ROOT` set), and the camera-centre points it appends are dropped
 
 **Dependencies**: Tasks 4, 7
 
@@ -473,17 +524,26 @@ survive server restarts.
 Frame.
 
 **Files**:
-- Create: `src/reconstruct_anything/evaluation/render.py`, `evaluation/views.py`
-- Test: `tests/evaluation/test_views.py`, `tests/evaluation/test_render.py` (`gpu` marker if the renderer needs it)
+- Create: `src/reconstruct_anything/render/__init__.py`, `render/cameras.py` (AliceVision camera
+  loading and convention mapping), `render/renderer.py` (moderngl/EGL; promoted from
+  `scripts/spikes/render_headless.py`), `src/reconstruct_anything/evaluation/views.py`
+- Test: `tests/render/test_cameras.py` (no GPU), `tests/render/test_renderer.py` (`gpu` marker),
+  `tests/evaluation/test_views.py`
 
 **Steps**: TDD — write failing test → implement → verify → commit
 
-**Verify**: `uv run pytest tests/evaluation/test_views.py -x && ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/evaluation/test_render.py -x'`
+**Verify**: `uv run pytest tests/render/test_cameras.py tests/evaluation/test_views.py -x && ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/render/test_renderer.py -x'`
 
 **Acceptance Criteria**:
 - [ ] The view set (top, front, back, two sides, two obliques, low oblique) is identical across a Job's experiments
 - [ ] A contact sheet is one composited image at capped resolution and debits the image budget
 - [ ] Renders from a solved camera's pose and intrinsics are supported (used by reprojection)
+- [ ] Camera mapping (camera-to-world rotation read row-major, OpenCV axes, principal point as an
+      offset from the image centre, radial k3 distortion, no EXIF rotation) reprojects the fixture
+      landmarks with median error under 1 px, tested without a GPU
+- [ ] Meshroom OBJ meshes are flipped `(x, -y, -z)` into the SfM frame on load
+- [ ] Unsupported camera models are rejected with a clear error
+- [ ] PNGs are encoded only for images the agent is shown; masks and depth stay in memory
 
 **Dependencies**: Tasks 5, 11
 
@@ -493,6 +553,8 @@ Frame.
 
 **Files**:
 - Create: `src/reconstruct_anything/evaluation/object_frame.py`
+- Create: `tests/fixtures/synthetic_scene.py` (generates a seeded object-on-floor scene: floor plane
+  points, a box-shaped body on four thin legs, a ring of cameras aimed at it; with and without leg points)
 - Test: `tests/evaluation/test_object_frame.py`
 
 **Steps**: TDD — write failing test → implement → verify → commit
@@ -513,7 +575,10 @@ Frame.
 drop reconstructed parts.
 
 **Files**:
-- Create: `src/reconstruct_anything/capture/masking.py`, `capture/segmenter.py` (optional SAM 2 adapter, `[masking]` extra)
+- Create: `src/reconstruct_anything/capture/masking.py`, `capture/segmenter.py` (segmenter adapter)
+- Create: `docs/devtools/spikes/2026-10-segmenter-choice.md` (first step: evaluate the release's
+  bundled image-segmentation nodes — 6 nodes in the catalogue — against SAM 2 for box-prompted
+  object masks on the sample and xylophone photos; pick one)
 - Test: `tests/capture/test_masking.py`
 
 **Steps**: TDD — write failing test → implement → verify → commit
@@ -523,7 +588,8 @@ drop reconstructed parts.
 **Acceptance Criteria**:
 - [ ] Projecting the Object Frame into each solved camera yields a coarse mask per image
 - [ ] A refined mask is the union of the segmenter's mask and the dilated projection of the object's points
-- [ ] The segmenter never runs on the GPU while an engine run is active
+- [ ] The segmenter never runs on the GPU while an engine run is active; if it is an engine node,
+      it goes through the same VRAM admission and runner as other nodes
 - [ ] Mask sets record provenance and coverage; a composited overlay spot-check is available
 
 **Dependencies**: Task 22
@@ -636,6 +702,8 @@ to the NTFS disk, and a CLI.
 - [ ] Propose never runs; start enforces hard rules and returns immediately; wait has a timeout
 - [ ] Object-frame propose/adjust/accept, evidence, reprojection, render view, compare, goals all available
 - [ ] Approvals are elicited from the user where supported, otherwise recorded as "relayed by agent"
+- [ ] Declined and cancelled elicitations both block the run; only an accept counts as approval
+- [ ] Live check in Claude Code on enzo with the user: the dialog appears, and a decline blocks the run
 
 **Dependencies**: Tasks 16–25, 27
 

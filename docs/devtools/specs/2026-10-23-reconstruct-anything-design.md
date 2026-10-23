@@ -403,11 +403,28 @@ End to end, judged by the author:
   and is the intended archive root. An unrelated ext4 partition (`nvme0n1p9`) is left alone.
 - Python on `enzo` is 3.14.
 
+### Phase 0 results (2026-10-23)
+
+- **Engine pinned: Meshroom 2025.1.0** (AliceVision 3.3.0, bundled CUDA 12.1 runtime with native
+  sm_52 code) at `~/opt/meshroom-2025.1.0`. Runs GPU depth maps on the GTX 980 at default settings
+  (mini6 sample: DepthMap 45 s, +1.2 GiB VRAM over the desktop's ~2 GiB). 23 GB installed, 13 GB
+  of it an image-segmentation plugin (kept pending Task 23).
+- **Catalogue**: built from the installed node files imported against the v2025.1.0 source tag;
+  103 nodes. Parameter enable/invalidate rules that are lambdas are recorded as dynamic.
+- **Graphs**: template-style `.mg` run with `meshroom_compute --cache`; node cache folders are
+  computable before a run; unchanged upstream nodes are reused. `meshroom_batch --cache` is ignored
+  in this release. SfM is not bit-reproducible. Cancelling needs the engine's child process
+  signalled directly.
+- **Rendering**: moderngl on a standalone EGL context, ~2 ms per camera at quarter resolution;
+  camera convention and a mesh-frame flip documented in the Spike 3 write-up.
+- **Approvals**: Claude Code supports MCP elicitation; only the user (or the user's own hook) can
+  answer.
+
 ## 10. Risks and first spikes
 
 | Risk | Mitigation |
 |---|---|
-| Engine version on the 980 | **Spike 0**, in order: (1) the official prebuilt Meshroom release (self-contained, bundles its own CUDA runtime) — check its GPU code includes the 980's architecture, then run the sample dataset to S2; (2) fallback: pin `meshroom-bin` 2021.1 (proven on the xylophone; catalogue from the v2021.1.0 source tag; older parameter set); (3) last resort: build AliceVision with CUDA 12 in a container. The RTX 3090 removes the constraint later. |
+| Engine version on the 980 — **resolved: 2025.1.0** | **Spike 0**, in order: (1) the official prebuilt Meshroom release (self-contained, bundles its own CUDA runtime) — check its GPU code includes the 980's architecture, then run the sample dataset to S2; (2) fallback: pin `meshroom-bin` 2021.1 (proven on the xylophone; catalogue from the v2021.1.0 source tag; older parameter set); (3) last resort: build AliceVision with CUDA 12 in a container. The RTX 3090 removes the constraint later. |
 | Catalogue source: node definitions may not be importable (they are not, for `meshroom-bin`) | **Spike 1**: build the catalogue for the pinned version — from the release's own Python node descriptors, or from the matching Meshroom source tag, falling back to the AliceVision CLIs' help output. |
 | Driving graphs headlessly to a chosen stage with the pinned version | **Spike 2**: run a custom graph to S1 headless and locate its outputs. |
 | Headless rendering on `enzo` | **Spike 3**, before building Evaluation. |

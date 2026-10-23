@@ -59,7 +59,7 @@
     {
       "id": 7,
       "subject": "Task 7: Gate \u2014 revise this plan against spike findings",
-      "status": "pending",
+      "status": "in_progress",
       "description": "**Goal**: Phases 2\u20135 reflect the real engine version, catalogue format, graph mechanics and\nrenderer.\n\n**Files**:\n- Modify: `docs/devtools/plans/2026-10-23-reconstruct-anything-v1.md`\n- Modify: `docs/devtools/specs/2026-10-23-reconstruct-anything-design.md` (section 9/10 findings)\n\n**Steps**: update file lists, verify commands and acceptance criteria of Tasks 14\u201328 for what the\nspikes found; get user sign-off before continuing.\n\n**Verify**: user has approved the revised plan.\n\n**Acceptance Criteria**:\n- [ ] No engine-facing task still assumes an unverified mechanism\n\n**Dependencies**: Tasks 2\u20136",
       "blockedBy": [
         2,
@@ -67,7 +67,8 @@
         4,
         5,
         6
-      ]
+      ],
+      "note": "Plan revised; awaiting user sign-off"
     },
     {
       "id": 8,
@@ -343,5 +344,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-23T18:40:49.444755+11:00"
+  "lastUpdated": "2026-10-23T18:41:59.701389+11:00"
 }
