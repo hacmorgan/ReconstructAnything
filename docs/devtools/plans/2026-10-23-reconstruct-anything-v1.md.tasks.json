@@ -29,7 +29,7 @@
     {
       "id": 4,
       "subject": "Task 4: Spike 2 \u2014 headless graph execution to a stage",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: a generated graph that runs headless up to StructureFromMotion, with known output\nlocations and formats.\n\n**Files**:\n- Create: `scripts/spikes/run_to_sfm.py`\n- Create: `docs/devtools/spikes/2026-10-spike2-graph.md`\n- Create: `tests/fixtures/sample_sfm/` (small committed outputs: SfM in JSON form, sparse PLY,\n  camera poses \u2014 via a ConvertSfMFormat node if the engine writes Alembic by default)\n\n**Steps**: write a graph (`.mg`) programmatically, override two parameters, run it to SfM with the\npinned version's headless CLI, find each node's cache folder from its parameters, and confirm a\nsecond run with an unchanged upstream reuses the cache. Record how to: run to a given node, read\nprogress and logs, cancel, and detect node failure.\n\n**Verify**: the script, run twice on enzo, completes S1 and the second run reports cached nodes.\n\n**Acceptance Criteria**:\n- [ ] Generated graph runs to SfM headless; output paths are derivable without parsing logs\n- [ ] Cache reuse across runs confirmed; cancel and failure detection documented\n- [ ] Fixture SfM outputs committed for deterministic tests\n\n**Dependencies**: Tasks 2, 3",
       "blockedBy": [
         2,
@@ -343,5 +343,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-23T18:07:23.524481+11:00"
+  "lastUpdated": "2026-10-23T18:30:20.702959+11:00"
 }
