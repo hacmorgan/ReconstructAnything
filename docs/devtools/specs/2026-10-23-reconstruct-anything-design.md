@@ -25,18 +25,19 @@ user anything.
 | Decision | Choice |
 |---|---|
 | Agent harness | MCP server; any MCP client (Claude Code first) is the agent loop |
-| Engine | AliceVision driven through Meshroom pipeline graphs, one pinned engine version per release |
+| Engine | AliceVision driven through Meshroom pipeline graphs, one pinned engine version per release; v1 version chosen by Spike 0 (section 10) |
 | Division of labour | The server owns facts, execution and records; the agent owns every judgement (approach B: diagnostics + recipes + experiments) |
 | Runtime, v1 | Agent and engine both on `enzo` (Arch Linux, GTX 980 4 GiB); engine execution behind a Runner port so remote / RTX 3090 placement is a later adapter |
 | Evaluation | Metrics, rendered views, reprojection into photos and user-stated goal checks, combined by the agent; image-heavy evidence is sampled |
 | Autonomy | Agent judgement: proceeds within budget when confident, raises doubts before expensive runs; hard limits enforced by the server |
 | Levers, v1 | Engine parameters (via recipes), image curation, masking, capture advice |
+| Storage | Hot working data on local NVMe, cold archive on a larger disk; disk checks are hard rules; failed and superseded experiments auto-pruned to evidence-only when a Job ends |
 | Language | Python |
 | Repository | `~/src/personal/ReconstructAnything` |
 
 ## 3. Domain components
 
-The agent sits outside the system and calls MCP tools. Five areas inside it:
+The agent sits outside the system and calls MCP tools. Six areas inside it (Storage, 3.6, sits beside the five in the diagram and serves all of them):
 
 ```
                          ┌──────────────────────────┐
@@ -146,6 +147,29 @@ reconstruction has no points on a part (e.g. the legs), the box visibly stops sh
 the Object Frame reports this, which is a direct cue for capture advice.
 
 *Assumption: static object, moving camera.* Turntable captures are out of scope.
+
+### 3.6 Storage
+
+- **Storage Policy** — a hot root on fast local disk (engine cache and working data), an archive
+  root on a larger, slower disk, a free-space floor, and an optional per-Job quota.
+- **Disk checks** — the Cost Model also estimates disk use per stage. *Hard rule: the server
+  refuses to start a run whose estimate would breach the free-space floor*, and monitors free space
+  during a run, cancelling it cleanly (failure class: out of disk) if the floor is reached. Job
+  status reports disk used per experiment and remaining headroom.
+- **Retention classes** for each experiment's outputs:
+  - *Kept* — the best experiment and anything the user pins: full outputs, moved to the archive
+    root once cold.
+  - *Evidence-only* — the record, metrics and renders (small) are kept forever; heavy
+    intermediates (depth maps, dense intermediates) are deleted.
+  - Outputs of an experiment pruned this way are marked *pruned*, not lost: the experiment remains
+    reproducible from its record.
+- **Auto-prune on Job end** — when a Job ends, failed and superseded experiments are pruned to
+  evidence-only automatically. Any other deletion happens only on request.
+- **Shared-cache safety** — the engine caches node outputs by parameter hash and child experiments
+  reuse their parents' outputs. *Invariant: pruning never deletes an output that a kept, queued or
+  running experiment depends on* (reference counting over cache entries).
+- **Interfaces** — exposed as MCP tools (usage, prune) and as a plain command-line entry point the
+  user can run without the agent; both offer a dry run listing what would go and its size.
 
 ## 4. Experiment lifecycle
 
@@ -279,6 +303,8 @@ hypotheses, stopping), so every client gets the same behaviour.
   mask set (with a composited spot-check of overlays).
 - **Engine** — search catalogue (unknown names return nearest valid matches); list / describe
   recipes; propose experiment (validates, lists invalidated stages, estimates cost — never runs).
+- **Storage** — disk usage (per Job and experiment, free space against the floor); prune (dry run
+  by default; deletes only on request or via auto-prune at Job end); pin / unpin an experiment.
 - **Experimentation** — start experiment (enforces hard rules, returns immediately); wait for
   experiment (with timeout: progress, current node, log excerpt); cancel; list experiments
   (lineage tree with hypotheses and headline metrics).
@@ -341,18 +367,23 @@ Deterministic, no GPU (against stored fixtures of engine outputs):
    cameras that see that part, and only those.
 9. A server killed mid-run reopens the Job and reattaches to the run without restarting it.
 10. Re-proposing an existing experiment yields the same fingerprint and hits the cache.
+11. A run whose disk estimate breaches the free-space floor is refused; a run that reaches the floor
+    mid-way is cancelled and classified as out of disk.
+12. Ending a Job prunes its failed and superseded experiments to evidence-only, keeps the best and
+    pinned ones, and never deletes a cache entry that a kept experiment depends on; a pruned
+    experiment can be re-run from its record.
 
 Engine integration, on `enzo`:
 
-11. Meshroom's public sample dataset runs to S2 end to end within the default budget.
-12. A forced out-of-memory failure is classified, a remedy suggested, and nothing retried.
+13. Meshroom's public sample dataset runs to S2 end to end within the default budget.
+14. A forced out-of-memory failure is classified, a remedy suggested, and nothing retried.
 
 End to end, judged by the author:
 
-13. The xylophone capture: the agent flags textured background and thin structures, frames the
+15. The xylophone capture: the agent flags textured background and thin structures, frames the
     object including its legs, and either recovers the legs or concludes the capture is the limit
     with specific reshoot advice.
-14. An easy capture completes without asking the user anything.
+16. An easy capture completes without asking the user anything.
 
 ## 9. Environment findings (enzo, 2026-10-23)
 
@@ -360,23 +391,31 @@ End to end, judged by the author:
   10.2 runtime (supports the GTX 980's Maxwell architecture). Its node definitions live inside a
   compiled `library.zip`, so there is no importable `meshroom` Python module; its CLIs are
   `meshroom_photogrammetry` and `meshroom_compute` (no `meshroom_batch`, which is newer).
-- A separate system `alice-vision` 3.2.0 is installed alongside CUDA 13.3. Newer CUDA releases
-  have been dropping Maxwell support, so GPU depth maps from this build may not run on the 980 —
-  unverified.
-- A source build of current Meshroom (`yay -S meshroom`) was in progress at the time of writing.
+- A separate system `alice-vision` 3.2.0 (Arch package) is installed **without GPU depth maps**: it
+  ships no depth-map estimation binary or library, only headers. A Meshroom built on it would have
+  no working DepthMap node (sparse-only draft meshing).
+- Arch's CUDA is 13.3. CUDA 13 dropped compilation for Maxwell GPUs such as the GTX 980, so any
+  build targeting the 980 needs a CUDA 12.x toolchain (in practice, a container build).
+- A source build of current Meshroom (`yay -S meshroom`) was in progress at the time of writing; per
+  the above it would lack GPU depth maps.
+- Disks: 124 GB free on the NVMe root (ext4). A 3.6 TB NTFS disk (`sda2`, label "games", shared
+  with a dual-booted Windows) already has an fstab entry at `/mnt/storage` (ntfs-3g, root-owned)
+  and is the intended archive root. An unrelated ext4 partition (`nvme0n1p9`) is left alone.
 - Python on `enzo` is 3.14.
 
 ## 10. Risks and first spikes
 
 | Risk | Mitigation |
 |---|---|
-| Engine version choice: Meshroom 2021.1 (works on the 980, old parameter set) vs a current build (current parameters, possible CUDA/Maxwell incompatibility) | **Spike 0**: confirm which build runs GPU depth maps on the 980; pin that version for v1. The RTX 3090 removes the constraint later. |
-| Catalogue source: node definitions may not be importable (they are not, for `meshroom-bin`) | **Spike 1**: build the catalogue from the installed engine — extract node descriptors from the bundle, or from a current install's Python package, falling back to the AliceVision CLIs' help output. |
+| Engine version on the 980 | **Spike 0**, in order: (1) the official prebuilt Meshroom release (self-contained, bundles its own CUDA runtime) — check its GPU code includes the 980's architecture, then run the sample dataset to S2; (2) fallback: pin `meshroom-bin` 2021.1 (proven on the xylophone; catalogue from the v2021.1.0 source tag; older parameter set); (3) last resort: build AliceVision with CUDA 12 in a container. The RTX 3090 removes the constraint later. |
+| Catalogue source: node definitions may not be importable (they are not, for `meshroom-bin`) | **Spike 1**: build the catalogue for the pinned version — from the release's own Python node descriptors, or from the matching Meshroom source tag, falling back to the AliceVision CLIs' help output. |
 | Driving graphs headlessly to a chosen stage with the pinned version | **Spike 2**: run a custom graph to S1 headless and locate its outputs. |
 | Headless rendering on `enzo` | **Spike 3**, before building Evaluation. |
 | Parameter names change between releases | Versioned catalogue; recipes declare supported versions; one pinned version per release. |
 | Segmenter and AliceVision competing for 4 GiB VRAM | Never run both on the GPU at once; the segmenter may run on CPU (it is optional). |
 | Client support for MCP elicitation unknown | Check during planning; fall back to "relayed by agent". |
 | Long runs vs MCP tool timeouts | Asynchronous runs with wait-with-timeout (section 4.2). |
+| Disk exhaustion on the 124 GB root | Storage component (3.6): hard disk-floor rule, auto-prune at Job end, archive to the NTFS disk. Hot data stays on NVMe: NTFS on a spinning disk is slow for the engine's many small files. |
+| Archive disk is shared with Windows | ntfs-3g refuses a read-write mount of a hibernated (Fast Startup) volume; the archive is treated as optional — when it is not mounted, archiving is deferred, never written to the mountpoint directory. |
 | Cost model cold start | Seed from sample-dataset timings; show wide uncertainty early. |
 | Publishing: licensing and employer IP | AliceVision and Meshroom are MPL-2.0 and SAM 2 Apache-2.0 (to be confirmed); confirm the author's employment IP terms before publishing. |
