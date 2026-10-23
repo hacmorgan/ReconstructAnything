@@ -20,7 +20,7 @@
     {
       "id": 3,
       "subject": "Task 3: Spike 1 \u2014 catalogue source",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: a script that dumps the pinned engine's node catalogue to JSON.\n\n**Files**:\n- Create: `scripts/spikes/dump_catalogue.py`\n- Create: `docs/devtools/spikes/2026-10-spike1-catalogue.md`\n- Create: `tests/fixtures/catalogue/<version>.json` (the dump, committed as a fixture)\n\n**Steps**: try, in order: the pinned release's Python node descriptors; the matching Meshroom source\ntag's `meshroom/nodes/aliceVision/*.py` loaded with a stubbed `meshroom.core`; AliceVision CLI\n`--help` output. Dump node type, parameter name, type, default, range/choices, group (advanced or\nnot), description.\n\n**Verify**: `uv run python scripts/spikes/dump_catalogue.py --out /tmp/cat.json && python -c \"import json;d=json.load(open('/tmp/cat.json'));assert 'DepthMap' in d['nodes']\"` (on enzo)\n\n**Acceptance Criteria**:\n- [ ] Every node in the default photogrammetry pipeline is present with its parameters\n- [ ] The doc states which source worked and its known gaps\n\n**Dependencies**: Task 2",
       "blockedBy": [
         2
@@ -343,5 +343,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-23T18:03:43.366733+11:00"
+  "lastUpdated": "2026-10-23T18:07:23.524481+11:00"
 }
