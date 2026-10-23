@@ -39,7 +39,7 @@
     {
       "id": 5,
       "subject": "Task 5: Spike 3 \u2014 headless rendering on enzo",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: a chosen renderer that produces PNGs of a point cloud and a mesh from given camera poses\non enzo without a display.\n\n**Files**:\n- Create: `scripts/spikes/render_headless.py`\n- Create: `docs/devtools/spikes/2026-10-spike3-render.md`\n\n**Steps**: try candidate renderers (EGL-backed offscreen rendering first, then a software\nfallback) on the Task 4 fixture mesh/points; render from a solved camera pose with its intrinsics;\ncheck the render overlays the source photo; time it.\n\n**Verify**: `ssh enzo 'cd ~/src/personal/ReconstructAnything && uv run python scripts/spikes/render_headless.py --out /tmp/r.png'` writes a non-blank PNG over SSH (no display).\n\n**Acceptance Criteria**:\n- [ ] Renderer chosen and pinned in `pyproject.toml`\n- [ ] Render from a solved camera visibly aligns with its photo (overlay saved in the spike doc)\n\n**Dependencies**: Task 4 (fixture), Task 1",
       "blockedBy": [
         1,
@@ -343,5 +343,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-23T18:30:20.702959+11:00"
+  "lastUpdated": "2026-10-23T18:40:49.444755+11:00"
 }
