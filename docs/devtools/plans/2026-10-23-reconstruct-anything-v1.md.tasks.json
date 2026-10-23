@@ -11,7 +11,7 @@
     {
       "id": 2,
       "subject": "Task 2: Spike 0 \u2014 engine version on the GTX 980",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: a pinned, working engine install on enzo with GPU depth maps, and a written finding.\n\n**Files**:\n- Create: `docs/devtools/spikes/2026-10-spike0-engine.md`\n- Create: `scripts/spikes/check_cuda_arch.sh` (lists GPU architectures in an install's CUDA libraries)\n\n**Steps**, in order, stopping at the first that works:\n1. Download the official prebuilt Meshroom Linux release into\n   `~/opt/meshroom-<version>` on enzo; check its bundled depth-map library includes `sm_52`; run\n   its photogrammetry pipeline on Meshroom's sample dataset (`alicevision/dataset_monstree`) through\n   DepthMap.\n2. Fallback: confirm `meshroom-bin` 2021.1 runs the same dataset through DepthMap headless.\n3. Last resort: record what a CUDA 12 container build would need, and stop for a decision.\n\nRecord: chosen version, install path, headless entry points, wall-clock per stage on the sample\ndataset, peak VRAM (via `nvidia-smi` sampling). Also record whether the stalled `yay -S meshroom`\nbuild should be cancelled (ask the user; do not cancel it unasked).\n\n**Verify**: the spike doc names a version that produced a non-empty depth-map folder on enzo, with\nthe command used.\n\n**Acceptance Criteria**:\n- [ ] One engine version pinned, with install path and headless commands documented\n- [ ] Sample-dataset stage timings and peak VRAM recorded (seed data for the Cost Model)\n\n**Dependencies**: Task 1",
       "blockedBy": [
         1
@@ -343,5 +343,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-23T17:28:37.032978+11:00"
+  "lastUpdated": "2026-10-23T18:03:43.366733+11:00"
 }
