@@ -70,6 +70,14 @@ class JobPaths:
     def ledger_file(self) -> Path:
         return self.root / "ledger.jsonl"
 
+    @property
+    def experiments_dir(self) -> Path:
+        return self.root / "experiments"
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.root / "cache"
+
 
 def make_job_id(now: datetime, name: str | None, data_path: Path) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", (name or data_path.name).lower())[:40].strip("-")

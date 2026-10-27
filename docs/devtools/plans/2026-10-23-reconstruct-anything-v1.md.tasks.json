@@ -82,7 +82,7 @@
     {
       "id": 9,
       "subject": "Task 9: Storage policy and disk checks",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: know free space and per-experiment usage, and refuse work that would breach the floor.\n\n**Files**:\n- Create: `src/reconstruct_anything/storage/policy.py`, `storage/usage.py`, `storage/__init__.py`\n- Test: `tests/storage/test_policy.py`, `tests/storage/test_usage.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/storage -x`\n\n**Acceptance Criteria**:\n- [ ] Policy loads hot root, archive root, free-space floor and optional per-Job quota from config, with enzo defaults\n- [ ] A disk check given an estimated size answers allowed / refused-with-reason against floor and quota\n- [ ] An unmounted archive root is reported as unavailable, never written into as a plain directory\n- [ ] Usage is reported per Job and per experiment\n\n**Dependencies**: Task 1",
       "blockedBy": [
         1
@@ -344,5 +344,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-27T11:08:14.690806+11:00"
+  "lastUpdated": "2026-10-27T11:14:15.952674+11:00"
 }
