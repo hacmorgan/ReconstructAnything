@@ -27,7 +27,7 @@ from reconstruct_anything.capture import (
 )
 from reconstruct_anything.capture import curation as curation_module
 from reconstruct_anything.capture.image_set import jpeg_end
-from reconstruct_anything.job import Job, StaleJobError
+from reconstruct_anything.job import DocumentStore, Job, StaleJobError
 
 MakeJob = Callable[..., Job]
 
@@ -530,15 +530,15 @@ def test_selection_publish_never_clobbers_a_recorded_file(
     job, image_set = prepared
     first = create_selection(job, image_set, name="sel", reason="r")
     # Lose the race: the name looks free when first checked, but is recorded by publish time.
-    real = curation_module._recorded
+    real = DocumentStore.recorded
     calls = 0
 
-    def free_at_first(job: Job) -> dict:
+    def free_at_first(self: DocumentStore, job: Job) -> dict:
         nonlocal calls
         calls += 1
-        return {} if calls == 1 else real(job)
+        return {} if calls == 1 else real(self, job)
 
-    monkeypatch.setattr(curation_module, "_recorded", free_at_first)
+    monkeypatch.setattr(DocumentStore, "recorded", free_at_first)
 
     with pytest.raises(FileExistsError, match="sel"):
         create_selection(job, image_set, name="sel", reason="again")
@@ -649,12 +649,12 @@ def test_two_handles_racing_for_one_name(
     job, image_set = prepared
     handles = [job, Job.open(tmp_path / "jobs", job.id)]
     barrier = threading.Barrier(2)
-    real_publish = curation_module._publish_selection
+    real_publish = DocumentStore._publish
 
     both_inside = threading.Barrier(2)
     published: list[str] = []
 
-    def slow_publish(*args, **kwargs):
+    def slow_publish(self: DocumentStore, *args, **kwargs):
         # Without the job lock both handles meet here, past check_current, and race to publish.
         # With it the first times out waiting, and the second finds the barrier broken.
         try:
@@ -662,9 +662,9 @@ def test_two_handles_racing_for_one_name(
         except threading.BrokenBarrierError:
             pass
         published.append(args[1])
-        real_publish(*args, **kwargs)
+        real_publish(self, *args, **kwargs)
 
-    monkeypatch.setattr(curation_module, "_publish_selection", slow_publish)
+    monkeypatch.setattr(DocumentStore, "_publish", slow_publish)
     results: list[object] = [None, None]
 
     def create(n: int) -> None:

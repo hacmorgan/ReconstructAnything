@@ -110,6 +110,14 @@ class JobPaths:
         return self.root / "selections"
 
     @property
+    def inspections_dir(self) -> Path:
+        return self.root / "inspections"
+
+    @property
+    def scene_assessments_dir(self) -> Path:
+        return self.root / "scene_assessments"
+
+    @property
     def evidence_dir(self) -> Path:
         return self.root / "evidence"
 

@@ -17,8 +17,8 @@ from pathlib import Path
 from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel, ConfigDict
 
+from .._files import publish_new
 from ..job import Job
-from ._files import publish_new
 from .curation import (
     WorkingCopy,
     WorkingCopyChangedError,

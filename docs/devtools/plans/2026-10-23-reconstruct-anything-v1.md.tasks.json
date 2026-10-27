@@ -112,7 +112,7 @@
     {
       "id": 12,
       "subject": "Task 12: Scene Assessment record",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: the agent's scene traits, confidence and doubts are stored and cite their evidence.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/scene_assessment.py`\n- Test: `tests/capture/test_scene_assessment.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_scene_assessment.py -x`\n\n**Acceptance Criteria**:\n- [ ] Traits come from a fixed vocabulary shared with the Recipe Library; unknown traits are rejected with the valid list\n- [ ] Each trait cites finding ids and/or image ids that exist on the Job\n- [ ] Assessments are versioned; the latest is current and earlier ones remain readable\n\n**Dependencies**: Tasks 8, 10",
       "blockedBy": [
         8,
@@ -346,5 +346,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-27T12:11:13.865176+11:00"
+  "lastUpdated": "2026-10-27T12:28:02.065959+11:00"
 }

@@ -10,14 +10,12 @@ a source cannot reach them), written under a temporary name and moved into place
 Crash ordering:
 - Working copies: files, then the `working_copies.prepared` ledger entry, then the manifest. A
   crash before the manifest save only means the next run makes those copies and ledgers again.
-- Selections: the file is published first, the `selection.created` entry second. Only a ledger
-  entry makes a selection real: an unledgered file is never listed or loaded, is reported by
+- Selections are recorded documents (`job.documents`): the file is published first, the
+  `selection.created` entry second. An unledgered file is never listed or loaded, is reported by
   `unrecorded_selections`, and is replaced by the next create with that name.
 """
 
 import hashlib
-import os
-import re
 import shutil
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -27,12 +25,11 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ..job import Job
-from ._files import sweep_temp_files, write_atomic, write_tmp
+from .._files import sweep_temp_files, write_atomic
+from ..job import NAME_PATTERN, DocumentStore, Job
 from .image_set import ImageFacts, ImageSet, jpeg_end
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
-_SELECTION_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 _NOT_STRIPPED = "trailing data not stripped: the primary JPEG's end could not be found"
 
 CopyMethod = Literal["stripped-trailer", "copy"]
@@ -98,7 +95,7 @@ class ImageSelection(BaseModel):
     @field_validator("name")
     @classmethod
     def _safe_name(cls, name: str) -> str:
-        if not _SELECTION_NAME.fullmatch(name):
+        if not NAME_PATTERN.fullmatch(name):
             raise ValueError(
                 f"selection name {name!r} must be 1-64 lowercase letters, digits or inner '-'"
             )
@@ -117,6 +114,14 @@ class ImageSelection(BaseModel):
         if both:
             raise ValueError(f"images both included and excluded: {both}")
         return self
+
+
+SELECTIONS = DocumentStore(
+    kind="selection",
+    model=ImageSelection,
+    folder=lambda paths: paths.selections_dir,
+    action="selection.created",
+)
 
 
 def working_copy_path(job: Job, image_id: str) -> Path:
@@ -296,49 +301,22 @@ def create_selection(
     missing = sorted(set(selection.included) - set(load_working_copies(job).copies))
     if missing:
         raise ValueError(f"no working copies for {missing}; run prepare_working_copies first")
-    path = _selection_file(job, name)
-    data = selection.model_dump_json(indent=2).encode()
-    with job.locked():
-        job.check_current()
-        _publish_selection(job, name, path, data)
-        job.log_event(
-            "agent",
-            "selection.created",
-            reason,
-            {
-                "name": name,
-                "file": path.relative_to(job.paths.root).as_posix(),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "included": len(selection.included),
-                "excluded": len(selection.exclusions),
-                "motivated_by": list(selection.motivated_by),
-            },
-        )
+    SELECTIONS.create(
+        job,
+        selection,
+        actor="agent",
+        reason=reason,
+        details={
+            "included": len(selection.included),
+            "excluded": len(selection.exclusions),
+            "motivated_by": list(selection.motivated_by),
+        },
+    )
     return selection
 
 
-def _publish_selection(job: Job, name: str, path: Path, data: bytes) -> None:
-    """Create the selection file without ever replacing a recorded one."""
-    if name in _recorded(job):
-        raise FileExistsError(f"selection {name!r} already exists")
-    tmp = write_tmp(path, data)
-    try:
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            if name in _recorded(job):
-                raise FileExistsError(f"selection {name!r} already exists") from None
-            path.unlink()  # an unrecorded leftover from an interrupted create
-            os.link(tmp, path)
-    finally:
-        tmp.unlink()
-
-
 def load_selection(job: Job, name: str) -> ImageSelection:
-    recorded = _recorded(job)
-    if name not in recorded:
-        raise KeyError(f"no recorded selection {name!r}")
-    return _load_recorded(job, name, recorded[name])
+    return SELECTIONS.load(job, name)
 
 
 class SelectionListing(BaseModel):
@@ -351,46 +329,10 @@ class SelectionListing(BaseModel):
 
 def list_selections(job: Job) -> SelectionListing:
     """Recorded selections that load, oldest first, and what is wrong with any that do not."""
-    selections: list[ImageSelection] = []
-    problems: dict[str, str] = {}
-    for name, sha in _recorded(job).items():
-        try:
-            selections.append(_load_recorded(job, name, sha))
-        except (OSError, ValueError) as e:
-            problems[name] = str(e)
-    return SelectionListing(selections=tuple(selections), problems=problems)
+    listing = SELECTIONS.list(job)
+    return SelectionListing(selections=listing.documents, problems=listing.problems)
 
 
 def unrecorded_selections(job: Job) -> tuple[str, ...]:
     """Selection files with no ledger entry: left by a create interrupted before ledgering."""
-    if not job.paths.selections_dir.is_dir():
-        return ()
-    recorded = _recorded(job)
-    on_disk = (p.stem for p in job.paths.selections_dir.glob("*.json"))
-    return tuple(sorted(name for name in on_disk if name not in recorded))
-
-
-def _load_recorded(job: Job, name: str, sha256: str | None) -> ImageSelection:
-    if sha256 is None:
-        raise ValueError(f"ledger entry for selection {name!r} has no file hash")
-    data = _selection_file(job, name).read_bytes()
-    selection = ImageSelection.model_validate_json(data)
-    if hashlib.sha256(data).hexdigest() != sha256 or selection.name != name:
-        raise ValueError(f"selection file for {name!r} changed since it was recorded")
-    return selection
-
-
-def _recorded(job: Job) -> dict[str, str | None]:
-    """Recorded selection names, oldest first, mapped to the file hash ledgered for each."""
-    recorded: dict[str, str | None] = {}
-    for entry in job.ledger.entries():
-        name = entry.details.get("name") if entry.action == "selection.created" else None
-        if isinstance(name, str) and name not in recorded:
-            recorded[name] = entry.details.get("sha256")
-    return recorded
-
-
-def _selection_file(job: Job, name: str) -> Path:
-    if not _SELECTION_NAME.fullmatch(name):
-        raise ValueError(f"not a selection name: {name!r}")
-    return job.paths.selections_dir / f"{name}.json"
+    return SELECTIONS.unrecorded(job)

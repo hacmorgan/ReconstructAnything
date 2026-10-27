@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from reconstruct_anything.capture._files import publish_new, write_atomic, write_tmp
+from reconstruct_anything._files import publish_new, write_atomic, write_tmp
 
 
 def test_temp_files_are_unique_per_writer(tmp_path: Path) -> None:
