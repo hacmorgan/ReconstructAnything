@@ -1,0 +1,24 @@
+id: reflective
+version: 1
+title: Reflective surfaces
+summary: >-
+  Reflective surfaces are mainly a capture and masking problem (diffuse light, polarising filter,
+  matte spray, a Mask Set); parameters cannot fix moving highlights. This recipe only relaxes the
+  filter that discards weakly matching depth values, so glossy areas leave fewer holes at the
+  cost of more noise. The catalogue notes that a larger DepthMap.downscale may improve surfaces
+  with specularities; the agent can try that through the draft recipe or an override.
+targets: [reflective]
+engine_versions: ["2025.1.0"]
+changes:
+  - path: DepthMapFilter.minNumOfConsistentCamsWithLowSimilarity
+    value: 3
+    reason: >-
+      View-dependent highlights lower patch similarity, so glossy pixels fall under the
+      low-similarity rule; relaxing 4 to 3 keeps more of them. 3 equals the default
+      minNumOfConsistentCams, so this effectively disables the stricter low-similarity rule.
+    confidence: speculative
+effects:
+  time: same
+  vram: same
+  noise: higher
+  notes: Highlights that move between views can still produce false depth; expect bumps.

@@ -1,0 +1,20 @@
+id: textured-background
+version: 1
+title: Textured background
+summary: >-
+  When a patterned floor or backdrop dominates the features, no static parameter change helps
+  reliably; the real levers are the Object Frame crop (the pipeline injects its bounding box into
+  Meshing) and masking with a Mask Set. This recipe therefore changes nothing and only requires an
+  accepted Object Frame. Background features still help camera matching, so they are not removed
+  before reconstruction.
+targets: [textured-background]
+requires: [object-frame]
+engine_versions: ["2025.1.0"]
+changes: []
+effects:
+  time: lower
+  vram: same
+  noise: lower
+  notes: >-
+    The effects come from the Object Frame crop, not from this recipe's parameters: meshing a
+    cropped volume is faster and leaves out background clutter.

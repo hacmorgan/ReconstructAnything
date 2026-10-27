@@ -1,0 +1,35 @@
+id: draft
+version: 1
+title: Draft
+summary: >-
+  A fast, coarse reconstruction to check coverage and framing before a full run. Lower depth-map,
+  mesh and texture resolution. Feature extraction is left alone: a sparse reconstruction that
+  fails to register cameras wastes more time than it saves.
+conditions: [fast-preview]
+engine_versions: ["2025.1.0"]
+changes:
+  - path: DepthMap.downscale
+    value: 4
+    reason: >-
+      The catalogue states a larger depth-map downscale reduces computation time at the expense of
+      quality; 4 processes a quarter of the pixels of the default 2.
+    confidence: established
+  - path: Meshing.maxPoints
+    value: 1000000
+    reason: >-
+      Caps the points kept after depth-map fusion at 1M instead of 5M, so meshing and everything
+      after it handle a smaller mesh.
+    confidence: plausible
+  - path: Texturing.downscale
+    value: 4
+    reason: Texturing from images downscaled 4x instead of 2x reads and blends far fewer pixels.
+    confidence: plausible
+  - path: Texturing.textureSide
+    value: 4096
+    reason: A 4096 px texture instead of 8192 is plenty for a preview and quarter the size.
+    confidence: plausible
+effects:
+  time: lower
+  vram: lower
+  noise: higher
+  notes: Smaller depth maps also need less GPU memory per tile.

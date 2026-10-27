@@ -1,0 +1,61 @@
+id: thin-structures
+version: 1
+title: Thin structures
+summary: >-
+  Keep legs, wires and struts only a few pixels wide in the source images. At the default
+  depth-map downscale of 2, with SGM's extra 2x scale and 2-pixel XY step on top, a feature 4-8
+  source pixels wide covers about one SGM sample or less and vanishes. This recipe computes depth
+  maps at full resolution, uses smaller matching patches, loosens the filtering that drops
+  sparsely supported depth, and smooths the mesh less. It trades run time, VRAM and noise for
+  narrow features. These are photogrammetry heuristics, not settings proven on this engine.
+targets: [thin-structures]
+engine_versions: ["2025.1.0"]
+changes:
+  - path: DepthMap.downscale
+    value: 1
+    reason: >-
+      The catalogue says full resolution (downscale 1) gives the best result; at the default 2 a
+      feature a few source pixels wide is halved before SGM scales and steps it down further.
+    confidence: plausible
+  - path: DepthMap.sgm.sgmWSH
+    value: 3
+    reason: >-
+      A smaller SGM patch (7 px wide instead of 9) is less dominated by the background behind a
+      narrow feature; at full resolution the patch still holds enough texture to match.
+    confidence: plausible
+  - path: DepthMap.refine.refineWSH
+    value: 2
+    reason: >-
+      Same reasoning as the SGM patch, for the refine step (5 px wide instead of 7), made
+      reasonable by the full-resolution input.
+    confidence: plausible
+  - path: DepthMapFilter.minNumOfConsistentCams
+    value: 2
+    reason: >-
+      A narrow feature is often seen consistently by fewer cameras than a broad surface; requiring
+      2 instead of 3 keeps depth values that would otherwise be filtered out.
+    confidence: plausible
+  - path: DepthMapFilter.minNumOfConsistentCamsWithLowSimilarity
+    value: 3
+    reason: >-
+      Thin features have weak patch similarity because their patches straddle the background;
+      relaxing 4 to 3 keeps more of those pixels.
+    confidence: plausible
+  - path: MeshFiltering.smoothingIterations
+    value: 2
+    reason: >-
+      Laplacian smoothing shrinks thin parts of a mesh; fewer iterations (5 to 2) erode them less.
+    confidence: plausible
+effects:
+  time: higher
+  vram: higher
+  noise: higher
+  notes: >-
+    Full resolution means about 4x the depth-map pixels, so depth maps take much longer. Peak VRAM
+    rises less than that because tiling bounds the memory per tile; combine with low-vram on a
+    small card. Smaller patches and looser filtering also keep more spurious depth values.
+conflicts:
+  - recipe: draft
+    reason: >-
+      draft downscales depth maps 4x, which removes features only a few pixels wide; that is what
+      thin-structures is meant to keep.

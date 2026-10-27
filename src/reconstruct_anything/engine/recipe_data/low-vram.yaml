@@ -1,0 +1,46 @@
+id: low-vram
+version: 1
+title: Low VRAM
+summary: >-
+  Fit depth-map computation and feature extraction into a GPU with about 2 GiB free (for example a
+  4 GiB GTX 980). Smaller tiles and fewer cameras per tile shrink the GPU working set at the cost of
+  run time.
+conditions: [limited-vram]
+engine_versions: ["2025.1.0"]
+changes:
+  - path: DepthMap.tiling.tileBufferWidth
+    value: 512
+    reason: >-
+      The depth-map similarity volume is allocated per tile, so halving the tile width roughly
+      halves it; more tiles take longer and overlap by tilePadding.
+    confidence: plausible
+  - path: DepthMap.tiling.tileBufferHeight
+    value: 512
+    reason: Same as the tile width; together they cut the per-tile buffers to about a quarter.
+    confidence: plausible
+  - path: DepthMap.sgm.sgmMaxTCamsPerTile
+    value: 3
+    reason: >-
+      Each neighbour camera used for a tile adds its images and volume work on the GPU; using 3
+      instead of 4 per tile should lower peak memory. Fewer cameras give noisier depth. The VRAM
+      effect has not been measured.
+    confidence: speculative
+  - path: DepthMap.refine.refineMaxTCamsPerTile
+    value: 3
+    reason: >-
+      The same cut for the refine step, so it does not become the new memory peak. The VRAM effect
+      has not been measured.
+    confidence: speculative
+  - path: FeatureExtraction.forceCpuExtraction
+    value: true
+    reason: >-
+      Restates the default on purpose: GPU SIFT took about 1.4 GiB in the engine spike, most of
+      the free VRAM, so feature extraction must stay on the CPU.
+    confidence: established
+effects:
+  time: higher
+  vram: lower
+  noise: higher
+  notes: >-
+    The noise increase comes from fewer cameras per tile; the tile size alone should not add
+    noise. How much each change saves needs measuring on the target card.

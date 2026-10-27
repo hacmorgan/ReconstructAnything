@@ -9,6 +9,7 @@ dependencies = [
     "numpy>=2",
     "pillow>=11",
     "pydantic>=2.7",
+    "pyyaml>=6.0.3",
     "trimesh>=5",
 ]
 
