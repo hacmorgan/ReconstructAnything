@@ -6,7 +6,7 @@ Date: 2026-10-23. Host: `enzo`. Engine: Meshroom 2025.1.0 (AliceVision 3.3.0), s
 
 The catalogue comes from **the installed node definition `.py` files, imported against
 `meshroom.core.desc` taken from the Meshroom `v2025.1.0` source tag**. The dump has **103 nodes**
-and no import failures. It is committed as `tests/fixtures/catalogue/2025.1.0.json`.
+and no import failures. It is committed as `src/reconstruct_anything/engine/catalogues/2025.1.0.json`.
 
 ## Sources tried
 
@@ -40,7 +40,7 @@ uv run python scripts/spikes/dump_catalogue.py --out /tmp/cat.json
 
 Standard library only. Output is key-sorted and host paths are replaced by
 `<meshroom-root>` / `<meshroom-src>`, so the file diffs cleanly (two runs are byte-identical).
-Copy it back to `tests/fixtures/catalogue/2025.1.0.json`.
+Copy it back to `src/reconstruct_anything/engine/catalogues/2025.1.0.json`.
 
 ## What the JSON holds
 

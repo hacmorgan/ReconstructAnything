@@ -132,12 +132,13 @@
     {
       "id": 14,
       "subject": "Task 14: Engine Catalogue",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: load the pinned catalogue and validate / search parameters.\n\n**Files**:\n- Create: `src/reconstruct_anything/engine/catalogue.py`\n- Test: `tests/engine/test_catalogue.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/engine/test_catalogue.py -x`\n\n**Acceptance Criteria**:\n- [ ] Loads the Task 3 dump; reports engine version\n- [ ] An unknown or misspelt node/parameter is rejected with nearest valid names (spec test 1)\n- [ ] Values are checked against type and range/choices\n- [ ] Search by keyword returns nodes/parameters with defaults and descriptions\n\n**Dependencies**: Tasks 3, 7",
       "blockedBy": [
         3,
         7
-      ]
+      ],
+      "note": "Done before Task 13 so recipes validate against it; ranges are UI hints (defaults and explicit overrides allowed)"
     },
     {
       "id": 15,
@@ -346,5 +347,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-27T12:28:02.065959+11:00"
+  "lastUpdated": "2026-10-27T12:38:27.000522+11:00"
 }

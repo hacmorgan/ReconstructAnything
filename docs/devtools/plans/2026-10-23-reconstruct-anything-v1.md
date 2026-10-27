@@ -41,7 +41,8 @@ Phase 0.
 
 Findings are in `docs/devtools/spikes/`. What changed in this plan:
 
-- **Engine pinned**: Meshroom 2025.1.0; catalogue fixture `tests/fixtures/catalogue/2025.1.0.json`
+- **Engine pinned**: Meshroom 2025.1.0; catalogue shipped as package data at
+  `src/reconstruct_anything/engine/catalogues/2025.1.0.json` (loaded with `load_catalogue()`)
   (103 nodes). Never use `meshroom_batch --cache` (ignored; falls back to `/tmp/MeshroomCache`).
 - **Graphs** (Task 15): template-style `.mg` written from the catalogue; node cache folders
   resolved with the source-tag graph code in one isolated module; image paths are part of every
@@ -339,7 +340,7 @@ recipe set.
 - [ ] Each recipe declares targeted traits, parameter changes each with a reason, expected effect on time/VRAM/noise, conflicts, supported engine versions
 - [ ] Composing two conflicting recipes is rejected naming the conflict (spec test 2)
 - [ ] A recipe not supporting the pinned engine version is rejected
-- [ ] Every starter recipe validates against `tests/fixtures/catalogue/2025.1.0.json`, using exact
+- [ ] Every starter recipe validates against the shipped catalogue (`load_catalogue()`), using exact
       catalogue paths (e.g. `DepthMap.sgm.sgmWSH`, `DepthMapFilter.minNumOfConsistentCams`,
       `DepthMap.tiling.tileBufferWidth`) — no names from memory or forum advice
 
