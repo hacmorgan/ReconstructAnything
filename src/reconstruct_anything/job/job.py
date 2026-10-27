@@ -106,6 +106,14 @@ class JobPaths:
         return self.root / "working_copies.json"
 
     @property
+    def mask_sets_dir(self) -> Path:
+        """One write-once folder per Mask Set version, at `<mask_sets_dir>/<name>/<digest>`.
+
+        Like image paths, a mask folder's path is part of the engine cache uid of the dense nodes.
+        """
+        return self.root / "masks"
+
+    @property
     def selections_dir(self) -> Path:
         return self.root / "selections"
 
@@ -120,6 +128,12 @@ class JobPaths:
     @property
     def evidence_dir(self) -> Path:
         return self.root / "evidence"
+
+
+def _canonical_root(jobs_root: Path) -> Path:
+    # Image and mask paths under the job are hashed into engine cache uids and must be real
+    # paths, so a jobs root reached through a symlink is resolved once, here.
+    return jobs_root.resolve()
 
 
 def make_job_id(now: datetime, name: str | None, data_path: Path) -> str:
@@ -195,7 +209,7 @@ class Job:
             ask_threshold_hours=ask_threshold_hours,
             plateau_length=plateau_length,
         )
-        paths = JobPaths(jobs_root / record.id)
+        paths = JobPaths(_canonical_root(jobs_root) / record.id)
         paths.root.mkdir(parents=True)  # FileExistsError if the job already exists
         job = cls(record, paths, clock)
         details = record.model_dump(mode="json", exclude={"ledger_seq"})
@@ -207,7 +221,7 @@ class Job:
     def open(cls, jobs_root: Path, job_id: str, clock: Clock = utc_now) -> Self:
         if not _JOB_ID.fullmatch(job_id):
             raise ValueError(f"not a job id: {job_id!r}")
-        paths = JobPaths(jobs_root / job_id)
+        paths = JobPaths(_canonical_root(jobs_root) / job_id)
         text = paths.job_file.read_text(encoding="utf-8")
         record = JobRecord.model_validate_json(text)
         if record.id != job_id:

@@ -231,6 +231,8 @@ class EffectiveChange(BaseModel):
 class ComposedRecipes(BaseModel):
     model_config = _MODEL_CONFIG
 
+    # The library's engine version: the catalogue the changes were validated against.
+    engine_version: str
     recipes: tuple[RecipeRef, ...]
     changes: tuple[EffectiveChange, ...]
     requires: tuple[str, ...]
@@ -357,6 +359,7 @@ class RecipeLibrary:
             raise RecipeError("Cannot compose: " + "; ".join(problems) + ".")
         requires = dict.fromkeys(r for recipe in recipes for r in recipe.requires)
         return ComposedRecipes(
+            engine_version=self.engine_version,
             recipes=tuple(RecipeRef(id=r.id, version=r.version) for r in recipes),
             changes=tuple(merged.values()),
             requires=tuple(requires),

@@ -144,12 +144,13 @@
     {
       "id": 15,
       "subject": "Task 15: Pipeline Configuration",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: compose base pipeline + recipes + overrides + selection + mask set + target stage into a\nvalidated, fingerprinted graph.\n\n**Files**:\n- Create: `src/reconstruct_anything/engine/pipeline_config.py`, `engine/stages.py`, `engine/graph_writer.py`\n- Test: `tests/engine/test_pipeline_config.py`, `tests/engine/test_graph_writer.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/engine/test_pipeline_config.py tests/engine/test_graph_writer.py -x`\n\n**Acceptance Criteria**:\n- [ ] Stages S1\u2013S4 map to engine nodes per the Task 4 findings\n- [ ] Changing a dense-only parameter invalidates only dense-and-later stages (spec test 3)\n- [ ] Identical configurations produce identical fingerprints (spec test 10)\n- [ ] The written graph matches the format proven in Task 4 and opens in the Meshroom GUI\n\n**Dependencies**: Tasks 13, 14",
       "blockedBy": [
         13,
         14
-      ]
+      ],
+      "notes": "Stages S1-S4 cumulative; fingerprint.py hashes all non-default settings except maxThreads/nbGPUs (superset of engine uid); FINGERPRINT_SCHEME versioning + verify() for runner; mask sets write-once at masks/<name>/<digest>; deferred_requirements; S2 caps DepthMap.downscale>=4 and Meshing.maxPoints<=1M (cap may thin thin parts: note in playbook); configure_for_job requires caller to hold job.locked(); config fingerprint covers effective graph only (Task 16 repeat detection)."
     },
     {
       "id": 16,
