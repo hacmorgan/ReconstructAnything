@@ -8,6 +8,7 @@ dependencies = [
     "moderngl==5.13.0",
     "numpy>=2",
     "pillow>=11",
+    "pydantic>=2.7",
     "trimesh>=5",
 ]
 

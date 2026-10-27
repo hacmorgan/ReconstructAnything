@@ -1,0 +1,334 @@
+import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from reconstruct_anything.job import (
+    Approval,
+    BudgetLimits,
+    Job,
+    LedgerCorruptError,
+)
+
+
+class StepClock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(seconds=1)
+        return self.now
+
+
+@pytest.fixture
+def jobs_root(tmp_path: Path) -> Path:
+    return tmp_path / "jobs"
+
+
+@pytest.fixture
+def job(jobs_root: Path) -> Job:
+    return Job.create(
+        jobs_root,
+        prompt="Reconstruct the statue",
+        data_path=Path("/data/statue photos"),
+        goals=["watertight mesh", "texture under 4k"],
+        limits=BudgetLimits(max_iterations=5, max_gpu_hours=2.0, token_budget=50_000),
+        ask_threshold_hours=1.5,
+        clock=StepClock(),
+    )
+
+
+def test_create_lays_out_job_directory_and_logs_creation(job: Job, jobs_root: Path) -> None:
+    assert job.id == "20260304-050608-statue-photos"
+    assert job.paths.root == jobs_root / job.id
+    assert job.paths.job_file.is_file()
+    (entry,) = job.ledger.entries()
+    assert (entry.seq, entry.actor, entry.action) == (1, "server", "job.created")
+    assert entry.details["prompt"] == "Reconstruct the statue"
+
+
+def test_job_reopens_identically(job: Job, jobs_root: Path) -> None:
+    job.record_usage(iterations=1, gpu_hours=0.25, wall_clock=timedelta(minutes=90))
+    job.update_budget(
+        BudgetLimits(max_wall_clock=timedelta(hours=3), max_gpu_hours=2.0),
+        actor="user",
+        reason="more time",
+    )
+    job.record_approval(
+        Approval(
+            subject="experiment-3",
+            decision="approved",
+            source="user (elicited)",
+            evidence=("evidence/e3.png",),
+            timestamp=datetime(2026, 3, 4, tzinfo=UTC),
+        ),
+        reason="long run",
+    )
+
+    reopened = Job.open(jobs_root, job.id)
+
+    assert reopened.record == job.record
+    assert reopened.ledger.entries() == job.ledger.entries()
+    assert reopened.record.budget.usage.wall_clock == timedelta(minutes=90)
+    assert reopened.record.budget.limits.max_wall_clock == timedelta(hours=3)
+    assert reopened.record.goals == ("watertight mesh", "texture under 4k")
+    assert reopened.record.ask_threshold_hours == 1.5
+    assert reopened.record.plateau_length == 3
+
+
+def test_name_overrides_data_folder_in_id(jobs_root: Path) -> None:
+    job = Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), name="My Run!/v2")
+    assert job.id.endswith("-my-run-v2")
+
+
+def test_creating_over_an_existing_job_fails(jobs_root: Path) -> None:
+    def fixed() -> datetime:
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+    Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), clock=fixed)
+    with pytest.raises(FileExistsError):
+        Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), clock=fixed)
+
+
+def test_open_unknown_job_fails(jobs_root: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        Job.open(jobs_root, "20260101-000000-nope")
+
+
+def test_record_usage_updates_budget_and_ledger(job: Job) -> None:
+    job.record_usage(iterations=2, wall_clock=timedelta(minutes=30), tokens=1000, images=40)
+    job.record_usage(iterations=1)
+
+    usage = job.record.budget.usage
+    assert (usage.iterations, usage.tokens, usage.images) == (3, 1000, 40)
+    assert usage.wall_clock == timedelta(minutes=30)
+    assert [e.action for e in job.ledger.entries()] == ["job.created"] + ["usage.recorded"] * 2
+
+
+def test_update_budget_requires_reason_and_keeps_usage(job: Job, jobs_root: Path) -> None:
+    job.record_usage(iterations=2)
+    new_limits = BudgetLimits(max_iterations=8, max_gpu_hours=2.0)
+
+    with pytest.raises(ValueError, match="reason"):
+        job.update_budget(new_limits, actor="agent", reason="")
+    job.update_budget(new_limits, actor="user", reason="user raised the cap")
+
+    reopened = Job.open(jobs_root, job.id)
+    assert reopened.record.budget.limits.max_iterations == 8
+    assert reopened.record.budget.usage.iterations == 2
+    assert reopened.ledger.entries()[-1].action == "budget.updated"
+
+
+@pytest.mark.parametrize(
+    ("source", "actor"), [("user (elicited)", "user"), ("relayed by agent", "agent")]
+)
+def test_approval_source_is_recorded(job: Job, source: str, actor: str) -> None:
+    approval = Approval(
+        subject="experiment-1",
+        decision="declined",
+        source=source,
+        user_answer="no, too slow" if source == "relayed by agent" else None,
+        timestamp=datetime(2026, 3, 4, tzinfo=UTC),
+    )
+    job.record_approval(approval, reason="asked about a 3h run")
+
+    assert job.record.approvals[-1].source == source
+    entry = job.ledger.entries()[-1]
+    assert (entry.action, entry.actor) == ("approval.recorded", actor)
+
+
+def test_relayed_approval_must_carry_verbatim_answer() -> None:
+    with pytest.raises(ValueError, match="user_answer"):
+        Approval(
+            subject="x",
+            decision="approved",
+            source="relayed by agent",
+            timestamp=datetime(2026, 3, 4, tzinfo=UTC),
+        )
+
+
+def test_tampered_ledger_blocks_mutation(job: Job) -> None:
+    job.paths.ledger_file.write_text("not json\n")
+    with pytest.raises(LedgerCorruptError):
+        job.record_usage(iterations=1)
+
+
+def test_plateau_length_must_be_positive(jobs_root: Path) -> None:
+    with pytest.raises(ValueError):
+        Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), plateau_length=0)
+
+
+@pytest.mark.parametrize("answer", ["", "  \n"])
+def test_relayed_approval_rejects_blank_answer(answer: str) -> None:
+    with pytest.raises(ValueError, match="user_answer"):
+        Approval(
+            subject="x",
+            decision="approved",
+            source="relayed by agent",
+            user_answer=answer,
+            timestamp=datetime(2026, 3, 4, tzinfo=UTC),
+        )
+
+
+def test_negative_usage_rejected_without_ledger_entry(job: Job) -> None:
+    with pytest.raises(ValueError):
+        job.record_usage(tokens=-5)
+    assert len(job.ledger.entries()) == 1
+
+
+def test_truncated_ledger_tail_is_detected_on_open(job: Job, jobs_root: Path) -> None:
+    job.record_usage(iterations=1)
+    lines = job.paths.ledger_file.read_text().splitlines()
+    job.paths.ledger_file.write_text(lines[0] + "\n")
+
+    with pytest.raises(LedgerCorruptError):
+        Job.open(jobs_root, job.id)
+
+
+def test_unicode_separators_in_prompt_and_reason_keep_job_usable(jobs_root: Path) -> None:
+    tricky = "line\u2028break\x85and\u2029more"
+    job = Job.create(jobs_root, prompt=tricky, data_path=Path("/d/x"), clock=StepClock())
+    job.update_budget(BudgetLimits(max_iterations=3), actor="agent", reason=tricky)
+
+    reopened = Job.open(jobs_root, job.id)
+    reopened.record_usage(iterations=1, reason=tricky)
+
+    assert reopened.record.prompt == tricky
+    assert [e.seq for e in reopened.ledger.entries()] == [1, 2, 3]
+
+
+def _failing_persist(*_: object) -> None:
+    raise OSError("disk went away")
+
+
+def test_crash_between_ledger_append_and_save_is_replayed_on_open(
+    job: Job, jobs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval = Approval(
+        subject="e1",
+        decision="approved",
+        source="user (elicited)",
+        timestamp=datetime(2026, 3, 4, tzinfo=UTC),
+    )
+    job.record_usage(iterations=1)
+
+    with monkeypatch.context() as crash:
+        crash.setattr(Job, "_persist", _failing_persist)
+        with pytest.raises(OSError):
+            job.record_usage(iterations=2, wall_clock=timedelta(minutes=5))
+    assert job.record.budget.usage.iterations == 1  # in-memory record not swapped
+
+    second = Job.open(jobs_root, job.id)
+    assert second.record.budget.usage.iterations == 3
+    assert second.record.budget.usage.wall_clock == timedelta(minutes=5)
+
+    with monkeypatch.context() as crash:
+        crash.setattr(Job, "_persist", _failing_persist)
+        with pytest.raises(OSError):
+            second.record_approval(approval, reason="r")
+
+    third = Job.open(jobs_root, job.id)
+    assert third.record.approvals == (approval,)
+    assert third.record.budget.usage.iterations == 3
+    assert third.record.ledger_seq == len(third.ledger.entries())
+    assert Job.open(jobs_root, job.id).record == third.record  # replay was saved
+
+
+def test_job_that_failed_to_save_refuses_further_commits(
+    job: Job, jobs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as crash:
+        crash.setattr(Job, "_persist", _failing_persist)
+        with pytest.raises(OSError):
+            job.record_usage(iterations=5)
+
+    with pytest.raises(LedgerCorruptError, match="reopen the job"):
+        job.record_usage(iterations=1)
+
+    assert Job.open(jobs_root, job.id).record.budget.usage.iterations == 5
+
+
+def test_second_job_object_on_same_directory_cannot_commit_stale(job: Job, jobs_root: Path) -> None:
+    other = Job.open(jobs_root, job.id)
+    job.record_usage(iterations=1)
+
+    with pytest.raises(LedgerCorruptError, match="reopen the job"):
+        other.record_usage(iterations=1)
+
+    assert Job.open(jobs_root, job.id).record.budget.usage.iterations == 1
+
+
+def test_nested_models_are_revalidated_before_writing(job: Job) -> None:
+    before = job.paths.ledger_file.read_text()
+    bad = BudgetLimits().model_copy(update={"max_iterations": -5})  # copy skips validation
+
+    with pytest.raises(ValueError):
+        job.update_budget(bad, actor="user", reason="r")
+    assert job.paths.ledger_file.read_text() == before
+
+
+def test_goals_must_not_be_a_bare_string(jobs_root: Path) -> None:
+    with pytest.raises(TypeError, match="goals"):
+        Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), goals="watertight")
+
+
+def test_replay_ignores_identity_keys_in_changes(job: Job, jobs_root: Path) -> None:
+    entry = job.ledger.append(
+        "server",
+        "usage.recorded",
+        details={
+            "changes": {
+                "id": "x",
+                "ledger_seq": 99,
+                "schema_version": 7,
+                "budget": {"usage": {"iterations": 4}},
+            }
+        },
+        expected_seq=1,
+    )
+
+    reopened = Job.open(jobs_root, job.id)
+
+    assert reopened.record.id == job.id
+    assert reopened.record.schema_version == 1
+    assert reopened.record.ledger_seq == entry.seq
+    assert reopened.record.budget.usage.iterations == 4
+
+
+def test_invalid_mutation_writes_nothing(job: Job) -> None:
+    before = job.paths.ledger_file.read_text()
+    with pytest.raises(ValueError):
+        job.record_usage(images=-1)
+    assert job.paths.ledger_file.read_text() == before
+
+
+@pytest.mark.parametrize("bad_id", ["../x", "..", "/etc", "a/b", "20260304-050608-"])
+def test_open_rejects_ids_that_are_not_job_ids(jobs_root: Path, bad_id: str) -> None:
+    with pytest.raises(ValueError, match="not a job id"):
+        Job.open(jobs_root, bad_id)
+
+
+def test_open_rejects_record_whose_id_differs_from_directory(job: Job, jobs_root: Path) -> None:
+    other = "20990101-000000-other"
+    shutil.copytree(job.paths.root, jobs_root / other)
+    with pytest.raises(ValueError, match="not"):
+        Job.open(jobs_root, other)
+
+
+def test_records_are_immutable_and_reject_unknown_fields(job: Job) -> None:
+    assert isinstance(job.record.goals, tuple)
+    with pytest.raises(AttributeError):
+        job.record = job.record  # type: ignore[misc]
+    text = job.paths.job_file.read_text().replace(
+        '"schema_version"', '"surprise": 1, "schema_version"'
+    )
+    job.paths.job_file.write_text(text)
+    with pytest.raises(ValueError):
+        Job.open(job.paths.root.parent, job.id)
+
+
+def test_slug_is_truncated_before_trailing_dash_is_stripped(jobs_root: Path) -> None:
+    name = "a" * 39 + "-b"
+    job = Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), name=name)
+    assert job.id.endswith("-" + "a" * 39)

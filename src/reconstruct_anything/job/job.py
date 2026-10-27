@@ -1,0 +1,230 @@
+import os
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, PositiveInt, model_validator
+
+from .budget import Budget, BudgetLimits, BudgetUsage
+from .ledger import Actor, Clock, Ledger, LedgerCorruptError, LedgerEntry, utc_now
+
+ApprovalSource = Literal["user (elicited)", "relayed by agent"]
+
+_JOB_ID = re.compile(r"\d{8}-\d{6}-[a-z0-9-]{1,40}")
+_MODEL_CONFIG = ConfigDict(
+    frozen=True, extra="forbid", ser_json_timedelta="float", revalidate_instances="always"
+)
+_NOT_REPLAYED = ("id", "ledger_seq", "schema_version")
+
+
+class Approval(BaseModel):
+    """A user decision, stored with the evidence that was shown when it was made."""
+
+    model_config = _MODEL_CONFIG
+
+    subject: str
+    decision: Literal["approved", "declined"]
+    source: ApprovalSource
+    timestamp: datetime
+    user_answer: str | None = None
+    evidence: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _relayed_keeps_verbatim_answer(self) -> Self:
+        if self.source == "relayed by agent" and not (self.user_answer or "").strip():
+            raise ValueError("a relayed approval must record a non-blank user_answer verbatim")
+        return self
+
+
+class JobRecord(BaseModel):
+    model_config = _MODEL_CONFIG
+
+    schema_version: int = 1
+    id: str
+    created_at: datetime
+    prompt: str
+    data_path: str
+    goals: tuple[str, ...] = ()
+    budget: Budget = Budget()
+    ask_threshold_hours: float | None = None
+    plateau_length: PositiveInt = 3
+    approvals: tuple[Approval, ...] = ()
+    # Last ledger entry already reflected here; lets open() spot a truncated or ahead ledger.
+    ledger_seq: int = 0
+
+
+@dataclass(frozen=True)
+class JobPaths:
+    """Every file location under a job directory; later tasks add to this."""
+
+    root: Path
+
+    @property
+    def job_file(self) -> Path:
+        return self.root / "job.json"
+
+    @property
+    def ledger_file(self) -> Path:
+        return self.root / "ledger.jsonl"
+
+
+def make_job_id(now: datetime, name: str | None, data_path: Path) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or data_path.name).lower())[:40].strip("-")
+    return f"{now:%Y%m%d-%H%M%S}-{slug or 'job'}"
+
+
+def _apply(record: JobRecord, changes: dict[str, Any]) -> JobRecord:
+    return JobRecord.model_validate({**record.model_dump(), **changes})
+
+
+def _replay(record: JobRecord, entries: list[LedgerEntry]) -> JobRecord:
+    for entry in entries[record.ledger_seq :]:
+        changes = entry.details.get("changes")
+        if changes is None:
+            raise LedgerCorruptError(f"ledger entry {entry.seq} has no changes to replay")
+        changes = {k: v for k, v in changes.items() if k not in _NOT_REPLAYED}
+        record = _apply(record, changes).model_copy(update={"ledger_seq": entry.seq})
+    return record
+
+
+class Job:
+    """Aggregate root: the record on disk plus its ledger.
+
+    The ledger is a write-ahead log: each mutation's field changes are in its entry, so a crash
+    between the ledger append and the job.json save is repaired by replay on open.
+    """
+
+    def __init__(self, record: JobRecord, paths: JobPaths, clock: Clock = utc_now) -> None:
+        self._record = record
+        self.paths = paths
+        self.ledger = Ledger(paths.ledger_file, clock)
+
+    @property
+    def record(self) -> JobRecord:
+        return self._record
+
+    @property
+    def id(self) -> str:
+        return self._record.id
+
+    @classmethod
+    def create(
+        cls,
+        jobs_root: Path,
+        *,
+        prompt: str,
+        data_path: Path,
+        goals: Sequence[str] = (),
+        limits: BudgetLimits | None = None,
+        ask_threshold_hours: float | None = None,
+        plateau_length: int = 3,
+        name: str | None = None,
+        clock: Clock = utc_now,
+    ) -> Self:
+        if isinstance(goals, str):
+            raise TypeError("goals must be a sequence of strings, not a single string")
+        now = clock()
+        record = JobRecord(
+            id=make_job_id(now, name, data_path),
+            created_at=now,
+            prompt=prompt,
+            data_path=str(data_path),
+            goals=tuple(goals),
+            budget=Budget(limits=limits or BudgetLimits()),
+            ask_threshold_hours=ask_threshold_hours,
+            plateau_length=plateau_length,
+        )
+        paths = JobPaths(jobs_root / record.id)
+        paths.root.mkdir(parents=True)  # FileExistsError if the job already exists
+        job = cls(record, paths, clock)
+        details = record.model_dump(mode="json", exclude={"ledger_seq"})
+        entry = job.ledger.append("server", "job.created", details=details)
+        job._persist(record.model_copy(update={"ledger_seq": entry.seq}))
+        return job
+
+    @classmethod
+    def open(cls, jobs_root: Path, job_id: str, clock: Clock = utc_now) -> Self:
+        if not _JOB_ID.fullmatch(job_id):
+            raise ValueError(f"not a job id: {job_id!r}")
+        paths = JobPaths(jobs_root / job_id)
+        text = paths.job_file.read_text(encoding="utf-8")
+        record = JobRecord.model_validate_json(text)
+        if record.id != job_id:
+            raise ValueError(f"{paths.job_file} holds job {record.id!r}, not {job_id!r}")
+        job = cls(record, paths, clock)
+        entries = job.ledger.entries()
+        if len(entries) < record.ledger_seq:
+            raise LedgerCorruptError(
+                f"{paths.ledger_file}: ends at seq {len(entries)}, job.json recorded "
+                f"{record.ledger_seq}"
+            )
+        if len(entries) > record.ledger_seq:
+            job._persist(_replay(record, entries))
+        return job
+
+    def record_usage(
+        self,
+        *,
+        iterations: int = 0,
+        wall_clock: timedelta = timedelta(0),
+        gpu_hours: float = 0.0,
+        tokens: int = 0,
+        images: int = 0,
+        reason: str = "",
+    ) -> None:
+        spent = BudgetUsage(
+            iterations=iterations,
+            wall_clock=wall_clock,
+            gpu_hours=gpu_hours,
+            tokens=tokens,
+            images=images,
+        )
+        budget = self._record.budget.with_usage(spent)
+        self._commit(
+            "server", "usage.recorded", reason, spent.model_dump(mode="json"), budget=budget
+        )
+
+    def update_budget(self, limits: BudgetLimits, *, actor: Actor, reason: str) -> None:
+        details = {
+            "previous": self._record.budget.limits.model_dump(mode="json"),
+            "new": limits.model_dump(mode="json"),
+        }
+        budget = self._record.budget.model_copy(update={"limits": limits})
+        self._commit(actor, "budget.updated", reason, details, budget=budget)
+
+    def record_approval(self, approval: Approval, *, reason: str) -> None:
+        actor: Actor = "user" if approval.source == "user (elicited)" else "agent"
+        approvals = (*self._record.approvals, approval)
+        self._commit(
+            actor,
+            "approval.recorded",
+            reason,
+            approval.model_dump(mode="json"),
+            approvals=approvals,
+        )
+
+    def _commit(
+        self, actor: Actor, action: str, reason: str, details: dict[str, Any], **changes: Any
+    ) -> None:
+        candidate = _apply(self._record, changes)  # validate before anything is written
+        applied = candidate.model_dump(mode="json", include=set(changes))
+        entry = self.ledger.append(
+            actor,
+            action,
+            reason,
+            {**details, "changes": applied},
+            expected_seq=self._record.ledger_seq,
+        )
+        self._persist(candidate.model_copy(update={"ledger_seq": entry.seq}))
+
+    def _persist(self, record: JobRecord) -> None:
+        tmp = self.paths.job_file.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(record.model_dump_json(indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(self.paths.job_file)
+        self._record = record

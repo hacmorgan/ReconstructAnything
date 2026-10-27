@@ -73,7 +73,7 @@
     {
       "id": 8,
       "subject": "Task 8: Job, Budget and Ledger",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: create, persist, reopen and inspect a Job; every mutation lands in an append-only ledger.\n\n**Files**:\n- Create: `src/reconstruct_anything/job/job.py`, `job/budget.py`, `job/ledger.py`, `job/__init__.py`\n- Test: `tests/job/test_job.py`, `tests/job/test_budget.py`, `tests/job/test_ledger.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/job -x`\n\n**Acceptance Criteria**:\n- [ ] A Job created with prompt, data path, optional goals and budget reopens from disk identically\n- [ ] Ledger entries carry timestamp, actor (agent/user/server), action and stated reason; existing entries cannot be rewritten\n- [ ] Budget reports used/remaining for iterations, wall-clock, GPU-hours (hard) and tokens, images (advisory)\n- [ ] Ask-threshold and plateau length (default 3) are stored per Job\n- [ ] Approvals record their source: \"user (elicited)\" or \"relayed by agent\"\n\n**Dependencies**: Task 1",
       "blockedBy": [
         1
@@ -344,5 +344,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-27T10:58:46.662546+11:00"
+  "lastUpdated": "2026-10-27T11:08:14.690806+11:00"
 }
