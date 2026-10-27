@@ -283,3 +283,25 @@ def test_create_sweeps_stale_temp_files_in_its_folder(job: Job) -> None:
     NOTES.create(job, Note(name="one", text=""), actor="server", reason="")
 
     assert not stale.exists()
+
+
+def test_record_next_runs_under_a_lock_the_caller_holds(job: Job) -> None:
+    with job.locked():
+        draft = DRAFTS.record_next(job, _draft("x"), actor="server", reason="")
+
+    assert draft.version == 1
+    assert DRAFTS.load(job, 1) == draft
+
+
+def test_record_next_refuses_a_stale_handle(job: Job, jobs_root: Path) -> None:
+    Job.open(jobs_root, job.id).log_event("server", "something.happened")
+
+    with job.locked(), pytest.raises(StaleJobError):
+        DRAFTS.record_next(job, _draft("x"), actor="server", reason="")
+    assert not (job.paths.root / "drafts").exists()
+
+
+def test_record_next_refuses_a_caller_without_the_lock(job: Job) -> None:
+    with pytest.raises(RuntimeError, match="job.locked"):
+        DRAFTS.record_next(job, _draft("x"), actor="server", reason="")
+    assert DRAFTS.latest(job) is None

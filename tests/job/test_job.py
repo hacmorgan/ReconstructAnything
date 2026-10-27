@@ -8,6 +8,7 @@ import pytest
 from reconstruct_anything.job import (
     Approval,
     BudgetLimits,
+    BudgetUsage,
     Job,
     LedgerCorruptError,
     StaleJobError,
@@ -384,6 +385,68 @@ def test_record_usage_keeps_extra_details(job: Job) -> None:
     entry = job.ledger.entries()[-1]
     assert entry.details["sample"] == "evidence/x.jpg"
     assert entry.details["images"] == 1
+
+
+def test_record_usage_can_name_its_action(job: Job, jobs_root: Path) -> None:
+    job.record_usage(iterations=1, reason="run ended", action="experiment.transitioned")
+
+    entry = job.ledger.entries()[-1]
+    assert entry.action == "experiment.transitioned"
+    assert Job.open(jobs_root, job.id).record.budget.usage.iterations == 1
+
+
+def test_an_experiment_approval_is_not_recorded_as_a_general_one(job: Job) -> None:
+    approval = Approval(
+        subject="start experiment 3",
+        decision="approved",
+        source="user (elicited)",
+        timestamp=datetime(2026, 3, 4, tzinfo=UTC),
+        experiment=3,
+        projected=BudgetUsage(iterations=1, gpu_hours=1.5),
+    )
+    with pytest.raises(ValueError, match="record_approval_decision"):
+        job.record_approval(approval, reason="over budget")
+    assert job.record.approvals == ()
+    assert len(job.ledger.entries()) == 1
+
+
+def test_require_lock_is_per_thread(job: Job) -> None:
+    errors: list[BaseException] = []
+
+    def other_thread() -> None:
+        try:
+            job.require_lock("x")
+        except RuntimeError as err:
+            errors.append(err)
+
+    with job.locked():
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join()
+    assert len(errors) == 1
+
+
+@pytest.mark.parametrize(
+    "fields", [{"experiment": 3}, {"projected": BudgetUsage(iterations=1)}, {"experiment": 0}]
+)
+def test_experiment_approval_names_experiment_and_projection_together(fields: dict) -> None:
+    with pytest.raises(ValueError):
+        Approval(
+            subject="x",
+            decision="approved",
+            source="user (elicited)",
+            timestamp=datetime(2026, 3, 4, tzinfo=UTC),
+            **fields,
+        )
+
+
+def test_require_lock_passes_only_inside_locked(job: Job) -> None:
+    with pytest.raises(RuntimeError, match="must be called while holding"):
+        job.require_lock("x")
+    with job.locked():
+        job.require_lock("x")
+    with pytest.raises(RuntimeError):
+        job.require_lock("x")
 
 
 def test_check_current_passes_for_a_fresh_handle(job: Job, jobs_root: Path) -> None:

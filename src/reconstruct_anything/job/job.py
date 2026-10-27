@@ -1,6 +1,7 @@
 import fcntl
 import os
 import re
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -41,11 +42,22 @@ class Approval(BaseModel):
     timestamp: datetime
     user_answer: str | None = None
     evidence: tuple[str, ...] = ()
+    # Set together for a decision on starting one experiment. `projected` is the job's total
+    # usage the start was projected to bring it to (usage so far, runs in flight, this run);
+    # the approval covers a start only while its projection is no larger in any hard limit.
+    experiment: PositiveInt | None = None
+    projected: BudgetUsage | None = None
 
     @model_validator(mode="after")
     def _relayed_keeps_verbatim_answer(self) -> Self:
         if self.source == "relayed by agent" and not (self.user_answer or "").strip():
             raise ValueError("a relayed approval must record a non-blank user_answer verbatim")
+        return self
+
+    @model_validator(mode="after")
+    def _experiment_and_projection_together(self) -> Self:
+        if (self.experiment is None) != (self.projected is None):
+            raise ValueError("an experiment approval names both the experiment and its projection")
         return self
 
 
@@ -129,6 +141,12 @@ class JobPaths:
     def evidence_dir(self) -> Path:
         return self.root / "evidence"
 
+    @property
+    def experiment_records_dir(self) -> Path:
+        # Not under experiments_dir: a record store sweeps its folder's temp files, and a run
+        # in flight may own temp files under experiments/<id>/.
+        return self.root / "experiment_records"
+
 
 def _canonical_root(jobs_root: Path) -> Path:
     # Image and mask paths under the job are hashed into engine cache uids and must be real
@@ -173,6 +191,7 @@ class Job:
         self.paths = paths
         self.clock = clock
         self.ledger = Ledger(paths.ledger_file, clock)
+        self._lock_owner: int | None = None
 
     @property
     def record(self) -> JobRecord:
@@ -246,10 +265,21 @@ class Job:
         """
         with self.paths.lock_file.open("a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
+            self._lock_owner = threading.get_ident()
             try:
                 yield
             finally:
+                self._lock_owner = None
                 fcntl.flock(f, fcntl.LOCK_UN)
+
+    def require_lock(self, what: str) -> None:
+        """Raise RuntimeError unless this thread is inside `locked()` on this handle.
+
+        For functions that must run under a lock their caller holds. A per-handle record of the
+        owning thread, not a check of the flock itself: it catches a caller that forgot the lock.
+        """
+        if self._lock_owner != threading.get_ident():
+            raise RuntimeError(f"{what} must be called while holding job.locked()")
 
     def check_current(self) -> None:
         """Raise StaleJobError if another handle has ledgered since this one last did.
@@ -274,7 +304,10 @@ class Job:
         images: int = 0,
         reason: str = "",
         details: Mapping[str, Any] | None = None,
-    ) -> None:
+        action: str = "usage.recorded",
+    ) -> LedgerEntry:
+        """Charge usage to the budget; `action` lets an event that spends (a run ending) ledger
+        itself and its spend as one entry."""
         spent = BudgetUsage(
             iterations=iterations,
             wall_clock=wall_clock,
@@ -283,9 +316,9 @@ class Job:
             images=images,
         )
         budget = self._record.budget.with_usage(spent)
-        self._commit(
+        return self._commit(
             "server",
-            "usage.recorded",
+            action,
             reason,
             {**_extra_details(details), **spent.model_dump(mode="json")},
             budget=budget,
@@ -313,6 +346,20 @@ class Job:
         self._commit(actor, "budget.updated", reason, details, budget=budget)
 
     def record_approval(self, approval: Approval, *, reason: str) -> None:
+        """Record a general approval; one to start an experiment is refused here.
+
+        Experiment approvals answer a ledgered request and withdraw on decline, so they go
+        through `experiments.record_approval_decision`, which checks both.
+        """
+        if approval.experiment is not None:
+            raise ValueError(
+                "an approval to start an experiment is recorded with "
+                "experiments.record_approval_decision"
+            )
+        self._record_experiment_approval(approval, reason=reason)
+
+    def _record_experiment_approval(self, approval: Approval, *, reason: str) -> None:
+        # Also the general path; called directly only by experiments.record_approval_decision.
         actor: Actor = "user" if approval.source == "user (elicited)" else "agent"
         approvals = (*self._record.approvals, approval)
         self._commit(

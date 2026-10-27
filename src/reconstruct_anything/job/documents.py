@@ -102,19 +102,34 @@ class DocumentStore[M: BaseModel]:
         details: Mapping[str, Any] | None = None,
     ) -> M:
         """Record `build(n)`, where n is one more than the highest recorded version."""
+        with job.locked():
+            return self.record_next(job, build, actor=actor, reason=reason, details=details)
+
+    def record_next(
+        self,
+        job: Job,
+        build: Callable[[int], M],
+        *,
+        actor: Actor,
+        reason: str,
+        details: Mapping[str, Any] | None = None,
+    ) -> M:
+        """As `create_next`, for a caller that already holds `job.locked()`.
+
+        For callers whose own checks must run under the same lock as the write, since the lock
+        is not re-entrant.
+        """
         if self.key_type is not int:
             raise TypeError(f"{self.kind} documents are named, not versioned")
         self._check_details(details)
-        with job.locked():
-            job.check_current()
-            recorded = self.recorded(job)
-            version = max(recorded, default=0) + 1
-            document = build(version)
-            if self._key_of(document) != version:
-                raise ValueError(
-                    f"built {self.kind} {self._key_of(document)!r}, expected {version}"
-                )
-            self._record(job, document, actor, reason, details, recorded)
+        job.require_lock(f"recording a {self.kind}")
+        job.check_current()
+        recorded = self.recorded(job)
+        version = max(recorded, default=0) + 1
+        document = build(version)
+        if self._key_of(document) != version:
+            raise ValueError(f"built {self.kind} {self._key_of(document)!r}, expected {version}")
+        self._record(job, document, actor, reason, details, recorded)
         return document
 
     def load(self, job: Job, key: Key) -> M:

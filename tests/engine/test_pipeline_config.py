@@ -506,6 +506,11 @@ def test_job_configuration_uses_the_working_copy_paths(library, job: Job) -> Non
     assert config.selection == "no-blur"
 
 
+def test_job_configuration_needs_the_caller_to_hold_the_lock(library, job: Job) -> None:
+    with pytest.raises(RuntimeError, match="job.locked"):
+        configure_for_job(job, Stage.S1, _compose(library), selection="no-blur")
+
+
 def test_job_configuration_refuses_changed_working_copies(library, job: Job) -> None:
     working_copy_path(job, "IMG_2.jpg").write_bytes(b"edited")
     with pytest.raises(PipelineConfigError, match="IMG_2.jpg"):

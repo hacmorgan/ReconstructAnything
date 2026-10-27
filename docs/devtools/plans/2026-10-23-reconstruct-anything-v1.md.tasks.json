@@ -155,13 +155,14 @@
     {
       "id": 16,
       "subject": "Task 16: Experiment model and hard rules",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: experiments with hypothesis, lineage and state machine; the server's hard rules enforced.\n\n**Files**:\n- Create: `src/reconstruct_anything/experiments/experiment.py`, `experiments/rules.py`, `experiments/__init__.py`\n- Test: `tests/experiments/test_experiment.py`, `tests/experiments/test_rules.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/experiments/test_experiment.py tests/experiments/test_rules.py -x`\n\n**Acceptance Criteria**:\n- [ ] States and transitions match spec 4.2; invalid transitions are rejected\n- [ ] A run experiment's record is immutable\n- [ ] Over-budget start refused without a recorded approval; S3 refused without an evaluated S2 in its lineage unless an override reason is given (spec test 4)\n- [ ] Start refused when the disk estimate breaches the floor (spec test 11, first half)\n- [ ] Lineage tree lists hypothesis, status and headline metrics per experiment\n\n**Dependencies**: Tasks 8, 9, 15",
       "blockedBy": [
         8,
         9,
         15
-      ]
+      ],
+      "notes": "State rebuilt from ledger; queued->cancelled added; only finish_run leaves running; approvals cover projected job total on hard limits (iterations, wall_clock, gpu_hours) and must match a ledgered request; repeat rule counts ran or in-flight; S3/S4 need evaluated succeeded S2 ancestor matching settings (incl. sparse) and image sha256s; admission callable hook for Task 17 VRAM; RunIdentity for Task 18 reattach; Task 18 rehash must compare against record.image_sha256."
     },
     {
       "id": 17,

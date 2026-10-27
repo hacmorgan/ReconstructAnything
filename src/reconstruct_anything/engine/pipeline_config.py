@@ -428,6 +428,7 @@ def configure_for_job(
     they are read. The lock is not taken here because it is not re-entrant, and the caller
     (recording an experiment) holds it across the whole operation.
     """
+    job.require_lock("configure_for_job")
     chosen = load_selection(job, selection)
     copies = load_working_copies(job).copies
     missing = [i for i in chosen.included if i not in copies]
