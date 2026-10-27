@@ -1,0 +1,63 @@
+[2026-10-28 09:31:08.768214] [0x00007f81a90fd000] [trace]   Embedded OCIO configuration file: '<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/config.ocio' found.
+Program called with the following parameters:
+ * addLandmarksToTheDensePointCloud = 0
+ * angleFactor = 15
+ * boundingBox =  Unknown Type "N11aliceVision7fuseCut11BoundingBoxE"
+ * colorizeOutput = 0
+ * contributeMarginFactor = 2
+ * densifyNbBack = 0 (default)
+ * densifyNbFront = 0 (default)
+ * densifyScale = 1 (default)
+ * depthMapsFolder = "<JOB>/cache/DepthMapFilter/8a951a343ffba47b8faeb25f3a820d4ec71ed4b1"
+ * estimateSpaceFromSfM = 1
+ * estimateSpaceMinObservationAngle = 10
+ * estimateSpaceMinObservations = 3
+ * exportDebugTetrahedralization = 0
+ * fullWeight = 1
+ * helperPointsGridSize = 10
+ * input = "<JOB>/cache/StructureFromMotion/4e2177ee64c716abc6f91741bd42d8a7beea0862/sfm.abc"
+ * invertTetrahedronBasedOnNeighborsNbIterations = 10
+ * maskBorderSize = 1 (default)
+ * maskHelperPointsWeight = 0 (default)
+ * maxCoresAvailable =  Unknown Type "j" (default)
+ * maxInputPoints = 50000000
+ * maxMemoryAvailable = 18446744073709551615 (default)
+ * maxNbConnectedHelperPoints = 50
+ * maxPoints = 1000000
+ * maxPointsPerVoxel = 1000000
+ * minAngleThreshold = 1
+ * minSolidAngleRatio = 0.2
+ * minStep = 2
+ * minVis = 2
+ * nPixelSizeBehind = 4
+ * nbSolidAngleFilteringIterations = 2
+ * output = "<JOB>/cache/Meshing/0db5ab96867951382e0b175e522cb1da0aada5ea/densePointCloud.abc"
+ * outputMesh = "<JOB>/cache/Meshing/0db5ab96867951382e0b175e522cb1da0aada5ea/mesh.obj"
+ * partitioning =  Unknown Type "17EPartitioningMode"
+ * pixSizeMarginFinalCoef = 4
+ * pixSizeMarginInitCoef = 2
+ * refineFuse = 1
+ * repartition =  Unknown Type "16ERepartitionMode"
+ * saveRawDensePointCloud = 0
+ * seed =  Unknown Type "j"
+ * simFactor = 15
+ * simGaussianSize = 10
+ * simGaussianSizeInit = 10
+ * universePercentile = 0.999 (default)
+ * verboseLevel = "info"
+ * voteFilteringForWeaklySupportedSurfaces = 1
+ * voteMarginFactor = 4
+
+[09:31:08.770515][info] Hardware:
+[09:31:08.770550][info] 	Detected core count: 24
+[09:31:08.770570][info] 	OpenMP will use 24 cores
+[09:31:08.770610][info] 	Detected available memory: 51330 Mo
+[09:31:08.770614][info] 
+[09:31:08.774897][info] Found 1 image dimension(s): 
+[09:31:08.774914][info] 	- [4032x3024]
+[09:31:08.780225][info] Overall maximum dimension: [1008x756]
+[09:31:08.780286][warning] repartitionMode: 1
+[09:31:08.780292][warning] partitioningMode: 1
+[09:31:08.780295][info] Meshing mode: multi-resolution, partitioning: single block.
+[09:31:08.780301][info] bounding Box : length: -0.0002, width: -0.0002, height: -0.0002
+[09:31:08.782610][fatal] No camera to make the reconstruction

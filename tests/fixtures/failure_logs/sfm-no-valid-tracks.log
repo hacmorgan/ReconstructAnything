@@ -1,0 +1,59 @@
+[2026-10-28 09:19:17.145301] [0x00007efc010fa000] [trace]   Embedded OCIO configuration file: '<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/config.ocio' found.
+Program called with the following parameters:
+ * bundleAdjustmentMaxOutliers = 50
+ * computeStructureColor = 1
+ * describerTypes = "dspsift"
+ * extraInfoFolder = "<JOB>/cache/StructureFromMotion/285cab315fb7b0399ff08d2ad9c9d91a67e3fdc6"
+ * featuresFolders =  = [<JOB>/cache/FeatureExtraction/c93ac8bfed1d38a59eca86d29302bb8d9d5221b9]
+ * filterTrackForks = 0
+ * initialPairA = ""
+ * initialPairB = ""
+ * input = "<JOB>/cache/CameraInit/d3073fe26446a4aea3053878596316a79ed3228c/cameraInit.sfm"
+ * interFileExtension = ".abc"
+ * localBAGraphDistance = 1
+ * localizerEstimator =  Unknown Type "N11aliceVision16robustEstimation16ERobustEstimatorE"
+ * localizerEstimatorError = 0
+ * localizerEstimatorMaxIterations = 50000
+ * lockAllIntrinsics = 0
+ * lockScenePreviouslyReconstructed = 0
+ * logIntermediateSteps = 0
+ * matchesFolders =  = [<JOB>/cache/FeatureMatching/dbd0751cf02a245decc7a4dee5084499a0f37f1e]
+ * maxAngleInitialPair = 40
+ * maxCoresAvailable =  Unknown Type "j" (default)
+ * maxImagesPerGroup = 30
+ * maxMemoryAvailable = 18446744073709551615 (default)
+ * maxNumberOfMatches = 0
+ * maxReprojectionError = 4
+ * minAngleForLandmark = 2
+ * minAngleForTriangulation = 3
+ * minAngleInitialPair = 5
+ * minInputTrackLength = 2
+ * minNbCamerasToRefinePrincipalPoint = 3
+ * minNumberOfMatches = 50000
+ * minNumberOfObservationsForTriangulation = 2
+ * nbFirstUnstableCameras = 30
+ * observationConstraint =  Unknown Type "N11aliceVision3sfm18EFeatureConstraintE"
+ * output = "<JOB>/cache/StructureFromMotion/285cab315fb7b0399ff08d2ad9c9d91a67e3fdc6/sfm.abc"
+ * outputViewsAndPoses = "<JOB>/cache/StructureFromMotion/285cab315fb7b0399ff08d2ad9c9d91a67e3fdc6/cameras.sfm"
+ * randomSeed = 5489 (default)
+ * rigMinNbCamerasForCalibration = 20
+ * useAutoTransform = 1
+ * useLocalBA = 1
+ * useOnlyMatchesFromInputFolder = 0
+ * useRigConstraint = 1
+ * verboseLevel = "info"
+
+[09:19:17.147598][info] Hardware:
+[09:19:17.147633][info] 	Detected core count: 24
+[09:19:17.147653][info] 	OpenMP will use 24 cores
+[09:19:17.147690][info] 	Detected available memory: 52554 Mo
+[09:19:17.147695][info] 
+Loading features
+0%   10   20   30   40   50   60   70   80   90   100%
+|----|----|----|----|----|----|----|----|----|----|
+***************************************************
+[09:19:17.178886][info] Fuse matches into tracks: 
+	- # tracks: 0
+	- # images in tracks: 6
+[09:19:17.178920][info] TrackLength, Occurrence
+[09:19:17.179498][fatal] No valid tracks.

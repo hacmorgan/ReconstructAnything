@@ -105,6 +105,11 @@ class JobPaths:
         return self.root / ".lock"
 
     @property
+    def run_lock_file(self) -> Path:
+        """Held by a live engine run for its whole life (the runner's), not by mutations."""
+        return self.root / ".run.lock"
+
+    @property
     def images_dir(self) -> Path:
         """One working copy per source image, at `<images_dir>/<image id>`.
 

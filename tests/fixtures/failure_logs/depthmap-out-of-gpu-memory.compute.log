@@ -1,0 +1,386 @@
+INFO:root:Plugin folder '<HOME>/opt/meshroom-2025.1.0/lib/meshroom/plugins' does not exist.
+INFO:root:Creating node 'CameraInit_1'
+INFO:root:Creating node 'ConvertSfMFormat_1'
+INFO:root:Creating node 'DepthMapFilter_1'
+INFO:root:Creating node 'DepthMap_1'
+INFO:root:Creating node 'FeatureExtraction_1'
+INFO:root:Creating node 'FeatureMatching_1'
+INFO:root:Creating node 'ImageMatching_1'
+INFO:root:Creating node 'MeshFiltering_1'
+INFO:root:Creating node 'Meshing_1'
+INFO:root:Creating node 'PrepareDenseScene_1'
+INFO:root:Creating node 'StructureFromMotion_1'
+INFO:root:Creating node 'ConvertSfMFormat_2'
+INFO:root: - elapsed time: 0:00:00.060603
+INFO:root: - elapsed time: 0:00:19.441941
+INFO:root: - elapsed time: 0:00:00.088450
+INFO:root: - elapsed time: 0:00:04.780653
+INFO:root: - elapsed time: 0:00:06.481158
+INFO:root: - elapsed time: 0:00:00.081220
+INFO:root: - elapsed time: 0:00:00.699355
+Nodes to execute:  ['CameraInit_1', 'FeatureExtraction_1', 'ImageMatching_1', 'FeatureMatching_1', 'StructureFromMotion_1', 'ConvertSfMFormat_2', 'ConvertSfMFormat_1', 'PrepareDenseScene_1', 'DepthMap_1', 'DepthMapFilter_1', 'Meshing_1', 'MeshFiltering_1']
+
+[1/12] CameraInit
+Starting Process for 'CameraInit_1'
+ - commandLine: aliceVision_cameraInit  --sensorDatabase "<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/cameraSensors.db" --lensCorrectionProfileInfo "${ALICEVISION_LENS_PROFILE_INFO}" --lensCorrectionProfileSearchIgnoreCameraModel True --defaultFieldOfView 45.0 --groupCameraFallback "folder" --rawColorInterpretation "LibRawWhiteBalancing" --viewIdMethod "metadata" --verboseLevel "info" --output "<JOB>/cache/CameraInit/2969327a87e9a862e224b39fc810d05a4acfa496/cameraInit.sfm" --allowSingleView 1 --input "<JOB>/cache/CameraInit/2969327a87e9a862e224b39fc810d05a4acfa496/viewpoints.sfm"
+ - logFile: <JOB>/cache/CameraInit/2969327a87e9a862e224b39fc810d05a4acfa496/log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_cameraInit
+
+[2/12] FeatureExtraction
+Starting Process for 'FeatureExtraction_1'
+ - commandLine: aliceVision_featureExtraction  --input "<JOB>/cache/CameraInit/2969327a87e9a862e224b39fc810d05a4acfa496/cameraInit.sfm" --masksFolder "" --maskExtension "png" --maskInvert False --describerTypes "dspsift" --describerPreset "normal" --describerQuality "normal" --contrastFiltering "GridSort" --gridFiltering True --workingColorSpace "sRGB" --forceCpuExtraction True --maxThreads 0 --verboseLevel "info" --output "<JOB>/cache/FeatureExtraction/d6a80e5b401c5cb66c4fcc77c00082d47bfc88ee" --rangeStart 0 --rangeSize 40 
+ - logFile: <JOB>/cache/FeatureExtraction/d6a80e5b401c5cb66c4fcc77c00082d47bfc88ee/0.log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_featureExtraction
+
+[3/12] ImageMatching
+Starting Process for 'ImageMatching_1'
+ - commandLine: aliceVision_imageMatching  --input "<JOB>/cache/CameraInit/2969327a87e9a862e224b39fc810d05a4acfa496/cameraInit.sfm" --featuresFolders "<JOB>/cache/FeatureExtraction/d6a80e5b401c5cb66c4fcc77c00082d47bfc88ee" --method "SequentialAndVocabularyTree" --tree "<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/vlfeat_K80L3.SIFT.tree" --weights "" --minNbImages 200 --maxDescriptors 500 --nbMatches 40 --nbNeighbors 5 --verboseLevel "info" --output "<JOB>/cache/ImageMatching/b243358dea47cad03b4d8716fe66b12643d10606/imageMatches.txt"
+ - logFile: <JOB>/cache/ImageMatching/b243358dea47cad03b4d8716fe66b12643d10606/log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_imageMatching
+
+[4/12] FeatureMatching
+Starting Process for 'FeatureMatching_1'
+ - commandLine: aliceVision_featureMatching  --input "<JOB>/cache/CameraInit/2969327a87e9a862e224b39fc810d05a4acfa496/cameraInit.sfm" --featuresFolders "<JOB>/cache/FeatureExtraction/d6a80e5b401c5cb66c4fcc77c00082d47bfc88ee" --imagePairsList "<JOB>/cache/ImageMatching/b243358dea47cad03b4d8716fe66b12643d10606/imageMatches.txt" --describerTypes "dspsift" --photometricMatchingMethod "ANN_L2" --geometricEstimator "acransac" --geometricFilterType "fundamental_matrix" --distanceRatio 0.8 --maxIteration 50000 --geometricError 0.0 --knownPosesGeometricErrorMax 5.0 --minRequired2DMotion -1.0 --maxMatches 0 --savePutativeMatches False --crossMatching False --guidedMatching False --matchFromKnownCameraPoses False --exportDebugFiles False --verboseLevel "info" --output "<JOB>/cache/FeatureMatching/e424c7f8627bf469a2b9e72ac2bc2a2f7d8605fa" --rangeStart 0 --rangeSize 20 
+ - logFile: <JOB>/cache/FeatureMatching/e424c7f8627bf469a2b9e72ac2bc2a2f7d8605fa/0.log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_featureMatching
+
+[5/12] StructureFromMotion
+Starting Process for 'StructureFromMotion_1'
+ - commandLine: aliceVision_incrementalSfM  --input "<JOB>/cache/CameraInit/2969327a87e9a862e224b39fc810d05a4acfa496/cameraInit.sfm" --featuresFolders "<JOB>/cache/FeatureExtraction/d6a80e5b401c5cb66c4fcc77c00082d47bfc88ee" --matchesFolders "<JOB>/cache/FeatureMatching/e424c7f8627bf469a2b9e72ac2bc2a2f7d8605fa" --describerTypes "dspsift" --localizerEstimator "acransac" --observationConstraint "Scale" --localizerEstimatorMaxIterations 50000 --localizerEstimatorError 0.0 --lockScenePreviouslyReconstructed False --useLocalBA True --localBAGraphDistance 1 --nbFirstUnstableCameras 30 --maxImagesPerGroup 30 --bundleAdjustmentMaxOutliers 50 --maxNumberOfMatches 0 --minNumberOfMatches 0 --minInputTrackLength 2 --minNumberOfObservationsForTriangulation 2 --minAngleForTriangulation 3.0 --minAngleForLandmark 2.0 --maxReprojectionError 4.0 --minAngleInitialPair 5.0 --maxAngleInitialPair 40.0 --useOnlyMatchesFromInputFolder False --useRigConstraint True --rigMinNbCamerasForCalibration 20 --lockAllIntrinsics False --minNbCamerasToRefinePrincipalPoint 3 --filterTrackForks False --computeStructureColor True --useAutoTransform True --initialPairA "" --initialPairB "" --interFileExtension ".abc" --logIntermediateSteps False --verboseLevel "info" --output "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc" --outputViewsAndPoses "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/cameras.sfm" --extraInfoFolder "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79"
+ - logFile: <JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_incrementalSfM
+
+[6/12] ConvertSfMFormat
+Starting Process for 'ConvertSfMFormat_2'
+ - commandLine: aliceVision_convertSfMFormat  --input "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc" --describerTypes "dspsift" --views True --intrinsics True --extrinsics True --structure True --observations True --surveys True --verboseLevel "info" --output "<JOB>/cache/ConvertSfMFormat/b8c84e45605cb0430c5c8b5f2f0f6944e17b6237/sfm.ply"
+ - logFile: <JOB>/cache/ConvertSfMFormat/b8c84e45605cb0430c5c8b5f2f0f6944e17b6237/log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_convertSfMFormat
+
+[7/12] ConvertSfMFormat
+Starting Process for 'ConvertSfMFormat_1'
+ - commandLine: aliceVision_convertSfMFormat  --input "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc" --describerTypes "dspsift" --views True --intrinsics True --extrinsics True --structure True --observations True --surveys True --verboseLevel "info" --output "<JOB>/cache/ConvertSfMFormat/fa03899378fd50a06ee273925f9b9451c88375b3/sfm.json"
+ - logFile: <JOB>/cache/ConvertSfMFormat/fa03899378fd50a06ee273925f9b9451c88375b3/log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_convertSfMFormat
+
+[8/12] PrepareDenseScene
+Starting Process for 'PrepareDenseScene_1'
+ - commandLine: aliceVision_prepareDenseScene  --input "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc" --maskExtension "png" --outputFileType "exr" --saveMetadata True --saveMatricesTxtFiles False --evCorrection False --verboseLevel "info" --output "<JOB>/cache/PrepareDenseScene/7b57929149b97a2433262a22551eac5f0c6fe941" --rangeStart 0 --rangeSize 40 INFO:root: - elapsed time: 0:00:03.543923
+INFO:root: - elapsed time: 0:00:00.410320
+ERROR:root:Error on node computation: Error on node "DepthMap_1(0)":
+Log:
+[2026-10-28 09:20:48.139371] [0x00007fda00e8e000] [trace]   Embedded OCIO configuration file: '<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/config.ocio' found.
+Program called with the following parameters:
+ * autoAdjustSmallImage = 1
+ * chooseTCamsPerTile = 1
+ * colorOptimizationEnabled = 1
+ * colorOptimizationNbIterations = 100
+ * customPatchPatternGroupSubpartsPerLevel = 56 (default)
+ * customPatchPatternSubparts =  Unknown Type "St6vectorIN11aliceVision8depthMap24CustomPatchPatternParams13SubpartParamsESaIS3_EE" (default)
+ * downscale = 1
+ * exportIntermediateCrossVolumes = 0
+ * exportIntermediateDepthSimMaps = 0
+ * exportIntermediateNormalMaps = 0
+ * exportIntermediateTopographicCutVolumes = 0
+ * exportIntermediateVolume9pCsv = 0
+ * exportIntermediateVolumes = 0
+ * exportTilePattern = 0
+ * imagesFolder = "<JOB>/cache/PrepareDenseScene/7b57929149b97a2433262a22551eac5f0c6fe941"
+ * input = "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc"
+ * maxCoresAvailable =  Unknown Type "j" (default)
+ * maxMemoryAvailable = 18446744073709551615 (default)
+ * maxTCams = 10
+ * maxViewAngle = 70
+ * minViewAngle = 2
+ * nbGPUs = 0
+ * output = "<JOB>/cache/DepthMap/87039584e7060dc4ab5263e440a8f1d0e54bf488"
+ * rangeSize = 12
+ * rangeStart = 0
+ * refineEnabled = 1
+ * refineGammaC = 15.5
+ * refineGammaP = 8
+ * refineHalfNbDepths = 15
+ * refineInterpolateMiddleDepth = 0
+ * refineMaxTCamsPerTile = 4
+ * refineScale = 1
+ * refineSigma = 15
+ * refineStepXY = 1
+ * refineSubsampling = 10
+ * refineUseConsistentScale = 0
+ * refineUseCustomPatchPattern = 0
+ * refineWSH = 3
+ * sgmDepthListPerTile = 1
+ * sgmDepthThicknessInflate = 0
+ * sgmFilteringAxes = "YX"
+ * sgmGammaC = 5.5
+ * sgmGammaP = 8
+ * sgmMaxDepths = 5000
+ * sgmMaxSimilarity = 1
+ * sgmMaxTCamsPerTile = 4
+ * sgmP1 = 10
+ * sgmP2Weighting = 100
+ * sgmScale = 2
+ * sgmSeedsRangeInflate = 0.2
+ * sgmStepXY = 2
+ * sgmStepZ = -1
+ * sgmUseConsistentScale = 0
+ * sgmUseCustomPatchPattern = 0
+ * sgmUseSfmSeeds = 1
+ * sgmWSH = 4
+ * tileBufferHeight = 2000
+ * tileBufferWidth = 2000
+ * tilePadding = 64
+ * verboseLevel = "info"
+
+[09:20:48.141897][info] Hardware:
+[09:20:48.141931][info] 	Detected core count: 24
+[09:20:48.141952][info] 	OpenMP will use 24 cores
+[09:20:48.141991][info] 	Detected available memory: 52163 Mo
+[09:20:48.141995][info] 
+[09:20:48.142006][info] CUDA-Enabled GPU.
+Device information:
+	- id:                      0
+	- name:                    NVIDIA GeForce GTX 980
+	- compute capability:      5.2
+	- clock frequency (kHz):   1329000
+	- total device memory:     4028 MB 
+	- device memory available: 2923 MB 
+	- per-block shared memory: 49152
+	- warp size:               32
+	- max threads per block:   1024
+	- max threads per SM(X):   2048
+	- max block sizes:         {1024,1024,64}
+	- max grid sizes:          {2147483647,65535,65535}
+	- max 2D array texture:    {65536,65536}
+	- max 3D array texture:    {4096,4096,4096}
+	- max 2D linear texture:   {65536,65536,1048544}
+	- max 2D layered texture:  {16384,16384,2048}
+	- number of SM(x)s:        16
+	- registers per SM(x):     65536
+	- registers per block:     65536
+	- concurrent kernels:      yes
+	- mapping host memory:     yes
+	- unified addressing:      yes
+	- texture alignment:       512 byte
+	- pitch alignment:         32 byte
+CUDA build version: 12.1
+[09:20:48.194583][info] Supported CUDA-Enabled GPU detected.
+[09:20:48.199689][info] Found 1 image dimension(s): 
+[09:20:48.199705][info] 	- [4032x3024]
+[09:20:48.207971][info] Overall maximum dimension: [4032x3024]
+[09:20:48.208002][info] Tiling information: 
+	- parameters: 
+	      - buffer width:  2000 px
+	      - buffer height: 2000 px
+	      - padding: 64 px
+	- maximum downscale:  4
+	- maximum image width:  4032 px
+	- maximum image height: 3024 px
+	- maximum effective tile width:  1872 px
+	- maximum effective tile height: 1872 px
+	- # tiles on X-side: 3
+	- # tiles on Y-side: 2
+	- effective tile width:  1344 px
+	- effective tile height: 1512 px
+	- tile list: 
+	   - tile (1/6) size: 1408x1576 px, roi: [x: 0-1408, y: 0-1576]
+	   - tile (2/6) size: 1408x1512 px, roi: [x: 0-1408, y: 1512-3024]
+	   - tile (3/6) size: 1408x1576 px, roi: [x: 1344-2752, y: 0-1576]
+	   - tile (4/6) size: 1408x1512 px, roi: [x: 1344-2752, y: 1512-3024]
+	   - tile (5/6) size: 1344x1576 px, roi: [x: 2688-4032, y: 0-1576]
+	   - tile (6/6) size: 1344x1512 px, roi: [x: 2688-4032, y: 1512-3024]
+[09:20:48.208022][info] SGM parameters:
+	- scale: 2
+	- stepXY: 2
+[09:20:48.208037][info] Refine parameters:
+	- scale: 1
+	- stepXY: 1
+[09:20:48.208202][info] Number of GPU devices: 1, number of CPU threads: 24
+[09:20:48.211747][info] Found only 5/10 nearest cameras for view id: 190423512
+[09:20:48.223528][info] Found only 4/10 nearest cameras for view id: 221698355
+[09:20:48.237074][info] Found only 5/10 nearest cameras for view id: 461383259
+[09:20:48.254430][info] Found only 4/10 nearest cameras for view id: 966021636
+[09:20:48.267750][info] Found only 5/10 nearest cameras for view id: 1479605535
+[09:20:48.279210][info] Found only 3/10 nearest cameras for view id: 1857692916
+[09:20:48.395468][info] Device memory:
+	- available: 2339.05 MB
+	- requirement for the first tile: 4364.99 MB
+	- # computation buffers per tile: 2830.1 MB (Sgm: 2462.91 MB, Refine: 367.188 MB)
+	- # input images (R + 10 Ts): 1534.89 MB (single mipmap image size: 139.535 MB)
+[09:20:48.395491][info] Parallelization:
+	- # tiles per image: 6
+	- # simultaneous depth maps computation: 0
+	- # simultaneous tiles computation: 0
+================================================================================
+====================== Command line failed with an error =======================
+Not enough GPU memory to compute a single tile.
+================================================================================
+
+WARNING:root:Downgrade status on node 'DepthMapFilter_1(0)' from Status.SUBMITTED to Status.NONE
+WARNING:root:Downgrade status on node 'MeshFiltering_1' from Status.SUBMITTED to Status.NONE
+WARNING:root:Downgrade status on node 'Meshing_1' from Status.SUBMITTED to Status.NONE
+Traceback (most recent call last):
+  File "/usr/local/lib64/python3.11/site-packages/cx_Freeze/initscripts/__startup__.py", line 140, in run
+  File "/opt/Meshroom/setupInitScriptUnix.py", line 47, in run
+  File "bin/meshroom_compute", line 113, in <module>
+  File "/opt/Meshroom/meshroom/core/graph.py", line 1677, in executeGraph
+  File "/opt/Meshroom/meshroom/core/node.py", line 502, in process
+  File "/opt/Meshroom/meshroom/core/desc/node.py", line 298, in processChunk
+  File "/opt/Meshroom/meshroom/core/desc/node.py", line 207, in executeChunkCommandLine
+RuntimeError: Error on node "DepthMap_1(0)":
+Log:
+[2026-10-28 09:20:48.139371] [0x00007fda00e8e000] [trace]   Embedded OCIO configuration file: '<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/config.ocio' found.
+Program called with the following parameters:
+ * autoAdjustSmallImage = 1
+ * chooseTCamsPerTile = 1
+ * colorOptimizationEnabled = 1
+ * colorOptimizationNbIterations = 100
+ * customPatchPatternGroupSubpartsPerLevel = 56 (default)
+ * customPatchPatternSubparts =  Unknown Type "St6vectorIN11aliceVision8depthMap24CustomPatchPatternParams13SubpartParamsESaIS3_EE" (default)
+ * downscale = 1
+ * exportIntermediateCrossVolumes = 0
+ * exportIntermediateDepthSimMaps = 0
+ * exportIntermediateNormalMaps = 0
+ * exportIntermediateTopographicCutVolumes = 0
+ * exportIntermediateVolume9pCsv = 0
+ * exportIntermediateVolumes = 0
+ * exportTilePattern = 0
+ * imagesFolder = "<JOB>/cache/PrepareDenseScene/7b57929149b97a2433262a22551eac5f0c6fe941"
+ * input = "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc"
+ * maxCoresAvailable =  Unknown Type "j" (default)
+ * maxMemoryAvailable = 18446744073709551615 (default)
+ * maxTCams = 10
+ * maxViewAngle = 70
+ * minViewAngle = 2
+ * nbGPUs = 0
+ * output = "<JOB>/cache/DepthMap/87039584e7060dc4ab5263e440a8f1d0e54bf488"
+ * rangeSize = 12
+ * rangeStart = 0
+ * refineEnabled = 1
+ * refineGammaC = 15.5
+ * refineGammaP = 8
+ * refineHalfNbDepths = 15
+ * refineInterpolateMiddleDepth = 0
+ * refineMaxTCamsPerTile = 4
+ * refineScale = 1
+ * refineSigma = 15
+ * refineStepXY = 1
+ * refineSubsampling = 10
+ * refineUseConsistentScale = 0
+ * refineUseCustomPatchPattern = 0
+ * refineWSH = 3
+ * sgmDepthListPerTile = 1
+ * sgmDepthThicknessInflate = 0
+ * sgmFilteringAxes = "YX"
+ * sgmGammaC = 5.5
+ * sgmGammaP = 8
+ * sgmMaxDepths = 5000
+ * sgmMaxSimilarity = 1
+ * sgmMaxTCamsPerTile = 4
+ * sgmP1 = 10
+ * sgmP2Weighting = 100
+ * sgmScale = 2
+ * sgmSeedsRangeInflate = 0.2
+ * sgmStepXY = 2
+ * sgmStepZ = -1
+ * sgmUseConsistentScale = 0
+ * sgmUseCustomPatchPattern = 0
+ * sgmUseSfmSeeds = 1
+ * sgmWSH = 4
+ * tileBufferHeight = 2000
+ * tileBufferWidth = 2000
+ * tilePadding = 64
+ * verboseLevel = "info"
+
+[09:20:48.141897][info] Hardware:
+[09:20:48.141931][info] 	Detected core count: 24
+[09:20:48.141952][info] 	OpenMP will use 24 cores
+[09:20:48.141991][info] 	Detected available memory: 52163 Mo
+[09:20:48.141995][info] 
+[09:20:48.142006][info] CUDA-Enabled GPU.
+Device information:
+	- id:                      0
+	- name:                    NVIDIA GeForce GTX 980
+	- compute capability:      5.2
+	- clock frequency (kHz):   1329000
+	- total device memory:     4028 MB 
+	- device memory available: 2923 MB 
+	- per-block shared memory: 49152
+	- warp size:               32
+	- max threads per block:   1024
+	- max threads per SM(X):   2048
+	- max block sizes:         {1024,1024,64}
+	- max grid sizes:          {2147483647,65535,65535}
+	- max 2D array texture:    {65536,65536}
+	- max 3D array texture:    {4096,4096,4096}
+	- max 2D linear texture:   {65536,65536,1048544}
+	- max 2D layered texture:  {16384,16384,2048}
+	- number of SM(x)s:        16
+	- registers per SM(x):     65536
+	- registers per block:     65536
+	- concurrent kernels:      yes
+	- mapping host memory:     yes
+	- unified addressing:      yes
+	- texture alignment:       512 byte
+	- pitch alignment:         32 byte
+CUDA build version: 12.1
+[09:20:48.194583][info] Supported CUDA-Enabled GPU detected.
+[09:20:48.199689][info] Found 1 image dimension(s): 
+[09:20:48.199705][info] 	- [4032x3024]
+[09:20:48.207971][info] Overall maximum dimension: [4032x3024]
+[09:20:48.208002][info] Tiling information: 
+	- parameters: 
+	      - buffer width:  2000 px
+	      - buffer height: 2000 px
+	      - padding: 64 px
+	- maximum downscale:  4
+	- maximum image width:  4032 px
+	- maximum image height: 3024 px
+	- maximum effective tile width:  1872 px
+	- maximum effective tile height: 1872 px
+	- # tiles on X-side: 3
+	- # tiles on Y-side: 2
+	- effective tile width:  1344 px
+	- effective tile height: 1512 px
+	- tile list: 
+	   - tile (1/6) size: 1408x1576 px, roi: [x: 0-1408, y: 0-1576]
+	   - tile (2/6) size: 1408x1512 px, roi: [x: 0-1408, y: 1512-3024]
+	   - tile (3/6) size: 1408x1576 px, roi: [x: 1344-2752, y: 0-1576]
+	   - tile (4/6) size: 1408x1512 px, roi: [x: 1344-2752, y: 1512-3024]
+	   - tile (5/6) size: 1344x1576 px, roi: [x: 2688-4032, y: 0-1576]
+	   - tile (6/6) size: 1344x1512 px, roi: [x: 2688-4032, y: 1512-3024]
+[09:20:48.208022][info] SGM parameters:
+	- scale: 2
+	- stepXY: 2
+[09:20:48.208037][info] Refine parameters:
+	- scale: 1
+	- stepXY: 1
+[09:20:48.208202][info] Number of GPU devices: 1, number of CPU threads: 24
+[09:20:48.211747][info] Found only 5/10 nearest cameras for view id: 190423512
+[09:20:48.223528][info] Found only 4/10 nearest cameras for view id: 221698355
+[09:20:48.237074][info] Found only 5/10 nearest cameras for view id: 461383259
+[09:20:48.254430][info] Found only 4/10 nearest cameras for view id: 966021636
+[09:20:48.267750][info] Found only 5/10 nearest cameras for view id: 1479605535
+[09:20:48.279210][info] Found only 3/10 nearest cameras for view id: 1857692916
+[09:20:48.395468][info] Device memory:
+	- available: 2339.05 MB
+	- requirement for the first tile: 4364.99 MB
+	- # computation buffers per tile: 2830.1 MB (Sgm: 2462.91 MB, Refine: 367.188 MB)
+	- # input images (R + 10 Ts): 1534.89 MB (single mipmap image size: 139.535 MB)
+[09:20:48.395491][info] Parallelization:
+	- # tiles per image: 6
+	- # simultaneous depth maps computation: 0
+	- # simultaneous tiles computation: 0
+================================================================================
+====================== Command line failed with an error =======================
+Not enough GPU memory to compute a single tile.
+================================================================================
+
+
+ - logFile: <JOB>/cache/PrepareDenseScene/7b57929149b97a2433262a22551eac5f0c6fe941/0.log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_prepareDenseScene
+
+[9/12] DepthMap
+Starting Process for 'DepthMap_1'
+ - commandLine: aliceVision_depthMapEstimation  --input "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc" --imagesFolder "<JOB>/cache/PrepareDenseScene/7b57929149b97a2433262a22551eac5f0c6fe941" --downscale "1" --minViewAngle 2.0 --maxViewAngle 70.0 --tileBufferWidth 2000 --tileBufferHeight 2000 --tilePadding 64 --autoAdjustSmallImage True --chooseTCamsPerTile True --maxTCams 10 --sgmScale 2 --sgmStepXY 2 --sgmStepZ -1 --sgmMaxTCamsPerTile 4 --sgmWSH 4 --sgmUseSfmSeeds True --sgmSeedsRangeInflate 0.2 --sgmDepthThicknessInflate 0.0 --sgmMaxSimilarity 1.0 --sgmGammaC 5.5 --sgmGammaP 8.0 --sgmP1 10.0 --sgmP2Weighting 100.0 --sgmMaxDepths 5000 --sgmFilteringAxes "YX" --sgmDepthListPerTile True --sgmUseConsistentScale False --refineEnabled True --refineScale 1 --refineStepXY 1 --refineMaxTCamsPerTile 4 --refineSubsampling 10 --refineHalfNbDepths 15 --refineWSH 3 --refineSigma 15.0 --refineGammaC 15.5 --refineGammaP 8.0 --refineInterpolateMiddleDepth False --refineUseConsistentScale False --colorOptimizationEnabled True --colorOptimizationNbIterations 100 --sgmUseCustomPatchPattern False --refineUseCustomPatchPattern False --exportIntermediateDepthSimMaps False --exportIntermediateNormalMaps False --exportIntermediateVolumes False --exportIntermediateCrossVolumes False --exportIntermediateTopographicCutVolumes False --exportIntermediateVolume9pCsv False --exportTilePattern False --nbGPUs 0 --verboseLevel "info" --output "<JOB>/cache/DepthMap/87039584e7060dc4ab5263e440a8f1d0e54bf488" --rangeStart 0 --rangeSize 12 
+ - logFile: <JOB>/cache/DepthMap/87039584e7060dc4ab5263e440a8f1d0e54bf488/0.log
+ - command full path: <HOME>/opt/meshroom-2025.1.0/aliceVision/bin/aliceVision_depthMapEstimation

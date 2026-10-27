@@ -1,0 +1,146 @@
+[2026-10-28 09:20:48.139371] [0x00007fda00e8e000] [trace]   Embedded OCIO configuration file: '<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/config.ocio' found.
+Program called with the following parameters:
+ * autoAdjustSmallImage = 1
+ * chooseTCamsPerTile = 1
+ * colorOptimizationEnabled = 1
+ * colorOptimizationNbIterations = 100
+ * customPatchPatternGroupSubpartsPerLevel = 56 (default)
+ * customPatchPatternSubparts =  Unknown Type "St6vectorIN11aliceVision8depthMap24CustomPatchPatternParams13SubpartParamsESaIS3_EE" (default)
+ * downscale = 1
+ * exportIntermediateCrossVolumes = 0
+ * exportIntermediateDepthSimMaps = 0
+ * exportIntermediateNormalMaps = 0
+ * exportIntermediateTopographicCutVolumes = 0
+ * exportIntermediateVolume9pCsv = 0
+ * exportIntermediateVolumes = 0
+ * exportTilePattern = 0
+ * imagesFolder = "<JOB>/cache/PrepareDenseScene/7b57929149b97a2433262a22551eac5f0c6fe941"
+ * input = "<JOB>/cache/StructureFromMotion/bb42a69293df13764203e6944de997cf8cf28b79/sfm.abc"
+ * maxCoresAvailable =  Unknown Type "j" (default)
+ * maxMemoryAvailable = 18446744073709551615 (default)
+ * maxTCams = 10
+ * maxViewAngle = 70
+ * minViewAngle = 2
+ * nbGPUs = 0
+ * output = "<JOB>/cache/DepthMap/87039584e7060dc4ab5263e440a8f1d0e54bf488"
+ * rangeSize = 12
+ * rangeStart = 0
+ * refineEnabled = 1
+ * refineGammaC = 15.5
+ * refineGammaP = 8
+ * refineHalfNbDepths = 15
+ * refineInterpolateMiddleDepth = 0
+ * refineMaxTCamsPerTile = 4
+ * refineScale = 1
+ * refineSigma = 15
+ * refineStepXY = 1
+ * refineSubsampling = 10
+ * refineUseConsistentScale = 0
+ * refineUseCustomPatchPattern = 0
+ * refineWSH = 3
+ * sgmDepthListPerTile = 1
+ * sgmDepthThicknessInflate = 0
+ * sgmFilteringAxes = "YX"
+ * sgmGammaC = 5.5
+ * sgmGammaP = 8
+ * sgmMaxDepths = 5000
+ * sgmMaxSimilarity = 1
+ * sgmMaxTCamsPerTile = 4
+ * sgmP1 = 10
+ * sgmP2Weighting = 100
+ * sgmScale = 2
+ * sgmSeedsRangeInflate = 0.2
+ * sgmStepXY = 2
+ * sgmStepZ = -1
+ * sgmUseConsistentScale = 0
+ * sgmUseCustomPatchPattern = 0
+ * sgmUseSfmSeeds = 1
+ * sgmWSH = 4
+ * tileBufferHeight = 2000
+ * tileBufferWidth = 2000
+ * tilePadding = 64
+ * verboseLevel = "info"
+
+[09:20:48.141897][info] Hardware:
+[09:20:48.141931][info] 	Detected core count: 24
+[09:20:48.141952][info] 	OpenMP will use 24 cores
+[09:20:48.141991][info] 	Detected available memory: 52163 Mo
+[09:20:48.141995][info] 
+[09:20:48.142006][info] CUDA-Enabled GPU.
+Device information:
+	- id:                      0
+	- name:                    NVIDIA GeForce GTX 980
+	- compute capability:      5.2
+	- clock frequency (kHz):   1329000
+	- total device memory:     4028 MB 
+	- device memory available: 2923 MB 
+	- per-block shared memory: 49152
+	- warp size:               32
+	- max threads per block:   1024
+	- max threads per SM(X):   2048
+	- max block sizes:         {1024,1024,64}
+	- max grid sizes:          {2147483647,65535,65535}
+	- max 2D array texture:    {65536,65536}
+	- max 3D array texture:    {4096,4096,4096}
+	- max 2D linear texture:   {65536,65536,1048544}
+	- max 2D layered texture:  {16384,16384,2048}
+	- number of SM(x)s:        16
+	- registers per SM(x):     65536
+	- registers per block:     65536
+	- concurrent kernels:      yes
+	- mapping host memory:     yes
+	- unified addressing:      yes
+	- texture alignment:       512 byte
+	- pitch alignment:         32 byte
+CUDA build version: 12.1
+[09:20:48.194583][info] Supported CUDA-Enabled GPU detected.
+[09:20:48.199689][info] Found 1 image dimension(s): 
+[09:20:48.199705][info] 	- [4032x3024]
+[09:20:48.207971][info] Overall maximum dimension: [4032x3024]
+[09:20:48.208002][info] Tiling information: 
+	- parameters: 
+	      - buffer width:  2000 px
+	      - buffer height: 2000 px
+	      - padding: 64 px
+	- maximum downscale:  4
+	- maximum image width:  4032 px
+	- maximum image height: 3024 px
+	- maximum effective tile width:  1872 px
+	- maximum effective tile height: 1872 px
+	- # tiles on X-side: 3
+	- # tiles on Y-side: 2
+	- effective tile width:  1344 px
+	- effective tile height: 1512 px
+	- tile list: 
+	   - tile (1/6) size: 1408x1576 px, roi: [x: 0-1408, y: 0-1576]
+	   - tile (2/6) size: 1408x1512 px, roi: [x: 0-1408, y: 1512-3024]
+	   - tile (3/6) size: 1408x1576 px, roi: [x: 1344-2752, y: 0-1576]
+	   - tile (4/6) size: 1408x1512 px, roi: [x: 1344-2752, y: 1512-3024]
+	   - tile (5/6) size: 1344x1576 px, roi: [x: 2688-4032, y: 0-1576]
+	   - tile (6/6) size: 1344x1512 px, roi: [x: 2688-4032, y: 1512-3024]
+[09:20:48.208022][info] SGM parameters:
+	- scale: 2
+	- stepXY: 2
+[09:20:48.208037][info] Refine parameters:
+	- scale: 1
+	- stepXY: 1
+[09:20:48.208202][info] Number of GPU devices: 1, number of CPU threads: 24
+[09:20:48.211747][info] Found only 5/10 nearest cameras for view id: 190423512
+[09:20:48.223528][info] Found only 4/10 nearest cameras for view id: 221698355
+[09:20:48.237074][info] Found only 5/10 nearest cameras for view id: 461383259
+[09:20:48.254430][info] Found only 4/10 nearest cameras for view id: 966021636
+[09:20:48.267750][info] Found only 5/10 nearest cameras for view id: 1479605535
+[09:20:48.279210][info] Found only 3/10 nearest cameras for view id: 1857692916
+[09:20:48.395468][info] Device memory:
+	- available: 2339.05 MB
+	- requirement for the first tile: 4364.99 MB
+	- # computation buffers per tile: 2830.1 MB (Sgm: 2462.91 MB, Refine: 367.188 MB)
+	- # input images (R + 10 Ts): 1534.89 MB (single mipmap image size: 139.535 MB)
+[09:20:48.395491][info] Parallelization:
+	- # tiles per image: 6
+	- # simultaneous depth maps computation: 0
+	- # simultaneous tiles computation: 0
+================================================================================
+====================== Command line failed with an error =======================
+Not enough GPU memory to compute a single tile.
+================================================================================

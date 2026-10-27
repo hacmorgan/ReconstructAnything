@@ -167,22 +167,24 @@
     {
       "id": 17,
       "subject": "Task 17: Cost Model",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: time, VRAM and disk estimates per stage with uncertainty, learning from history.\n\n**Files**:\n- Create: `src/reconstruct_anything/experiments/cost_model.py`\n- Create: `src/reconstruct_anything/experiments/cost_seed.json` (from Task 2 timings)\n- Test: `tests/experiments/test_cost_model.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/experiments/test_cost_model.py -x`\n\n**Acceptance Criteria**:\n- [ ] Estimates cover only stages a configuration invalidates\n- [ ] Uncertainty narrows as completed experiments are recorded\n- [ ] Disk estimate is produced alongside time and VRAM\n\n**Dependencies**: Tasks 2, 15",
       "blockedBy": [
         2,
         15
-      ]
+      ],
+      "notes": "Per-node log-normal rates (Student-t); DepthMap VRAM = first-tile requirement from AliceVision plan /0.80 + 256 MiB margin (tuned to enzo ~142 MiB context; derive per host before 3090 adapter); learns requirements from logs, never observed peaks; OOM blocks retry until clearly more free; admission_override_reason (disk not overridable). Follow-up for Task 19: observe should read RunResult.vram_requirement_bytes directly."
     },
     {
       "id": 18,
       "subject": "Task 18: Meshroom Runner and failure classification",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: run a configuration to a stage asynchronously on enzo, report progress, classify failures,\nsurvive server restarts.\n\n**Files**:\n- Create: `src/reconstruct_anything/experiments/runner.py` (port), `experiments/meshroom_runner.py`, `experiments/failures.py`\n- Test: `tests/experiments/test_failures.py` (log fixtures), `tests/experiments/test_meshroom_runner.py` (`engine` marker)\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/experiments/test_failures.py -x && ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/experiments/test_meshroom_runner.py -x'`\n\n**Acceptance Criteria**:\n- [ ] Start returns immediately; wait-with-timeout returns progress, current node and a log excerpt\n- [ ] Failures classified: out of GPU memory, SfM not converged, too few cameras, empty dense cloud, out of disk, other \u2014 each with suggested remedies; never retried automatically\n- [ ] Free space is monitored during a run; reaching the floor cancels cleanly as out of disk (spec test 11)\n- [ ] A server killed mid-run reattaches to the run on Job reopen (spec test 9)\n- [ ] A forced OOM is classified with a remedy and not retried (spec test 14)\n\n**Dependencies**: Tasks 4, 16",
       "blockedBy": [
         4,
         16
-      ]
+      ],
+      "notes": "Detached supervisor parents meshroom_compute; flock run lock passed down; pidfd + start-time + boot-id verified signals only; nodes_to_process mirrors dfsToProcess; whole stage graph run (no --toNode: converts are leaves); SfM <3 cameras computed this run fails, <50% registered is a warning; orphan()/stop_orphan; all non-SUCCESS folders removed after runs. Engine tests on enzo: S1 mini6 ~32 s."
     },
     {
       "id": 19,

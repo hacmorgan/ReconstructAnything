@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "provenance": "Measured on enzo (GTX 980, 4096 MiB; desktop baseline 1966 MiB) with Meshroom 2025.1.0 on alicevision/dataset_monstree mini6 (6 JPEGs, 4032x3024), photogrammetry template at default settings. Seconds are each node's status elapsedTime; VRAM is the nvidia-smi memory.used peak above the pre-run baseline, sampled every 500 ms; disk is `du -sb` of the node's cache folder after the run. Sources: Spike 0 (docs/devtools/spikes/2026-10-spike0-engine.md; all nodes unless noted) and Spike 2 (2026-10-spike2-graph.md; ConvertSfMFormat, GPU SIFT). Each node's `source` says where its figures came from.",
+  "reference": {
+    "engine_version": "2025.1.0",
+    "dataset": "dataset_monstree/mini6",
+    "images": 6,
+    "width": 4032,
+    "height": 3024,
+    "host": "enzo",
+    "gpu": "NVIDIA GeForce GTX 980",
+    "gpu_total_bytes": 4294967296,
+    "baseline_vram_bytes": 2061500416,
+    "settings": {
+      "DepthMap.downscale": 2,
+      "DepthMap.maxTCams": 10,
+      "DepthMap.tiling.tileBufferWidth": 1024,
+      "DepthMap.tiling.tileBufferHeight": 1024,
+      "DepthMap.sgm.sgmScale": 2,
+      "DepthMap.sgm.sgmStepXY": 2,
+      "DepthMap.sgm.sgmMaxDepths": 1500,
+      "DepthMap.refine.refineScale": 1,
+      "DepthMap.refine.refineStepXY": 1,
+      "DepthMap.refine.refineHalfNbDepths": 15,
+      "FeatureExtraction.describerTypes": [
+        "dspsift"
+      ],
+      "FeatureExtraction.describerPreset": "normal",
+      "FeatureExtraction.describerQuality": "normal",
+      "FeatureExtraction.maxNbFeatures": 0,
+      "FeatureExtraction.forceCpuExtraction": true,
+      "ImageMatching.method": "SequentialAndVocabularyTree",
+      "ImageMatching.minNbImages": 200,
+      "ImageMatching.nbMatches": 40,
+      "ImageMatching.nbNeighbors": 5
+    },
+    "settings_source": "The photogrammetry template's defaults, as Spike 0 ran them; the DepthMap values are as echoed at the top of its DepthMap_1 0.log"
+  },
+  "nodes": [
+    {
+      "node": "CameraInit_1",
+      "seconds": 0.1,
+      "disk_bytes": 59903,
+      "source": "Spike 0 full run"
+    },
+    {
+      "node": "FeatureExtraction_1",
+      "variant": "cpu",
+      "seconds": 19.1,
+      "peak_vram_bytes": 77594624,
+      "disk_bytes": 19259300,
+      "source": "Spike 0 full run (dspsift, CPU). The 74 MiB is a CUDA context only: the node runs on the CPU, so it is not admitted"
+    },
+    {
+      "node": "FeatureExtraction_1",
+      "variant": "gpu",
+      "seconds": 2.3,
+      "peak_vram_bytes": 1458569216,
+      "disk_bytes": 19259300,
+      "source": "Spike 2 GPU test (describerTypes sift, forceCpuExtraction false): 2.3 s, peak 1962 -> 3353 MiB. Disk not measured; assumed equal to the CPU run's",
+      "settings": {
+        "FeatureExtraction.describerTypes": [
+          "sift"
+        ],
+        "FeatureExtraction.forceCpuExtraction": false
+      }
+    },
+    {
+      "node": "ImageMatching_1",
+      "seconds": 0.1,
+      "disk_bytes": 7900,
+      "source": "Spike 0 full run"
+    },
+    {
+      "node": "FeatureMatching_1",
+      "seconds": 4.7,
+      "disk_bytes": 163322,
+      "source": "Spike 0 full run"
+    },
+    {
+      "node": "StructureFromMotion_1",
+      "seconds": 6.4,
+      "disk_bytes": 1271551,
+      "source": "Spike 0 full run"
+    },
+    {
+      "node": "ConvertSfMFormat_1",
+      "seconds": 0.4,
+      "disk_bytes": 5741899,
+      "source": "Spike 2 verify job (json; FeatureExtraction.describerPreset high)"
+    },
+    {
+      "node": "ConvertSfMFormat_2",
+      "seconds": 0.07,
+      "disk_bytes": 169805,
+      "source": "Spike 2 verify job (ply; FeatureExtraction.describerPreset high)"
+    },
+    {
+      "node": "PrepareDenseScene_1",
+      "seconds": 3.5,
+      "disk_bytes": 282000000,
+      "source": "Spike 0 full run; disk from the write-up's ~47 MB undistorted EXR per view (the folder was emptied before it was measured)"
+    },
+    {
+      "node": "DepthMap_1",
+      "seconds": 45.0,
+      "peak_vram_bytes": 1270874112,
+      "disk_bytes": 102852820,
+      "source": "Spike 0 full run (downscale 2): 45.0 s, +1212 MiB VRAM with 2 simultaneous tiles, the same peak in both runs. The peak grows with free memory (more tiles), so VRAM admission uses the vram_plan's first-tile requirement instead",
+      "vram_plan": {
+        "input_images_mb": 383.722,
+        "per_tile_sgm_mb": 378.437,
+        "per_tile_refine_mb": 94.0,
+        "simultaneous_tiles": 2,
+        "source": "AliceVision's device-memory plan in Spike 0's DepthMap_1 0.log: device memory available 1988 MB, of which the engine budgets 1590.9 MB; first-tile requirement 856.158 MB = input images (R + 10 Ts) 383.722 MB (one mipmap image 34.8838 MB) + one tile's buffers 472.437 MB (Sgm 378.437, Refine 94); 2 simultaneous tiles. The engine logs MB of 2^20 bytes (4028 MB total on the 4096 MiB card)",
+        "device_available_mb": 1988.0,
+        "engine_available_mb": 1590.9
+      }
+    },
+    {
+      "node": "DepthMapFilter_1",
+      "seconds": 7.0,
+      "disk_bytes": 78162009,
+      "source": "Spike 0 full run"
+    },
+    {
+      "node": "Meshing_1",
+      "seconds": 25.6,
+      "disk_bytes": 34069066,
+      "source": "Spike 0 full run"
+    },
+    {
+      "node": "MeshFiltering_1",
+      "seconds": 3.1,
+      "disk_bytes": 21004741,
+      "source": "Spike 0 full run"
+    },
+    {
+      "node": "Texturing_1",
+      "seconds": 19.4,
+      "disk_bytes": 65234976,
+      "source": "Spike 0 full run"
+    }
+  ],
+  "run_startup_seconds": 0.5,
+  "run_startup_source": "Spike 0: two meshroom_compute launches took 79 s + 56 s = 135 s of wall clock for 134.0 s of node time, so about 0.5 s per launch (Spike 2: a full cache hit took 0.3 s)"
+}

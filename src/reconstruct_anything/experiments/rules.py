@@ -17,7 +17,10 @@ writes are already reducing free space, so a start may be refused that would jus
 Advisory rules (the ask threshold, low-confidence traits) are the playbook's, not the server's.
 
 `start_experiment` also takes an `admission` check (Task 17's free-VRAM admission), run under
-the same lock hold; its problems are refusals like the rules'.
+the same lock hold; its problems are refusals like the rules', unless an admission override
+reason is given: then they are recorded on the start as overridden warnings. Running out of GPU
+memory is a classified failure that destroys nothing, so this may be overridden; the disk floor
+may not.
 """
 
 from __future__ import annotations
@@ -85,6 +88,8 @@ class StartCheck(BaseModel):
     preview_rejections: tuple[str, ...] = ()
     repeats: tuple[PositiveInt, ...] = ()
     disk: DiskCheck
+    # Admission problems an admission override reason turned from refusals into warnings.
+    admission_warnings: tuple[str, ...] = ()
 
     @property
     def allowed(self) -> bool:
@@ -205,6 +210,7 @@ def _check(
     free_space: FreeSpace,
     job_bytes: int | None,
     admission: Admission | None,
+    admission_override_reason: str | None,
 ) -> StartCheck:
     refusals: list[Refusal] = []
     in_flight = committed_starts(experiments, excluding=experiment.id)
@@ -273,10 +279,10 @@ def _check(
             )
         )
 
-    if admission is not None:
-        refusals.extend(
-            Refusal(rule="admission", message=p) for p in admission(experiment, estimate)
-        )
+    problems = tuple(admission(experiment, estimate)) if admission is not None else ()
+    overridden = bool((admission_override_reason or "").strip())
+    if not overridden:
+        refusals.extend(Refusal(rule="admission", message=p) for p in problems)
 
     return StartCheck(
         experiment=experiment.id,
@@ -290,6 +296,7 @@ def _check(
         preview_rejections=rejections,
         repeats=repeats,
         disk=disk,
+        admission_warnings=problems if overridden else (),
     )
 
 
@@ -304,6 +311,7 @@ def check_start(
     free_space: FreeSpace = disk_free,
     job_bytes: int | None = None,
     admission: Admission | None = None,
+    admission_override_reason: str | None = None,
 ) -> StartCheck:
     """Every hard rule's verdict on starting the experiment now; writes nothing.
 
@@ -323,6 +331,7 @@ def check_start(
         free_space=free_space,
         job_bytes=job_bytes,
         admission=admission,
+        admission_override_reason=admission_override_reason,
     )
 
 
@@ -339,6 +348,7 @@ def start_experiment(
     free_space: FreeSpace = disk_free,
     job_bytes: int | None = None,
     admission: Admission | None = None,
+    admission_override_reason: str | None = None,
 ) -> Experiment:
     """Queue the experiment if every hard rule allows it; StartRefusedError otherwise.
 
@@ -361,6 +371,7 @@ def start_experiment(
             free_space=free_space,
             job_bytes=job_bytes,
             admission=admission,
+            admission_override_reason=admission_override_reason,
         )
         if not check.allowed:
             raise StartRefusedError(check)
@@ -376,6 +387,10 @@ def start_experiment(
             rerun_reason=rerun_reason if check.repeats else None,
             repeats=check.repeats,
             free_after_bytes=check.disk.free_after,
+            admission_override_reason=(
+                admission_override_reason if check.admission_warnings else None
+            ),
+            admission_overridden=check.admission_warnings,
         )
         queue_experiment(job, experiment, start, actor=actor, reason=reason)
     return get_experiment(job, experiment_id)

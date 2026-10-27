@@ -1,0 +1,37 @@
+[2026-10-28 09:18:51.441424] [0x00007faef38fa000] [trace]   Embedded OCIO configuration file: '<HOME>/opt/meshroom-2025.1.0/aliceVision/share/aliceVision/config.ocio' found.
+Program called with the following parameters:
+ * crossMatching = 0
+ * describerTypes = "dspsift"
+ * distanceRatio = 0.8
+ * exportDebugFiles = 0
+ * featuresFolders =  = [<JOB>/cache/FeatureExtraction/a59e1b14d6331f3e9fa44db8999dd438c46f5b2d]
+ * geometricError = 0
+ * geometricEstimator =  Unknown Type "N11aliceVision16robustEstimation16ERobustEstimatorE"
+ * geometricFilterType = "fundamental_matrix"
+ * guidedMatching = 0
+ * imagePairsList =  = [<JOB>/cache/ImageMatching/1f5e32291bb76ee3d3d0b4f332e9c70109310179/imageMatches.txt]
+ * input = "<JOB>/cache/CameraInit/c85f39341bc543bcb2239c69697a7015a347063f/cameraInit.sfm"
+ * knownPosesGeometricErrorMax = 5
+ * matchFilePerImage = 0 (default)
+ * matchFromKnownCameraPoses = 0
+ * maxCoresAvailable =  Unknown Type "j" (default)
+ * maxIteration = 50000
+ * maxMatches = 0
+ * maxMemoryAvailable = 18446744073709551615 (default)
+ * minRequired2DMotion = -1
+ * output = "<JOB>/cache/FeatureMatching/d010bbfa664b0413ab7df6959affa85567b6ee3a"
+ * photometricMatchingMethod = "ANN_L2"
+ * randomSeed = 5489 (default)
+ * rangeSize = 0 (default)
+ * rangeStart = -1 (default)
+ * savePutativeMatches = 0
+ * useGridSort = 1 (default)
+ * verboseLevel = "info"
+
+[09:18:51.443649][info] Hardware:
+[09:18:51.443682][info] 	Detected core count: 24
+[09:18:51.443702][info] 	OpenMP will use 24 cores
+[09:18:51.443739][info] 	Detected available memory: 52609 Mo
+[09:18:51.443743][info] 
+[09:18:51.444039][info] Load pair list from file: <JOB>/cache/ImageMatching/1f5e32291bb76ee3d3d0b4f332e9c70109310179/imageMatches.txt
+[09:18:51.444075][info] No image pair to match.

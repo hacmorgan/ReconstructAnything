@@ -303,6 +303,9 @@ class StartRecord(BaseModel):
     rerun_reason: str | None = None
     repeats: tuple[PositiveInt, ...] = ()
     free_after_bytes: int
+    # Why a start went ahead despite admission problems (free VRAM), and those problems.
+    admission_override_reason: str | None = None
+    admission_overridden: tuple[str, ...] = ()
 
 
 class RunIdentity(BaseModel):
@@ -344,8 +347,20 @@ class RunResult(BaseModel):
     disk_bytes: NonNegativeInt | None = None
     node_seconds: tuple[tuple[str, NonNegativeFloat], ...] = ()
     node_peak_vram_bytes: tuple[tuple[str, NonNegativeInt], ...] = ()
+    # Nodes this run finished computing, and those it reused from the cache (SUCCESS at launch);
+    # the per-node figures above cover computed nodes only.
+    computed_nodes: tuple[str, ...] = ()
+    reused_nodes: tuple[str, ...] = ()
+    # Free GPU memory measured just before launch, when it could be measured.
+    vram_free_at_start_bytes: NonNegativeInt | None = None
+    # GPU memory a node's log says it needs (DepthMap's first-tile requirement), even on OOM.
+    vram_requirement_bytes: tuple[tuple[str, NonNegativeInt], ...] = ()
+    # What evaluation should look at that is not a failure (a low share of views registered).
+    warnings: tuple[str, ...] = ()
 
-    @field_validator("node_seconds", "node_peak_vram_bytes", mode="before")
+    @field_validator(
+        "node_seconds", "node_peak_vram_bytes", "vram_requirement_bytes", mode="before"
+    )
     @classmethod
     def _as_pairs(cls, value: Any) -> Any:
         return _pairs(value)
@@ -354,6 +369,7 @@ class RunResult(BaseModel):
     def _one_figure_per_node(self) -> Self:
         _unique_keys(self.node_seconds, "node_seconds")
         _unique_keys(self.node_peak_vram_bytes, "node_peak_vram_bytes")
+        _unique_keys(self.vram_requirement_bytes, "vram_requirement_bytes")
         return self
 
 
