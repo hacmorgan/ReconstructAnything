@@ -91,11 +91,12 @@
     {
       "id": 10,
       "subject": "Task 10: Image Set and Capture Inspector",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: load a photo folder and produce Findings with severity, affected images and evidence.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/image_set.py`, `capture/inspector.py`, `capture/findings.py`, `capture/__init__.py`\n- Test: `tests/capture/test_image_set.py`, `tests/capture/test_inspector.py`\n- Create: `tests/fixtures/images/` (small synthetic JPEGs incl. one with EXIF focal of an ultra-wide, one blurred, one with a trailing motion-photo payload)\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_image_set.py tests/capture/test_inspector.py -x`\n\n**Acceptance Criteria**:\n- [ ] Per-image facts: EXIF focal length, lens identity, resolution, motion-photo flag, content hash\n- [ ] Findings for blur, exposure spread, lens/focal switches, near-duplicates and motion-photo payloads\n- [ ] Ultra-wide frames mixed into a main-camera set are flagged as a lens switch (spec test 6)\n- [ ] Inspector suggests a small set of images worth the agent's attention (contact sheet + outliers)\n\n**Dependencies**: Task 1",
       "blockedBy": [
         1
-      ]
+      ],
+      "note": "Real xylophone smoke check pending: source photos were in enzo /tmp and are gone"
     },
     {
       "id": 11,
@@ -344,5 +345,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-27T11:14:15.952674+11:00"
+  "lastUpdated": "2026-10-27T11:41:45.987135+11:00"
 }
