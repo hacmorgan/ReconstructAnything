@@ -14,8 +14,16 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-class LedgerCorruptError(Exception):
+class JobStateError(Exception):
+    """A job's files cannot be trusted as they stand, or this handle is out of date."""
+
+
+class LedgerCorruptError(JobStateError):
     """The ledger file no longer reads as an unbroken, in-order sequence of entries."""
+
+
+class StaleJobError(JobStateError):
+    """This Job handle is behind its ledger: another handle has written since it was opened."""
 
 
 class LedgerEntry(BaseModel):
@@ -81,7 +89,7 @@ class Ledger:
         """Append an entry; with expected_seq, refuse unless that is the current last seq."""
         last = len(self.entries())
         if expected_seq is not None and last != expected_seq:
-            raise LedgerCorruptError(
+            raise StaleJobError(
                 f"{self.path}: at seq {last}, caller expected {expected_seq}; reopen the job"
             )
         entry = LedgerEntry(

@@ -1,3 +1,20 @@
+from .curation import (
+    Exclusion,
+    ImageSelection,
+    SelectionListing,
+    SourceChangedError,
+    WorkingCopies,
+    WorkingCopy,
+    WorkingCopyChangedError,
+    create_selection,
+    list_selections,
+    load_selection,
+    load_working_copies,
+    prepare_working_copies,
+    unrecorded_selections,
+    verify_working_copies,
+    working_copy_path,
+)
 from .findings import AttentionItem, Finding, Severity
 from .image_set import (
     ImageFacts,
@@ -8,19 +25,38 @@ from .image_set import (
     load_image_set,
 )
 from .inspector import InspectionReport, LensGroup, Thresholds, inspect_capture
+from .sampling import SampleResult, contact_sheet, sample_image
 
 __all__ = [
     "AttentionItem",
+    "Exclusion",
     "Finding",
     "ImageFacts",
+    "ImageSelection",
     "ImageSet",
     "ImageSignals",
     "InspectionReport",
     "LensGroup",
     "LensKey",
+    "SampleResult",
+    "SelectionListing",
     "Severity",
+    "SourceChangedError",
     "Thresholds",
     "UnreadableFile",
+    "WorkingCopies",
+    "WorkingCopy",
+    "WorkingCopyChangedError",
+    "contact_sheet",
+    "create_selection",
     "inspect_capture",
+    "list_selections",
     "load_image_set",
+    "load_selection",
+    "load_working_copies",
+    "prepare_working_copies",
+    "sample_image",
+    "unrecorded_selections",
+    "verify_working_copies",
+    "working_copy_path",
 ]

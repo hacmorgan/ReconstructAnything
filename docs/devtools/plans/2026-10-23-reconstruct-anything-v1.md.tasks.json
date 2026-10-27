@@ -101,12 +101,13 @@
     {
       "id": 11,
       "subject": "Task 11: Curation and image sampling",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: named image selections with normalised working copies, and budgeted image sampling for\nthe agent.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/curation.py`, `capture/sampling.py`\n- Test: `tests/capture/test_curation.py`, `tests/capture/test_sampling.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_curation.py tests/capture/test_sampling.py -x`\n\n**Acceptance Criteria**:\n- [ ] Source images are byte-identical after curation (spec test 5)\n- [ ] Working copies of motion photos open as plain JPEGs with EXIF preserved\n- [ ] Selections record included images and a reason for each exclusion; several coexist on a Job\n- [ ] Contact sheets are composited server-side at capped resolution and debit the Job's image budget\n\n**Dependencies**: Tasks 8, 10",
       "blockedBy": [
         8,
         10
-      ]
+      ],
+      "note": "Working copies are always real copies (hard links dropped after review); per-job mutation lock added early"
     },
     {
       "id": 12,
@@ -345,5 +346,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-27T11:41:45.987135+11:00"
+  "lastUpdated": "2026-10-27T12:11:13.865176+11:00"
 }

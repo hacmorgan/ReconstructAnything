@@ -1,6 +1,13 @@
 from .budget import Budget, BudgetLimits, BudgetLine, BudgetUsage
 from .job import Approval, Job, JobPaths, JobRecord
-from .ledger import Actor, Ledger, LedgerCorruptError, LedgerEntry
+from .ledger import (
+    Actor,
+    JobStateError,
+    Ledger,
+    LedgerCorruptError,
+    LedgerEntry,
+    StaleJobError,
+)
 
 __all__ = [
     "Actor",
@@ -12,7 +19,9 @@ __all__ = [
     "Job",
     "JobPaths",
     "JobRecord",
+    "JobStateError",
     "Ledger",
     "LedgerCorruptError",
     "LedgerEntry",
+    "StaleJobError",
 ]

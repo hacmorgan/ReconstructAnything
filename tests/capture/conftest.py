@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -5,6 +6,8 @@ import numpy as np
 import pytest
 from PIL import ExifTags, Image, ImageFilter
 from synthetic import BASE_TIME, FAKE_MP4, MOTION_XMP, ImageFactory, textured
+
+from reconstruct_anything.job import BudgetLimits, Job
 
 
 @pytest.fixture
@@ -66,5 +69,18 @@ def make_image(capture_dir: Path) -> ImageFactory:
             with path.open("ab") as f:
                 f.write(FAKE_MP4)
         return path
+
+    return _make
+
+
+@pytest.fixture
+def make_job(tmp_path: Path, capture_dir: Path) -> Callable[..., Job]:
+    def _make(image_budget: int | None = None) -> Job:
+        return Job.create(
+            tmp_path / "jobs",
+            prompt="Reconstruct the statue",
+            data_path=capture_dir,
+            limits=BudgetLimits(image_budget=image_budget),
+        )
 
     return _make

@@ -1,4 +1,5 @@
 import shutil
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from reconstruct_anything.job import (
     BudgetLimits,
     Job,
     LedgerCorruptError,
+    StaleJobError,
 )
 
 
@@ -243,7 +245,7 @@ def test_job_that_failed_to_save_refuses_further_commits(
         with pytest.raises(OSError):
             job.record_usage(iterations=5)
 
-    with pytest.raises(LedgerCorruptError, match="reopen the job"):
+    with pytest.raises(StaleJobError, match="reopen the job"):
         job.record_usage(iterations=1)
 
     assert Job.open(jobs_root, job.id).record.budget.usage.iterations == 5
@@ -253,7 +255,7 @@ def test_second_job_object_on_same_directory_cannot_commit_stale(job: Job, jobs_
     other = Job.open(jobs_root, job.id)
     job.record_usage(iterations=1)
 
-    with pytest.raises(LedgerCorruptError, match="reopen the job"):
+    with pytest.raises(StaleJobError, match="reopen the job"):
         other.record_usage(iterations=1)
 
     assert Job.open(jobs_root, job.id).record.budget.usage.iterations == 1
@@ -332,3 +334,93 @@ def test_slug_is_truncated_before_trailing_dash_is_stripped(jobs_root: Path) -> 
     name = "a" * 39 + "-b"
     job = Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), name=name)
     assert job.id.endswith("-" + "a" * 39)
+
+
+def test_log_event_ledgers_without_changing_the_record(job: Job, jobs_root: Path) -> None:
+    before = job.record
+
+    entry = job.log_event("agent", "selection.created", "drop blurred frames", {"name": "sharp"})
+
+    assert (entry.seq, entry.actor, entry.action) == (2, "agent", "selection.created")
+    assert entry.details == {"name": "sharp", "changes": {}}
+    assert job.record == before.model_copy(update={"ledger_seq": 2})
+    assert Job.open(jobs_root, job.id).record == job.record
+
+
+def test_log_event_replays_as_a_no_op(job: Job, jobs_root: Path) -> None:
+    saved = job.paths.job_file.read_text(encoding="utf-8")
+    job.log_event("server", "working_copies.prepared")
+    job.record_usage(images=1)
+    job.paths.job_file.write_text(saved, encoding="utf-8")  # crash before both saves
+
+    reopened = Job.open(jobs_root, job.id)
+
+    assert reopened.record == job.record
+    assert reopened.record.budget.usage.images == 1
+
+
+def test_log_event_refuses_a_stale_job(job: Job, jobs_root: Path) -> None:
+    Job.open(jobs_root, job.id).log_event("server", "elsewhere")
+
+    with pytest.raises(StaleJobError, match="reopen the job"):
+        job.log_event("server", "here")
+
+
+def test_agent_event_needs_a_reason(job: Job) -> None:
+    with pytest.raises(ValueError, match="reason"):
+        job.log_event("agent", "selection.created")
+
+
+def test_details_may_not_claim_changes(job: Job) -> None:
+    with pytest.raises(ValueError, match="reserved"):
+        job.log_event("server", "x", details={"changes": {"prompt": "hijack"}})
+    with pytest.raises(ValueError, match="reserved"):
+        job.record_usage(images=1, details={"changes": {}})
+
+
+def test_record_usage_keeps_extra_details(job: Job) -> None:
+    job.record_usage(images=1, reason="contact sheet", details={"sample": "evidence/x.jpg"})
+
+    entry = job.ledger.entries()[-1]
+    assert entry.details["sample"] == "evidence/x.jpg"
+    assert entry.details["images"] == 1
+
+
+def test_check_current_passes_for_a_fresh_handle(job: Job, jobs_root: Path) -> None:
+    job.check_current()
+    Job.open(jobs_root, job.id).check_current()
+
+
+def test_check_current_spots_a_stale_handle(job: Job, jobs_root: Path) -> None:
+    Job.open(jobs_root, job.id).log_event("server", "elsewhere")
+
+    with pytest.raises(StaleJobError, match="reopen the job"):
+        job.check_current()
+
+
+def test_data_path_is_stored_absolute(
+    jobs_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    job = Job.create(jobs_root, prompt="p", data_path=Path("photos"))
+
+    assert job.record.data_path == str(tmp_path / "photos")
+
+
+def test_locked_excludes_another_handle(job: Job, jobs_root: Path) -> None:
+    other = Job.open(jobs_root, job.id)
+    entered = threading.Event()
+
+    def take_lock() -> None:
+        with other.locked():
+            entered.set()
+
+    with job.locked():
+        assert job.paths.lock_file.is_file()
+        thread = threading.Thread(target=take_lock)
+        thread.start()
+        assert not entered.wait(0.2)
+        job.log_event("server", "inside the lock")  # committing while locked must not block
+    thread.join(timeout=5)
+    assert entered.is_set()

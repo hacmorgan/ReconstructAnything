@@ -1,6 +1,8 @@
+import fcntl
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -9,7 +11,15 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, PositiveInt, model_validator
 
 from .budget import Budget, BudgetLimits, BudgetUsage
-from .ledger import Actor, Clock, Ledger, LedgerCorruptError, LedgerEntry, utc_now
+from .ledger import (
+    Actor,
+    Clock,
+    Ledger,
+    LedgerCorruptError,
+    LedgerEntry,
+    StaleJobError,
+    utc_now,
+)
 
 ApprovalSource = Literal["user (elicited)", "relayed by agent"]
 
@@ -78,6 +88,31 @@ class JobPaths:
     def cache_dir(self) -> Path:
         return self.root / "cache"
 
+    @property
+    def lock_file(self) -> Path:
+        return self.root / ".lock"
+
+    @property
+    def images_dir(self) -> Path:
+        """One working copy per source image, at `<images_dir>/<image id>`.
+
+        Image paths are part of every engine cache uid, so these paths must never change.
+        """
+        return self.root / "images"
+
+    @property
+    def working_copies_file(self) -> Path:
+        # Outside images_dir: an image id may be any relative path, "manifest.json" included.
+        return self.root / "working_copies.json"
+
+    @property
+    def selections_dir(self) -> Path:
+        return self.root / "selections"
+
+    @property
+    def evidence_dir(self) -> Path:
+        return self.root / "evidence"
+
 
 def make_job_id(now: datetime, name: str | None, data_path: Path) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", (name or data_path.name).lower())[:40].strip("-")
@@ -86,6 +121,12 @@ def make_job_id(now: datetime, name: str | None, data_path: Path) -> str:
 
 def _apply(record: JobRecord, changes: dict[str, Any]) -> JobRecord:
     return JobRecord.model_validate({**record.model_dump(), **changes})
+
+
+def _extra_details(details: Mapping[str, Any] | None) -> dict[str, Any]:
+    if details and "changes" in details:
+        raise ValueError("'changes' is reserved for the record fields an entry changes")
+    return dict(details or {})
 
 
 def _replay(record: JobRecord, entries: list[LedgerEntry]) -> JobRecord:
@@ -108,6 +149,7 @@ class Job:
     def __init__(self, record: JobRecord, paths: JobPaths, clock: Clock = utc_now) -> None:
         self._record = record
         self.paths = paths
+        self.clock = clock
         self.ledger = Ledger(paths.ledger_file, clock)
 
     @property
@@ -139,7 +181,7 @@ class Job:
             id=make_job_id(now, name, data_path),
             created_at=now,
             prompt=prompt,
-            data_path=str(data_path),
+            data_path=str(data_path.resolve()),
             goals=tuple(goals),
             budget=Budget(limits=limits or BudgetLimits()),
             ask_threshold_hours=ask_threshold_hours,
@@ -173,6 +215,33 @@ class Job:
             job._persist(_replay(record, entries))
         return job
 
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the job's exclusive mutation lock (an flock on `JobPaths.lock_file`).
+
+        Not re-entrant: a second `locked()` on any handle, this one included, blocks. Methods
+        that ledger (`_commit`, `log_event`, ...) do not take it, so they are safe inside.
+        """
+        with self.paths.lock_file.open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    def check_current(self) -> None:
+        """Raise StaleJobError if another handle has ledgered since this one last did.
+
+        Call before side effects that precede a ledger append, so a stale handle fails before
+        it writes files rather than after.
+        """
+        last = len(self.ledger.entries())
+        if last != self._record.ledger_seq:
+            raise StaleJobError(
+                f"{self.paths.ledger_file}: at seq {last}, this handle is at "
+                f"{self._record.ledger_seq}; reopen the job"
+            )
+
     def record_usage(
         self,
         *,
@@ -182,6 +251,7 @@ class Job:
         tokens: int = 0,
         images: int = 0,
         reason: str = "",
+        details: Mapping[str, Any] | None = None,
     ) -> None:
         spent = BudgetUsage(
             iterations=iterations,
@@ -192,8 +262,25 @@ class Job:
         )
         budget = self._record.budget.with_usage(spent)
         self._commit(
-            "server", "usage.recorded", reason, spent.model_dump(mode="json"), budget=budget
+            "server",
+            "usage.recorded",
+            reason,
+            {**_extra_details(details), **spent.model_dump(mode="json")},
+            budget=budget,
         )
+
+    def log_event(
+        self,
+        actor: Actor,
+        action: str,
+        reason: str = "",
+        details: Mapping[str, Any] | None = None,
+    ) -> LedgerEntry:
+        """Ledger something that happened to the job without changing its record.
+
+        Replay applies the entry's empty `changes`, so it is a no-op on reopen.
+        """
+        return self._commit(actor, action, reason, _extra_details(details))
 
     def update_budget(self, limits: BudgetLimits, *, actor: Actor, reason: str) -> None:
         details = {
@@ -216,7 +303,7 @@ class Job:
 
     def _commit(
         self, actor: Actor, action: str, reason: str, details: dict[str, Any], **changes: Any
-    ) -> None:
+    ) -> LedgerEntry:
         candidate = _apply(self._record, changes)  # validate before anything is written
         applied = candidate.model_dump(mode="json", include=set(changes))
         entry = self.ledger.append(
@@ -227,6 +314,7 @@ class Job:
             expected_seq=self._record.ledger_seq,
         )
         self._persist(candidate.model_copy(update={"ledger_seq": entry.seq}))
+        return entry
 
     def _persist(self, record: JobRecord) -> None:
         tmp = self.paths.job_file.with_suffix(".tmp")

@@ -251,7 +251,7 @@ def _signals(img: Image.Image) -> ImageSignals:
         scale = THUMBNAIL_LONG_SIDE / long_side
         # JPEG only: decode at a reduced DCT scale instead of full resolution.
         img.draft("L", (int(img.width * scale), int(img.height * scale)))
-    grey = _to_grey(img)
+    grey = to_grey(img)
     grey.thumbnail((THUMBNAIL_LONG_SIDE, THUMBNAIL_LONG_SIDE), Image.Resampling.BILINEAR)
     a = np.asarray(grey, dtype=np.float32)
     laplacian = a[1:-1, :-2] + a[1:-1, 2:] + a[:-2, 1:-1] + a[2:, 1:-1] - 4 * a[1:-1, 1:-1]
@@ -267,7 +267,7 @@ def _signals(img: Image.Image) -> ImageSignals:
     )
 
 
-def _to_grey(img: Image.Image) -> Image.Image:
+def to_grey(img: Image.Image) -> Image.Image:
     if not (img.mode.startswith("I") or img.mode == "F"):
         return img.convert("L")
     # convert("L") clips integer and float samples at 255 instead of rescaling them. Scale by

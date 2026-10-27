@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from reconstruct_anything.job.ledger import Ledger, LedgerCorruptError
+from reconstruct_anything.job.ledger import (
+    JobStateError,
+    Ledger,
+    LedgerCorruptError,
+    StaleJobError,
+)
 
 
 class StepClock:
@@ -105,6 +110,12 @@ def test_interrupted_final_write_is_reported_distinctly(ledger: Ledger) -> None:
 
 def test_expected_seq_guards_against_stale_writers(ledger: Ledger) -> None:
     ledger.append("server", "a", expected_seq=0)
-    with pytest.raises(LedgerCorruptError, match="expected 0"):
+    with pytest.raises(StaleJobError, match="expected 0"):
         ledger.append("server", "b", expected_seq=0)
     assert [e.seq for e in ledger.entries()] == [1]
+
+
+def test_stale_and_corrupt_are_distinct_job_state_errors() -> None:
+    assert issubclass(StaleJobError, JobStateError)
+    assert issubclass(LedgerCorruptError, JobStateError)
+    assert not issubclass(StaleJobError, LedgerCorruptError)
