@@ -131,6 +131,11 @@ class JobPaths:
         return self.root / "masks"
 
     @property
+    def mask_set_records_dir(self) -> Path:
+        """Mask Set records (provenance and coverage); the masks are under `mask_sets_dir`."""
+        return self.root / "mask_sets"
+
+    @property
     def selections_dir(self) -> Path:
         return self.root / "selections"
 

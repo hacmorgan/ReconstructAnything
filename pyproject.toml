@@ -13,6 +13,16 @@ dependencies = [
     "trimesh>=5",
 ]
 
+[project.optional-dependencies]
+# Mask refinement (capture/segmenter.py). Torch 2.5.1 is the build Meshroom 2025.1.0 bundles,
+# whose CUDA 12.1 wheels still carry sm_52 kernels for enzo's GTX 980.
+segment = [
+    "sam2==1.1.0",
+    "segment-anything==1.0",
+    "torch==2.5.1",
+    "torchvision==0.20.1",
+]
+
 [build-system]
 requires = ["uv_build>=0.9.0,<0.10.0"]
 build-backend = "uv_build"

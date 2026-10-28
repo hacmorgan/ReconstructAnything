@@ -233,11 +233,12 @@
     {
       "id": 23,
       "subject": "Task 23: Masking",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: mask sets seeded from the Object Frame, with optional segmenter refinement that cannot\ndrop reconstructed parts.\n\n**Files**:\n- Create: `src/reconstruct_anything/capture/masking.py`, `capture/segmenter.py` (optional SAM 2 adapter, `[masking]` extra)\n- Test: `tests/capture/test_masking.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/capture/test_masking.py -x`\n\n**Acceptance Criteria**:\n- [ ] Projecting the Object Frame into each solved camera yields a coarse mask per image\n- [ ] A refined mask is the union of the segmenter's mask and the dilated projection of the object's points\n- [ ] The segmenter never runs on the GPU while an engine run is active\n- [ ] Mask sets record provenance and coverage; a composited overlay spot-check is available\n\n**Dependencies**: Task 22",
       "blockedBy": [
         22
-      ]
+      ],
+      "notes": "capture/masking.py + capture/segmenter.py. Targets: object and/or neighbour ids (point roles, so overhang neighbours keep their points). Projection = convex hull of distorted box edges | point discs; refined = best-IoU-with-discs candidate of 3 prompts (frame box, points box, clicks) x 3 SAM candidates, clipped to grown box, | discs; per-view fallback to projection when >60% of discs missed. Masks <viewId>.png, 0/255, exact image size (PrepareDenseScene silently ignores other sizes); write-once masks/<name>/<digest>; MASK_SETS versioned records with provenance and per-view coverage; mask_set_spot_check (one budgeted image). Segmenter: SAM ViT-H checkpoint bundled with Meshroom via in-process adapter (segment extra), SAM 2.1 swappable; CPU spike on xylophone: ViT-H best, guided choice removes catastrophic misses. GPU gate holds every job's run lock + VRAM check, else CPU. Follow-up: GPU VRAM/speed run on enzo (spike doc); torch sm_52 check."
     },
     {
       "id": 24,
@@ -356,5 +357,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-27T12:50:27.679560+11:00"
+  "lastUpdated": "2026-10-29T10:16:40.649192+11:00"
 }
