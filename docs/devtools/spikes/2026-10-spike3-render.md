@@ -67,6 +67,9 @@ From the SfM JSON (every value is a string):
   coordinates.
 - **Focal length** is in mm: `fx = focalLength / sensorWidth * width` px, and
   `fy = fx / pixelRatio`. pixelRatio is 1 here, so its direction (fx/fy or fy/fx) is untested.
+  *2026-10-28:* the sensor is stored landscape, so for a portrait image (height > width) swap
+  sensorWidth and sensorHeight first, as Meshroom does (`meshroom/ui/reconstruction.py`); without
+  the swap, overlays on portrait Pixel photos came out about 0.75x too small.
 - **Principal point** is an offset in pixels from the image centre: `cx = width/2 + pp[0]`,
   `cy = height/2 + pp[1]`.
 - **Distortion** `radialk3` acts on normalised coordinates `(x, y) = X_cam.xy / X_cam.z`:

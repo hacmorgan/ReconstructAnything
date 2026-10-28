@@ -200,22 +200,24 @@
     {
       "id": 20,
       "subject": "Task 20: Output readers and Metrics",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: stage metrics computed from engine outputs, with deltas from a parent.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/outputs.py`, `evaluation/metrics.py`, `evaluation/__init__.py`\n- Test: `tests/evaluation/test_metrics.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_metrics.py -x`\n\n**Acceptance Criteria**:\n- [ ] S1, S2/S3 and S4 metrics per spec 5.2 computed from fixtures\n- [ ] On-object share computed when an Object Frame or Mask Set exists, reported absent otherwise\n- [ ] Deltas from a parent experiment are reported\n\n**Dependencies**: Tasks 4, 7",
       "blockedBy": [
         4,
         7
-      ]
+      ],
+      "notes": "evaluation/metrics.py + outputs.py; format readers shared in alicevision.py; focal_px = mm/max(sw,sh)*max(w,h) (portrait fix); converter camera centres come BEFORE dense points; bad outputs -> absent. Follow-ups: kind-prefixed region version suffix; two-space OBJ face test."
     },
     {
       "id": 21,
       "subject": "Task 21: Renderer and fixed views",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: contact sheets of point cloud and mesh from the fixed viewpoint set, framed on the Object\nFrame.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/render.py`, `evaluation/views.py`\n- Test: `tests/evaluation/test_views.py`, `tests/evaluation/test_render.py` (`gpu` marker if the renderer needs it)\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_views.py -x && ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/evaluation/test_render.py -x'`\n\n**Acceptance Criteria**:\n- [ ] The view set (top, front, back, two sides, two obliques, low oblique) is identical across a Job's experiments\n- [ ] A contact sheet is one composited image at capped resolution and debits the image budget\n- [ ] Renders from a solved camera's pose and intrinsics are supported (used by reprojection)\n\n**Dependencies**: Tasks 5, 11",
       "blockedBy": [
         5,
         11
-      ]
+      ],
+      "notes": "render/ (cameras, geometry, renderer) + evaluation/views.py; fallback frame persisted per job (VIEW_FRAMES); 8-view set; contact sheet via deliver_sample. Follow-ups: explicit fallback-frame re-derive + frame version in sheet ledger; Mesh validation; real-xylophone load_mesh memory check on enzo."
     },
     {
       "id": 22,

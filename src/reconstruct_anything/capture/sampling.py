@@ -13,6 +13,7 @@ import math
 import statistics
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel, ConfigDict
@@ -101,7 +102,9 @@ def contact_sheet(
             if text:
                 text = _fit(draw, font, text, tile_w - _LABEL_PAD)
                 draw.text((x, y + tile_h + _LABEL_PAD + k * line_height), text, colour, font)
-    return _deliver(job, sheet, "contact-sheet", ids, quality, reason)
+    return deliver_sample(
+        job, sheet, "contact-sheet", ids, quality, reason, {"image_ids": list(ids)}
+    )
 
 
 def sample_image(
@@ -119,7 +122,7 @@ def sample_image(
     job.check_current()
     source = _pixel_source(job, image_set, image_id, load_working_copies(job).copies)
     image = _display_image(source, (max_side, max_side))
-    return _deliver(job, image, "image", ids, quality, reason)
+    return deliver_sample(job, image, "image", ids, quality, reason, {"image_ids": list(ids)})
 
 
 def _check_quality(quality: int) -> None:
@@ -224,9 +227,23 @@ def _fit(
     return "..."
 
 
-def _deliver(
-    job: Job, image: Image.Image, kind: str, ids: tuple[str, ...], quality: int, reason: str
+def deliver_sample(
+    job: Job,
+    image: Image.Image,
+    kind: str,
+    ids: tuple[str, ...],
+    quality: int,
+    reason: str,
+    details: Mapping[str, Any],
 ) -> SampleResult:
+    """Publish one composited image the agent will be shown and debit the image budget by one.
+
+    `ids` name what the image shows (`SampleResult.images`); `details` go into the ledger entry
+    beside the sample's path.
+    """
+    _check_quality(quality)
+    if "sample" in details:
+        raise ValueError("details may not set 'sample': it is the published sample's path")
     buffer = io.BytesIO()
     image.save(buffer, "JPEG", quality=quality)
     with job.locked():
@@ -236,10 +253,7 @@ def _deliver(
         job.record_usage(
             images=1,
             reason=reason or f"{kind} of {len(ids)} image(s)",
-            details={
-                "sample": path.relative_to(job.paths.root).as_posix(),
-                "image_ids": list(ids),
-            },
+            details={"sample": path.relative_to(job.paths.root).as_posix(), **details},
         )
     (line,) = (row for row in job.record.budget.summary() if row.name == "images")
     remaining = None if line.remaining is None else int(line.remaining)
