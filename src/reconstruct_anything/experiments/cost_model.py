@@ -34,14 +34,14 @@ for. Estimating one needs the image size (`megapixels`). Its own quantile uses
   tiles to the memory it finds, so its peak follows free VRAM (Spike 0: 1.2 GiB with 2 tiles;
   Task 18: 1.8 GiB at downscale 4 with 2.9 GiB free), and a peak is not pooled as a
   requirement. It starts only if its first-tile requirement fits in the share of free memory
-  it budgets (80% in both logged plans). That requirement is AliceVision's own arithmetic,
-  scaled from Spike 0's logged plan: the input images (R + maxTCams Ts) with pixels after
-  downscale and with maxTCams + 1; one tile's SGM and refine buffers with the tile-buffer area
-  (the whole downscaled image when tiling is off), 1 / (scale x stepXY)^2 and the depth
-  counts. Against the forced-OOM log (downscale 1, 2000 px tiles, 5000 SGM depths) the input
-  images come out exact, refine 3% low and SGM about 2x high: the depths used are
-  data-dependent, capped by sgmMaxDepths. Logged requirements (`first_tile_requirement_bytes`)
-  are what it learns from, success or OOM. Peaks are kept with the free VRAM they ran under.
+  it budgets (80% in every logged plan). That requirement is AliceVision 3.3's own arithmetic
+  from its sources (`depth_map_plan_mb`): the input images (R + maxTCams Ts) after downscale,
+  and one tile's SGM and refine buffers sized from the tile buffer (the downscaled image when
+  tiling is off), with CUDA's row padding and the single-tile override (a downscaled image
+  that fits one tile runs SGM at stepXY 1). It reproduces Spike 0's plan, the S2 preview's and
+  the forced OOM's exactly; image width and height come from `megapixels` at the seed's 4:3
+  aspect. Logged requirements (`first_tile_requirement_bytes`) are what it learns from,
+  success or OOM. Peaks are kept with the free VRAM they ran under.
 - **FeatureExtraction (popsift)** peaks scale with the pixels SIFT processes, x4 for each
   upscaled octave (images of 6 MP or less once; describerQuality ultra once more), and are
   learned as peaks.
@@ -60,7 +60,8 @@ reports disk for the whole run only, so each successful run observes actual / se
 over the nodes it computed, and that ratio is log-normal like a rate.
 
 Learning reads RunResult's `computed_nodes` (reused nodes' figures are an earlier run's),
-`vram_free_at_start_bytes` and `node_peak_vram_bytes` (peaks above the pre-run baseline). A
+`vram_free_at_start_bytes`, `node_peak_vram_bytes` (peaks above the pre-run baseline) and
+`vram_requirement_bytes` (DepthMap's logged first-tile requirement). A
 failing node's figures are partial and not learned, nor is a failed or cancelled run's disk.
 
 `vram_admission` builds the start hook (`rules.Admission`) that checks the run's GPU nodes
@@ -129,6 +130,7 @@ SCALING: Mapping[str, Scaling] = {
 DEPTH_MAP = "DepthMap_1"
 FEATURES = "FeatureExtraction_1"
 DOWNSCALE = "DepthMap.downscale"
+SGM_STEP = "DepthMap.sgm.sgmStepXY"
 FORCE_CPU_FEATURES = "FeatureExtraction.forceCpuExtraction"
 DESCRIBERS = "FeatureExtraction.describerTypes"
 # AliceVision's ImageDescriber_SIFT switches to popsift on a CUDA device; sift_float and dspsift
@@ -191,7 +193,7 @@ _RAISERS: Mapping[str, tuple[_Raiser, ...]] = {
         _Raiser("DepthMap.tiling.tileBufferWidth", _tile, True),
         _Raiser("DepthMap.tiling.tileBufferHeight", _tile, True),
         _Raiser("DepthMap.sgm.sgmScale", _finer_when_lower, True),
-        _Raiser("DepthMap.sgm.sgmStepXY", _finer_when_lower, True),
+        _Raiser(SGM_STEP, _finer_when_lower, True),
         _Raiser("DepthMap.sgm.sgmMaxDepths", float, True),
         _Raiser("DepthMap.refine.refineScale", _finer_when_lower, True),
         _Raiser("DepthMap.refine.refineStepXY", _finer_when_lower, True),
@@ -443,11 +445,20 @@ def _units(node: str, settings: Settings, images: int, megapixels: float) -> flo
     return images * megapixels / settings(DOWNSCALE) ** 2
 
 
-def _vram_settings(node: str, settings: Settings, megapixels: float) -> VramSettings:
+def _vram_settings(
+    node: str, settings: Settings, megapixels: float, size: ImageSize | None = None
+) -> VramSettings:
     bucket = math.ceil(megapixels - 1e-9)
-    return tuple(
-        (r.path, bucket if r.path == MEGAPIXELS else settings(r.path)) for r in _RAISERS[node]
-    )
+
+    def value(path: str) -> Any:
+        if path == MEGAPIXELS:
+            return bucket
+        if node == DEPTH_MAP and path == SGM_STEP:
+            # As run: a coarser downscale can make SGM finer (single tile), so the key must say.
+            return effective_sgm_step(settings, megapixels, size)
+        return settings(path)
+
+    return tuple((r.path, value(r.path)) for r in _RAISERS[node])
 
 
 def _dominates(node: str, finer: VramSettings, coarser: VramSettings) -> bool:
@@ -459,40 +470,143 @@ def _dominates(node: str, finer: VramSettings, coarser: VramSettings) -> bool:
     return all(a[p] == b[p] or raisers[p].rank(a[p]) >= raisers[p].rank(b[p]) for p in a)
 
 
-def _tile_area(settings: Settings, megapixels: float) -> float:
-    width = settings("DepthMap.tiling.tileBufferWidth")
-    height = settings("DepthMap.tiling.tileBufferHeight")
-    if width <= 0 or height <= 0:
-        return megapixels * 1e6 / settings(DOWNSCALE) ** 2
-    return float(width * height)
+# --- DepthMap's first-tile requirement: AliceVision 3.3's own arithmetic ---
+#
+# From the v3.3.0 sources: DepthMapEstimator::getNbSimultaneousTiles (the logged plan), the Sgm
+# and Refine constructors (their device buffers), mvsUtils::hasOnlyOneTile and
+# main_depthMapEstimation.cpp (the single-tile overrides). Reproduces all three logged plans
+# byte for byte: Spike 0's reference, the S2 preview at downscale 4 (tests/fixtures/depthmap_plans)
+# and the forced OOM.
+
+# cudaMallocPitch's row alignment: device-specific (cudaDeviceProp), fitted on enzo's GTX 980,
+# where it is the one value that makes the three logged plans exact (a 256-byte SGM volume row
+# is padded to 512, doubling it). Check it against a logged plan on any other GPU.
+_PITCH_ALIGNMENT = 512
+# Element sizes: TSim (similarity volumes) uchar, TSimAcc uint, TSimRefine half, float2 depth
+# maps, CudaRGBA half4 mipmaps (all fitted to and confirmed by the logged plans).
+_SIM, _SIM_ACC, _SIM_REFINE, _FLOAT, _FLOAT2, _RGBA = 1, 4, 2, 4, 8, 8
 
 
-def _depth_volume(settings: Settings, kind: Literal["sgm", "refine"]) -> float:
-    step = settings(f"DepthMap.{kind}.{kind}Scale") * settings(f"DepthMap.{kind}.{kind}StepXY")
-    if kind == "sgm":
-        depths = settings("DepthMap.sgm.sgmMaxDepths")
-    else:
-        depths = 2 * settings("DepthMap.refine.refineHalfNbDepths") + 1
-    return depths / step**2
+def _pitched(row_bytes: int) -> int:
+    return -(-row_bytes // _PITCH_ALIGNMENT) * _PITCH_ALIGNMENT
 
 
-def _first_tile_bytes(
-    plan: DepthMapPlan, ref: Settings, ref_mp: float, settings: Settings, megapixels: float
-) -> float:
-    """DepthMap's first-tile requirement, scaled from the reference plan."""
-    images = (
-        plan.input_images_mb
-        * (megapixels / ref_mp)
-        * (ref(DOWNSCALE) / settings(DOWNSCALE)) ** 2
-        * (settings("DepthMap.maxTCams") + 1)
-        / (ref("DepthMap.maxTCams") + 1)
+def _ceil_div(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+# DepthMap sizes its buffers by the largest image width and height (mp.getMaxImageWidth and
+# Height, which may come from different images). Without them, `megapixels` at 4:3 stands in,
+# in whichever orientation needs more.
+IMAGE_ASPECT = 4 / 3
+ImageSize = tuple[int, int]
+
+
+def _image_size(megapixels: float, aspect: float) -> ImageSize:
+    width = round(math.sqrt(megapixels * 1e6 * aspect))
+    return width, round(width / aspect)
+
+
+def _scale_step(settings: Settings, kind: Literal["sgm", "refine"]) -> tuple[int, int, bool]:
+    """(scale, stepXY, automatic); -1 lets the engine choose: counted at 1, the most memory."""
+    scale = settings(f"DepthMap.{kind}.{kind}Scale")
+    step = settings(f"DepthMap.{kind}.{kind}StepXY")
+    auto = scale == -1 or step == -1
+    return max(scale, 1), max(step, 1), auto
+
+
+def _dims(settings: Settings, size: ImageSize) -> tuple[int, int, int, int]:
+    """(image width, image height, tile buffer width, height) as DepthMap sees them."""
+    downscale = settings(DOWNSCALE)
+    image_w, image_h = _ceil_div(size[0], downscale), _ceil_div(size[1], downscale)
+    buffer_w = settings("DepthMap.tiling.tileBufferWidth")
+    buffer_h = settings("DepthMap.tiling.tileBufferHeight")
+    if buffer_w <= 0 or buffer_h <= 0:
+        return image_w, image_h, image_w, image_h
+    return image_w, image_h, buffer_w, buffer_h
+
+
+def _sgm_step(settings: Settings, size: ImageSize) -> int:
+    image_w, image_h, buffer_w, buffer_h = _dims(settings, size)
+    scale, step, auto = _scale_step(settings, "sgm")
+    # hasOnlyOneTile compares bufferHeight with both sides (sic, AliceVision 3.3).
+    if (
+        buffer_h >= image_w
+        and buffer_h >= image_h
+        and not auto
+        and step == 2
+        and _ceil_div(image_w, scale * step) < buffer_w * 0.5
+        and _ceil_div(image_h, scale * step) < buffer_h * 0.5
+    ):
+        return 1
+    return step
+
+
+def _plan(settings: Settings, size: ImageSize) -> tuple[float, float, float]:
+    image_w, image_h, buffer_w, buffer_h = _dims(settings, size)
+    sgm_scale = _scale_step(settings, "sgm")[0]
+    sgm_step = _sgm_step(settings, size)
+
+    mipmap = image_w * 1.5 * image_h * _RGBA
+    images = mipmap * (1 + settings("DepthMap.maxTCams"))
+
+    w, h = _ceil_div(buffer_w, sgm_scale * sgm_step), _ceil_div(buffer_h, sgm_scale * sgm_step)
+    depths = settings("DepthMap.sgm.sgmMaxDepths")
+    side = max(w, h)
+    sgm = (
+        _pitched(depths * _FLOAT)  # depth list
+        + _pitched(w * _FLOAT2) * h  # depth/thickness map
+        + 2 * _pitched(w * _SIM) * h * depths  # best and second-best similarity volumes
+        + 2 * _pitched(side * _SIM_ACC) * depths  # volume optimisation slices
+        + _pitched(side * _SIM_ACC)  # axis accumulator
     )
-    area = _tile_area(settings, megapixels) / _tile_area(ref, ref_mp)
-    tile = area * (
-        plan.per_tile_sgm_mb * _depth_volume(settings, "sgm") / _depth_volume(ref, "sgm")
-        + plan.per_tile_refine_mb * _depth_volume(settings, "refine") / _depth_volume(ref, "refine")
+
+    refine_scale, refine_step, _ = _scale_step(settings, "refine")
+    w, h = (
+        _ceil_div(buffer_w, refine_scale * refine_step),
+        _ceil_div(buffer_h, refine_scale * refine_step),
     )
-    return (images + tile) * MIB
+    refine_depths = 2 * settings("DepthMap.refine.refineHalfNbDepths") + 1
+    refine = (
+        3 * _pitched(w * _FLOAT2) * h  # SGM pixel size, refined and optimised depth/sim maps
+        + _pitched(w * _SIM_REFINE) * h * refine_depths  # refine volume
+        # colour optimisation's two maps, counted even when it is turned off (8 MiB at 1024 px).
+        + 2 * _pitched(w * _FLOAT) * h
+    )
+    return images / MIB, sgm / MIB, refine / MIB
+
+
+def _worst_size(settings: Settings, megapixels: float, size: ImageSize | None) -> ImageSize:
+    """`size`, or the orientation of `megapixels` at 4:3 that needs more."""
+    if size is not None:
+        return size
+    landscape = _image_size(megapixels, IMAGE_ASPECT)
+    portrait = (landscape[1], landscape[0])
+    return max((landscape, portrait), key=lambda s: sum(_plan(settings, s)))
+
+
+def effective_sgm_step(settings: Settings, megapixels: float, size: ImageSize | None = None) -> int:
+    """SGM's stepXY as the engine runs it: a default 2 drops to 1 for a single small tile.
+
+    With autoAdjustSmallImage (on by default, not exposed by Meshroom) and one tile, a user-set
+    stepXY of 2 drops to 1 when the image at SGM scale is under half the buffer each way. The
+    T cameras per tile also rise to maxTCams, which changes no buffer size.
+    """
+    return _sgm_step(settings, _worst_size(settings, megapixels, size))
+
+
+def depth_map_plan_mb(
+    settings: Settings, megapixels: float, size: ImageSize | None = None
+) -> tuple[float, float, float]:
+    """(input images, SGM per tile, refine per tile) in the engine's MB (2^20 bytes).
+
+    `size` is the largest image width and height; without it, see `_worst_size`.
+    """
+    return _plan(settings, _worst_size(settings, megapixels, size))
+
+
+def _first_tile_bytes(settings: Settings, megapixels: float, size: ImageSize | None) -> float:
+    return sum(depth_map_plan_mb(settings, megapixels, size)) * MIB
 
 
 def _sift_pixels(settings: Settings, megapixels: float) -> float:
@@ -544,7 +658,10 @@ class RunFacts(BaseModel):
     model_config = _MODEL_CONFIG
 
     megapixels: PositiveFloat | None = None
-    # `(node, bytes)`: first-tile requirements parsed from the run's logs.
+    # The largest image width and height, as DepthMap sizes its buffers by.
+    image_size: tuple[PositiveInt, PositiveInt] | None = None
+    # `(node, bytes)`: first-tile requirements the RunResult lacks (parsed from logs later);
+    # each replaces the result's figure for its node.
     vram_requirement_bytes: tuple[tuple[str, NonNegativeInt], ...] = ()
 
     @field_validator("vram_requirement_bytes", mode="before")
@@ -560,6 +677,7 @@ class RunFacts(BaseModel):
         *,
         megapixels: float | None,
         vram_requirement_bytes: Mapping[str, int] | None = None,
+        image_size: ImageSize | None = None,
     ) -> RunFacts:
         """Facts for a run, refused when a GPU node it computed has no image size to go with."""
         gpu = [n for n in gpu_nodes(configuration) if n in result.computed_nodes]
@@ -568,7 +686,11 @@ class RunFacts(BaseModel):
                 f"the run computed {', '.join(gpu)}, whose VRAM depends on the image size; "
                 "give megapixels"
             )
-        return cls(megapixels=megapixels, vram_requirement_bytes=vram_requirement_bytes or {})
+        return cls(
+            megapixels=megapixels,
+            image_size=image_size,
+            vram_requirement_bytes=vram_requirement_bytes or {},
+        )
 
 
 class NodeEstimate(BaseModel):
@@ -725,24 +847,28 @@ class CostModel(BaseModel):
             if o.vram_settings == key and (v := self._learned(node, o)) is not None
         ]
 
-    def _vram_prior(self, node: str, settings: Settings, megapixels: float) -> float:
+    def _vram_prior(
+        self, node: str, settings: Settings, megapixels: float, size: ImageSize | None
+    ) -> float:
         entry = self.seed.entry(node, _vram_variant(node))
         reference, ref_mp = self.seed.settings(entry), self.seed.reference.megapixels
         if node == DEPTH_MAP:
-            return _first_tile_bytes(
-                self.seed.depth_map_plan, reference, ref_mp, settings, megapixels
-            )
+            return _first_tile_bytes(settings, megapixels, size)
         ratio = _sift_pixels(settings, megapixels) / _sift_pixels(reference, ref_mp)
         return entry.peak_vram_bytes * ratio
 
     def _vram_bound(self, node: str, prior: float, sigma: float, values: Sequence[int]):
         return self._lognormal(prior, sigma, self.vram_floor, values, dof=self.vram_prior_dof)
 
-    def _vram(self, node: str, settings: Settings, megapixels: float) -> dict[str, Any]:
+    def _vram(
+        self, node: str, settings: Settings, megapixels: float, size: ImageSize | None
+    ) -> dict[str, Any]:
         entry = self.seed.entry(node, _vram_variant(node))
         ref_settings = self.seed.settings(entry)
-        key = _vram_settings(node, settings, megapixels)
-        reference_key = _vram_settings(node, ref_settings, self.seed.reference.megapixels)
+        seed_ref = self.seed.reference
+        ref_size = (seed_ref.width, seed_ref.height)
+        key = _vram_settings(node, settings, megapixels, size)
+        reference_key = _vram_settings(node, ref_settings, seed_ref.megapixels, ref_size)
         reference = dict(reference_key)
         raisers = {r.path: r for r in _RAISERS[node]}
         at_reference = all(v == reference[p] for p, v in key if p != MEGAPIXELS) and abs(
@@ -755,7 +881,7 @@ class CostModel(BaseModel):
             sigma = reference_sigma if at_reference else self.analytic_vram_sigma
         values = self._values(node, key)
         expected, upper = self._vram_bound(
-            node, self._vram_prior(node, settings, megapixels), sigma, values
+            node, self._vram_prior(node, settings, megapixels, size), sigma, values
         )
         basis = ["the seed" if at_reference else "the seed scaled to these settings"]
         if node == DEPTH_MAP:
@@ -777,7 +903,7 @@ class CostModel(BaseModel):
             if finer != key and _dominates(node, finer, key) and (vs := self._values(node, finer))
         ]
         if reference_key != key and _dominates(node, reference_key, key):
-            seed_prior = self._vram_prior(node, ref_settings, self.seed.reference.megapixels)
+            seed_prior = self._vram_prior(node, ref_settings, seed_ref.megapixels, ref_size)
             caps.append(
                 self._vram_bound(
                     node, seed_prior, reference_sigma, self._values(node, reference_key)
@@ -828,12 +954,15 @@ class CostModel(BaseModel):
         *,
         cached_nodes: Collection[str] = frozenset(),
         megapixels: float | None = None,
+        image_size: ImageSize | None = None,
     ) -> RunEstimate:
         """The estimate for the nodes of `configuration` whose fingerprint is not cached.
 
         `cached_nodes` are the node fingerprints present in the cache with SUCCESS status.
         `megapixels` is the mean image size; without it time and disk assume the seed's, and a
-        run with a GPU node is refused (MegapixelsRequiredError).
+        run with a GPU node is refused (MegapixelsRequiredError). `image_size` is the largest
+        image width and height, which DepthMap's buffers follow; without it they are taken
+        from `megapixels` at 4:3, in the orientation that needs more.
         """
         settings = _settings(configuration)
         nodes = [n for n, fp in configuration.node_fingerprints if fp not in cached_nodes]
@@ -854,7 +983,7 @@ class CostModel(BaseModel):
             disk = entry.disk_bytes / self._reference_units(entry) * units
             vram: dict[str, Any] = {"peak_vram_bytes": Bound(expected=0, upper=0)}
             if node in gpu:
-                vram = self._vram(node, settings, mp)
+                vram = self._vram(node, settings, mp, image_size)
             estimates.append(
                 NodeEstimate(
                     node=node,
@@ -895,9 +1024,10 @@ class CostModel(BaseModel):
         *,
         cached_nodes: Collection[str] = frozenset(),
         megapixels: float | None = None,
+        image_size: ImageSize | None = None,
     ) -> CostEstimate:
         return self.estimate_run(
-            configuration, cached_nodes=cached_nodes, megapixels=megapixels
+            configuration, cached_nodes=cached_nodes, megapixels=megapixels, image_size=image_size
         ).estimate
 
     def _basis(
@@ -936,6 +1066,7 @@ class CostModel(BaseModel):
         complete: bool = True,
         vram_requirement_bytes: Mapping[str, int] | None = None,
         strict: bool = True,
+        image_size: ImageSize | None = None,
     ) -> RunObservation:
         """What a finished run of `configuration` teaches the model.
 
@@ -943,14 +1074,16 @@ class CostModel(BaseModel):
         failing node's figures are partial and dropped; an out-of-GPU-memory failure records
         its logged requirement, or else the free VRAM it failed with. Disk counts only for a
         `complete` (successful) run. GPU nodes' VRAM needs `megapixels`: without it a `strict`
-        call raises, otherwise that VRAM is skipped and noted.
+        call raises, otherwise that VRAM is skipped and noted. DepthMap's requirement comes from
+        `result.vram_requirement_bytes`; `vram_requirement_bytes` adds to it or replaces it per
+        node (a log parsed after the run was recorded).
         """
         if not result.computed_nodes:
             return RunObservation(notes=("the run reported no computed nodes; nothing learned",))
         settings = _settings(configuration)
         seconds = dict(result.node_seconds)
         peaks = dict(result.node_peak_vram_bytes)
-        requirements = dict(vram_requirement_bytes or {})
+        requirements = {**dict(result.vram_requirement_bytes), **(vram_requirement_bytes or {})}
         free = result.vram_free_at_start_bytes
         failed = failure.node if failure else None
         out_of_memory = failure is not None and failure.failure_class == "out-of-gpu-memory"
@@ -990,7 +1123,7 @@ class CostModel(BaseModel):
                 variant=_variant(settings, node),
                 units=_units(node, settings, len(configuration.images), mp),
                 seconds=None if node == failed else seconds.get(node),
-                vram_settings=_vram_settings(node, settings, mp) if vram_ok else (),
+                vram_settings=_vram_settings(node, settings, mp, image_size) if vram_ok else (),
                 peak_vram_bytes=peaks.get(node) if vram_ok and node != failed else None,
                 vram_free_at_start_bytes=free if vram_ok else None,
                 vram_requirement_bytes=requirement if vram_ok else None,
@@ -1047,6 +1180,7 @@ def history_from(
                 experiment.record.configuration,
                 experiment.result,
                 megapixels=known.megapixels,
+                image_size=known.image_size,
                 failure=experiment.failure,
                 complete=succeeded and experiment.failure is None,
                 vram_requirement_bytes=dict(known.vram_requirement_bytes),

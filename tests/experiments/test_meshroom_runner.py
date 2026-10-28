@@ -17,9 +17,10 @@ from pathlib import Path
 
 import pytest
 from experiment_helpers import GB, config, estimate, propose
+from fake_engine import TESTS, fake_prepare, stop_leftover_engines
+from fake_engine import fake_install as make_fake_install
 
-from reconstruct_anything.engine.graph_writer import PreparedProject
-from reconstruct_anything.engine.meshroom_api import MeshroomInstall, ResolvedGraph
+from reconstruct_anything.engine.meshroom_api import MeshroomInstall
 from reconstruct_anything.engine.stages import NODES, Stage
 from reconstruct_anything.experiments import (
     ExperimentState,
@@ -32,7 +33,6 @@ from reconstruct_anything.experiments._procs import (
     process_alive,
     run_is_live,
     send_signal,
-    stop_engine,
 )
 from reconstruct_anything.experiments.meshroom_runner import MeshroomRunner
 from reconstruct_anything.experiments.node_status import (
@@ -45,7 +45,6 @@ from reconstruct_anything.experiments.node_status import (
     remove_node_folder,
     stage_leaves,
     successful_cache_nodes,
-    upstream,
 )
 from reconstruct_anything.experiments.runner import RunInProgressError, RunnerError
 from reconstruct_anything.experiments.supervisor import (
@@ -62,62 +61,21 @@ from reconstruct_anything.experiments.supervisor import (
 from reconstruct_anything.job import Job, StaleJobError
 from reconstruct_anything.storage import StoragePolicy
 
-FAKE = Path(__file__).with_name("fake_meshroom.py")
-TESTS = str(Path(__file__).parent)
 S = ExperimentState
 PLENTY = 500 * GB
 GIB = 2**30
 S1_NODES = tuple(n.name for n in NODES.values() if n.phase is Stage.S1)
 
 
-def fake_prepare(configuration, directory: Path, cache_dir: Path, *, install=None):
-    graph = {
-        name: {
-            "nodeType": NODES[name].type,
-            "uid": fingerprint[:16],
-            "inputs": list(upstream(name, configuration.nodes)),
-        }
-        for name, fingerprint in configuration.node_fingerprints
-    }
-    graph_file = directory / "graph.mg"
-    graph_file.write_text("{}")
-    project = directory / "project.mg"
-    project.write_text(json.dumps({"graph": graph}))
-    return PreparedProject(
-        graph_file=graph_file,
-        project_file=project,
-        resolved=ResolvedGraph(
-            uids={n: d["uid"] for n, d in graph.items()},
-            folders={n: cache_dir / d["nodeType"] / d["uid"] for n, d in graph.items()},
-        ),
-    )
-
-
 @pytest.fixture(autouse=True)
-def stop_leftover_engines(tmp_path: Path):
-    """Whatever a test leaves running, by the PIDs its run files recorded (never by pattern)."""
+def stop_leftovers(tmp_path: Path):
     yield
-    for path in tmp_path.rglob(SUPERVISOR_FILE):
-        info = ProcessInfo.model_validate_json(path.read_text())
-        if process_alive(info.pid, info.start_ticks, info.boot_id):
-            os.kill(info.pid, signal.SIGTERM)
-    for path in tmp_path.rglob(ENGINE_FILE):
-        engine = EngineInfo.model_validate_json(path.read_text())
-        if process_alive(engine.pid, engine.start_ticks, engine.boot_id):
-            stop_engine(engine.pid, engine.start_ticks, timeout=10)
+    stop_leftover_engines(tmp_path)
 
 
 @pytest.fixture
 def fake_install(tmp_path: Path) -> MeshroomInstall:
-    root = tmp_path / "fake-engine"
-    root.mkdir()
-    shim = root / "meshroom_compute"
-    shim.write_text(
-        f"#!{sys.executable}\nimport runpy, sys\nsys.argv[0] = {str(FAKE)!r}\n"
-        f"runpy.run_path({str(FAKE)!r}, run_name='__main__')\n"
-    )
-    shim.chmod(0o755)
-    return MeshroomInstall(engine_root=root, source_tag=tmp_path / "no-source")
+    return make_fake_install(tmp_path / "fake-engine")
 
 
 @pytest.fixture
@@ -331,15 +289,20 @@ def test_start_returns_at_once_and_wait_reports_progress(
 ) -> None:
     runner = make_runner(FAKE_SECONDS="0.1", FAKE_SECONDS_FeatureExtraction="1.5")
     experiment_id = queue(job, library, images, small_policy)
-    began = time.monotonic()
     progress = runner.start(job, experiment_id, reason="testing")
-    assert time.monotonic() - began < 2.5
+    # Returned without waiting for the run: FeatureExtraction alone takes 3 s.
     assert progress.state == S.RUNNING
+    assert progress.nodes_done < progress.nodes_total
+    assert run_is_live(job.paths.run_lock_file)
     assert get_experiment(job, experiment_id).state == S.RUNNING
 
     progress = wait_for_node(runner, job, experiment_id, "FeatureExtraction_1")
+    deadline = time.monotonic() + 30
+    while "fake tool starting" not in progress.log_excerpt:
+        assert progress.current_node == "FeatureExtraction_1", progress
+        assert time.monotonic() < deadline, progress
+        progress = runner.wait(job, experiment_id, timeout=0.05)
     assert progress.state == S.RUNNING
-    assert "fake tool starting" in progress.log_excerpt
     assert progress.nodes_total == 7
     assert progress.nodes_done == 1  # CameraInit_1
 

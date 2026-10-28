@@ -1,0 +1,438 @@
+"""The domain calls an agent makes, composed: job → capture → propose → estimate → start → wait.
+
+This is what the MCP tools (Tasks 27, 28) wrap, and what `scripts/run_job.py` drives. It holds
+no state of its own: everything is read from the job directory on every call, so a fresh
+service (a new server, a new script run) picks up where the last one left off.
+
+- **Capture.** `prepare_capture` loads the image folder, records an inspection when the images
+  differ from the last one recorded, makes working copies and records the `all` selection.
+- **Estimates** come from a Cost Model that has learned every run this job has finished
+  (`history_from` over the ledger), so the history grows with each run and needs no store of
+  its own. Only nodes not already in the job cache with SUCCESS status are estimated: their
+  folders are resolved the way the engine will (`prepare_project`) and read with
+  `cached_fingerprints`. Image size comes from the inspected Image Set.
+- **Starts** re-estimate at start time (the cache may have changed since the proposal), then
+  check the hard rules with free-VRAM admission, then launch. A launch that fails leaves the
+  experiment queued, with its estimate committed; `cancel_queued` releases it.
+
+Lock rules: `configure_for_job` runs inside `propose_experiment`'s lock hold (or one taken
+here); every other domain call here takes the lock itself, so none is called under `locked()`.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from collections.abc import Mapping, Sequence
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+from ..capture import (
+    ImageFacts,
+    ImageSelection,
+    ImageSet,
+    RecordedInspection,
+    create_selection,
+    inspect_capture,
+    latest_inspection,
+    list_selections,
+    load_image_set,
+    prepare_working_copies,
+    record_inspection,
+)
+from ..engine.graph_writer import prepare_project
+from ..engine.meshroom_api import MeshroomInstall
+from ..engine.pipeline_config import (
+    Override,
+    PipelineConfigError,
+    PipelineConfiguration,
+    configure_for_job,
+    invalidated_stages,
+)
+from ..engine.recipes import RecipeLibrary, load_recipe_library
+from ..engine.stages import Stage, stage_of
+from ..job import BudgetLimits, Job, JobRecord
+from ..storage import StoragePolicy
+from .cost_model import (
+    DEFAULT_VRAM_MARGIN_BYTES,
+    CostModel,
+    CostSeed,
+    ImageSize,
+    RunEstimate,
+    RunFacts,
+    VramProbe,
+    history_from,
+    load_cost_seed,
+    nvidia_smi_probe,
+    vram_admission,
+)
+from .experiment import (
+    Experiment,
+    ExperimentRecord,
+    ExperimentState,
+    Hypothesis,
+    LineageNode,
+    cancel_queued,
+    get_experiment,
+    lineage,
+    list_experiments,
+    propose_experiment,
+)
+from .meshroom_runner import MeshroomRunner, Prepare
+from .node_status import cached_fingerprints
+from .rules import start_experiment
+from .runner import Reattachment, Runner, RunnerError, RunProgress
+
+_MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+ALL_IMAGES = "all"
+# A new job's hard limits unless the user gives others: room for a handful of S1/S2 iterations
+# and one S3 on enzo's GTX 980, which the agent must ask about beyond.
+DEFAULT_LIMITS = BudgetLimits(
+    max_iterations=20, max_wall_clock=timedelta(hours=8), max_gpu_hours=4.0
+)
+
+
+class CaptureState(BaseModel):
+    model_config = _MODEL_CONFIG
+
+    image_set: ImageSet
+    inspection: RecordedInspection
+    selection: ImageSelection
+
+
+class Proposal(BaseModel):
+    """A recorded experiment with the estimate it was proposed with and what it re-runs."""
+
+    model_config = _MODEL_CONFIG
+
+    record: ExperimentRecord
+    estimate: RunEstimate
+    # Stages with work to re-run given the parent's run is cached (spec test 3); all of the
+    # configuration's stages when it has no parent.
+    invalidated_stages: tuple[Stage, ...]
+
+
+class Started(BaseModel):
+    model_config = _MODEL_CONFIG
+
+    experiment: Experiment
+    estimate: RunEstimate
+    progress: RunProgress
+
+
+def find_jobs(jobs_root: Path, data_path: Path) -> tuple[str, ...]:
+    """Ids of the jobs under `jobs_root` over the capture at `data_path`, oldest first."""
+    wanted = str(data_path.resolve())
+    found = []
+    for job_file in sorted(jobs_root.expanduser().glob("*/job.json")):
+        try:
+            record = JobRecord.model_validate_json(job_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if record.data_path == wanted:
+            found.append(record.id)
+    return tuple(found)
+
+
+def megapixels(facts: Sequence[ImageFacts]) -> float:
+    """The mean image size in megapixels, as the Cost Model takes it."""
+    if not facts:
+        raise ValueError("no images to take a size from")
+    return sum(f.width * f.height for f in facts) / len(facts) / 1e6
+
+
+def largest_size(facts: Sequence[ImageFacts]) -> ImageSize:
+    """The largest width and the largest height, as DepthMap sizes its buffers (they may come
+    from different images)."""
+    if not facts:
+        raise ValueError("no images to take a size from")
+    return max(f.width for f in facts), max(f.height for f in facts)
+
+
+class ExperimentService:
+    """See the module docstring. `prepare` and `install` must be the runner's, so estimates
+    resolve node folders exactly as the runs will."""
+
+    def __init__(
+        self,
+        policy: StoragePolicy,
+        runner: Runner,
+        *,
+        jobs_root: Path | None = None,
+        library: RecipeLibrary | None = None,
+        prepare: Prepare = prepare_project,
+        install: MeshroomInstall | None = None,
+        seed: CostSeed | None = None,
+        probe: VramProbe = nvidia_smi_probe,
+        vram_margin_bytes: int = DEFAULT_VRAM_MARGIN_BYTES,
+    ) -> None:
+        self.policy = policy
+        self.runner = runner
+        self.jobs_root = jobs_root or policy.jobs_root
+        self.library = library or load_recipe_library()
+        self.prepare = prepare
+        self.install = install
+        self.seed = seed or load_cost_seed()
+        self.probe = probe
+        self.vram_margin_bytes = vram_margin_bytes
+
+    @classmethod
+    def local(
+        cls, policy: StoragePolicy, *, jobs_root: Path | None = None, **runner_options: Any
+    ) -> ExperimentService:
+        """A service over the local Meshroom engine (`MeshroomRunner`)."""
+        runner = MeshroomRunner(policy, **runner_options)
+        return cls(
+            policy, runner, jobs_root=jobs_root, prepare=runner.prepare, install=runner.install
+        )
+
+    # --- jobs ---
+
+    def create_job(
+        self,
+        images: Path,
+        *,
+        prompt: str,
+        limits: BudgetLimits | None = None,
+        name: str | None = None,
+        goals: Sequence[str] = (),
+    ) -> Job:
+        if not images.is_dir():
+            raise ValueError(f"{images} is not a folder of images")
+        return Job.create(
+            self.jobs_root,
+            prompt=prompt,
+            data_path=images,
+            goals=goals,
+            limits=limits or DEFAULT_LIMITS,
+            name=name,
+        )
+
+    def create_job_with_capture(
+        self, images: Path, *, prompt: str, **job_options: Any
+    ) -> tuple[Job, CaptureState]:
+        """Create a job and prepare its capture; a capture that cannot be prepared (no readable
+        images, say) removes the new job, so no empty job is left to be found later."""
+        job = self.create_job(images, prompt=prompt, **job_options)
+        try:
+            return job, self.prepare_capture(job)
+        except BaseException:
+            shutil.rmtree(job.paths.root, ignore_errors=True)
+            raise
+
+    def open_job(self, job_id: str) -> tuple[Job, Reattachment]:
+        """Reopen a job and reattach to any run still in flight (spec test 9)."""
+        job = Job.open(self.jobs_root, job_id)
+        return job, self.runner.reattach(job)
+
+    # --- capture ---
+
+    def prepare_capture(self, job: Job, *, reason: str = "every image") -> CaptureState:
+        """Inspect the capture, make working copies and record the `all` selection; idempotent.
+
+        A new inspection is recorded only when the images differ from the last one's.
+        """
+        image_set = load_image_set(Path(job.record.data_path))
+        if not image_set.images:
+            raise ValueError(f"no readable images in {job.record.data_path}")
+        selection = {s.name: s for s in list_selections(job).selections}.get(ALL_IMAGES)
+        if selection is not None and set(selection.included) != {f.id for f in image_set.images}:
+            raise ValueError(
+                f"the '{ALL_IMAGES}' selection no longer matches the images in "
+                f"{job.record.data_path}; create a new job for the changed capture"
+            )
+        inspection = latest_inspection(job)
+        if inspection is None or inspection.report.image_set != image_set:
+            inspection = record_inspection(job, inspect_capture(image_set))
+        prepare_working_copies(job, image_set)
+        if selection is None:
+            selection = create_selection(job, image_set, name=ALL_IMAGES, reason=reason)
+        return CaptureState(image_set=image_set, inspection=inspection, selection=selection)
+
+    # --- configuring and estimating ---
+
+    def configure(
+        self,
+        job: Job,
+        stage: Stage | str,
+        *,
+        recipes: Sequence[str] = (),
+        overrides: Sequence[Override] = (),
+        selection: str = ALL_IMAGES,
+    ) -> PipelineConfiguration:
+        composed = self.library.compose(list(recipes))
+        with job.locked():
+            return configure_for_job(job, stage, composed, selection=selection, overrides=overrides)
+
+    def cost_model(self, job: Job) -> CostModel:
+        """The seed plus every run this job has finished."""
+        base = CostModel(seed=self.seed)
+        facts = self._image_facts(job)
+
+        def run_facts(experiment: Experiment) -> RunFacts | None:
+            assert experiment.result is not None
+            try:
+                chosen = self._facts_for(job, experiment.record.configuration, facts)
+            except (KeyError, ValueError):
+                return None
+            return RunFacts.for_run(
+                experiment.record.configuration,
+                experiment.result,
+                megapixels=megapixels(chosen),
+                image_size=largest_size(chosen),
+            )
+
+        return base.with_history(*history_from(base, list_experiments(job), run_facts))
+
+    def cached_nodes(self, job: Job, configuration: PipelineConfiguration) -> frozenset[str]:
+        """The configuration's node fingerprints already in the job cache with SUCCESS."""
+        with tempfile.TemporaryDirectory(prefix="ra-estimate-") as scratch:
+            prepared = self.prepare(
+                configuration, Path(scratch), job.paths.cache_dir, install=self.install
+            )
+        return cached_fingerprints(configuration, prepared.resolved.folders)
+
+    def estimate(self, job: Job, configuration: PipelineConfiguration) -> RunEstimate:
+        """What running `configuration` now would cost: only the nodes not cached."""
+        chosen = self._facts_for(job, configuration, self._image_facts(job))
+        return self.cost_model(job).estimate_run(
+            configuration,
+            cached_nodes=self.cached_nodes(job, configuration),
+            megapixels=megapixels(chosen),
+            image_size=largest_size(chosen),
+        )
+
+    # --- experiments ---
+
+    def propose(
+        self,
+        job: Job,
+        stage: Stage | str,
+        *,
+        hypothesis: Hypothesis,
+        reason: str,
+        recipes: Sequence[str] = (),
+        overrides: Sequence[Override] = (),
+        parent: int | None = None,
+        selection: str = ALL_IMAGES,
+    ) -> Proposal:
+        """Validate, estimate and record an experiment. Never runs anything (spec 6)."""
+        configuration = self.configure(
+            job, stage, recipes=recipes, overrides=overrides, selection=selection
+        )
+        estimated = self.estimate(job, configuration)
+        composed = self.library.compose(list(recipes))
+
+        def configure() -> PipelineConfiguration:
+            again = configure_for_job(
+                job, stage, composed, selection=selection, overrides=overrides
+            )
+            if again.fingerprint != configuration.fingerprint:
+                raise PipelineConfigError(
+                    "the job's images or selection changed while the experiment was being "
+                    "estimated; propose it again"
+                )
+            return again
+
+        record = propose_experiment(
+            job,
+            configure,
+            hypothesis=hypothesis,
+            parent=parent,
+            estimate=estimated.estimate,
+            reason=reason,
+        )
+        if parent is None:
+            changed = _all_stages(configuration)
+        else:
+            before = get_experiment(job, parent).record.configuration
+            changed = invalidated_stages(before, configuration)
+        return Proposal(record=record, estimate=estimated, invalidated_stages=changed)
+
+    def start(
+        self,
+        job: Job,
+        experiment_id: int,
+        *,
+        reason: str,
+        override_reason: str | None = None,
+        rerun_reason: str | None = None,
+        admission_override_reason: str | None = None,
+    ) -> Started:
+        """Re-estimate, check the hard rules (with free-VRAM admission), queue and launch.
+
+        Returns at once with the run's first progress; StartRefusedError if a rule refuses. A
+        launch the runner refuses (RunnerError) cancels the queued experiment, so its estimate
+        stops counting against the budget and disk, and re-raises.
+        """
+        configuration = get_experiment(job, experiment_id).record.configuration
+        estimated = self.estimate(job, configuration)
+        experiment = start_experiment(
+            job,
+            experiment_id,
+            estimated.estimate,
+            policy=self.policy,
+            override_reason=override_reason,
+            rerun_reason=rerun_reason,
+            reason=reason,
+            admission=vram_admission(
+                estimated, probe=self.probe, margin_bytes=self.vram_margin_bytes
+            ),
+            admission_override_reason=admission_override_reason,
+        )
+        try:
+            progress = self.runner.start(job, experiment_id, reason=reason)
+        except RunnerError as err:
+            if get_experiment(job, experiment_id).state == ExperimentState.QUEUED:
+                cancel_queued(job, experiment_id, actor="server", reason=f"launch failed: {err}")
+            raise
+        return Started(
+            experiment=get_experiment(job, experiment.id), estimate=estimated, progress=progress
+        )
+
+    def status(self, job: Job, experiment_id: int) -> RunProgress:
+        return self.runner.status(job, experiment_id)
+
+    def wait(self, job: Job, experiment_id: int, timeout: float) -> RunProgress:
+        return self.runner.wait(job, experiment_id, timeout)
+
+    def cancel(self, job: Job, experiment_id: int, *, reason: str) -> RunProgress:
+        """Cancel a queued experiment, or stop a running one through the runner."""
+        if get_experiment(job, experiment_id).state == ExperimentState.QUEUED:
+            cancel_queued(job, experiment_id, reason=reason)
+            return self.runner.status(job, experiment_id)
+        return self.runner.cancel(job, experiment_id, reason=reason)
+
+    def stop_orphan(self, job: Job) -> bool:
+        """Stop a launch no experiment is recorded as running (`Reattachment.orphan`)."""
+        return self.runner.stop_orphan(job)
+
+    def lineage(self, job: Job) -> tuple[LineageNode, ...]:
+        return lineage(job)
+
+    # --- image facts ---
+
+    def _image_facts(self, job: Job) -> Mapping[str, ImageFacts]:
+        inspection = latest_inspection(job)
+        image_set = (
+            inspection.report.image_set
+            if inspection is not None
+            else load_image_set(Path(job.record.data_path))
+        )
+        return {f.id: f for f in image_set.images}
+
+    @staticmethod
+    def _facts_for(
+        job: Job, configuration: PipelineConfiguration, facts: Mapping[str, ImageFacts]
+    ) -> list[ImageFacts]:
+        root = job.paths.images_dir
+        return [facts[Path(p).relative_to(root).as_posix()] for p in configuration.images]
+
+
+def _all_stages(configuration: PipelineConfiguration) -> tuple[Stage, ...]:
+    stages = {stage_of(n, configuration.stage) for n in configuration.nodes}
+    return tuple(s for s in Stage if s in stages)

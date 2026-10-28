@@ -189,12 +189,13 @@
     {
       "id": 19,
       "subject": "Task 19: Engine integration on the sample dataset",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: the sample dataset runs to S2 through the domain layer within the default budget.\n\n**Files**:\n- Test: `tests/integration/test_sample_dataset.py` (`engine` marker)\n\n**Steps**: write the test; run on enzo; record timings into the cost history.\n\n**Verify**: `ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest tests/integration/test_sample_dataset.py -x'`\n\n**Acceptance Criteria**:\n- [ ] Spec test 13 passes; a child experiment changing only dense parameters reuses S1\n\n**Dependencies**: Tasks 17, 18",
       "blockedBy": [
         17,
         18
-      ]
+      ],
+      "notes": "ExperimentService (service.py) + scripts/run_job.py; DEFAULT_LIMITS 20 it/8 h/4 GPU-h (user-approved); mini6 S1 31 s, S2 37 s, dense child 13 s with full reuse; DepthMap requirement now AliceVision 3.3 arithmetic with real image dims (pitch 512 fitted on GTX 980). DepthMap time at single-tile step 1 still ~2x expected (within upper)."
     },
     {
       "id": 20,

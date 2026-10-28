@@ -27,8 +27,11 @@ from reconstruct_anything.experiments.cost_model import (
     MegapixelsRequiredError,
     RunFacts,
     VramProbeError,
+    _settings,
     _t_quantile,
     candidate_cached_nodes,
+    depth_map_plan_mb,
+    effective_sgm_step,
     first_tile_requirement_bytes,
     gpu_nodes,
     history_from,
@@ -48,6 +51,10 @@ GPU_SIFT = {
 ALL = tuple(n.name for n in PIPELINE)
 OOM = Failure(failure_class="out-of-gpu-memory", message="oom", node="DepthMap_1")
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "failure_logs"
+PLANS = Path(__file__).parents[1] / "fixtures" / "depthmap_plans"
+# An S2 preview in several tiles, so SGM keeps stepXY 2 and the S3 defaults are finer in every
+# VRAM setting (the default preview runs one tile at stepXY 1, finer than S3 in SGM).
+SMALL_TILES = {"DepthMap.tiling.tileBufferWidth": 512, "DepthMap.tiling.tileBufferHeight": 512}
 # Spike 0's logged DepthMap plan, MB of 2^20 bytes.
 IMAGES_MB, SGM_MB, REFINE_MB = 383.722, 378.437, 94.0
 FIRST_TILE_MB = IMAGES_MB + SGM_MB + REFINE_MB
@@ -103,6 +110,10 @@ def _learn(model, configuration, times, seconds, vram=None, **kw):
 
 def _depth(model, configuration, megapixels=REF_MP):
     return _node(_run(model, configuration, megapixels), "DepthMap_1")
+
+
+def _depth_size(model, configuration, size, megapixels=REF_MP):
+    return _node(_run(model, configuration, megapixels, image_size=size), "DepthMap_1")
 
 
 # --- the seed -------------------------------------------------------------------------------
@@ -319,43 +330,144 @@ def test_the_vram_figure_covers_only_gpu_nodes_that_rerun(model, library, images
     assert reused.estimate.peak_vram_bytes.expected == pytest.approx(FIRST_TILE_MB * MIB)
 
 
-def test_depth_map_needs_the_engines_first_tile_requirement(model, library, images) -> None:
-    def need(overrides=None, megapixels=REF_MP):
-        depth = _depth(model, config(library, images, Stage.S3, overrides), megapixels)
-        return depth.peak_vram_bytes.expected / MIB
-
-    assert need() == pytest.approx(FIRST_TILE_MB)
-    tile = SGM_MB + REFINE_MB
-    assert need({"DepthMap.downscale": 4}) == pytest.approx(IMAGES_MB / 4 + tile)
-    assert need(megapixels=REF_MP * 2) == pytest.approx(IMAGES_MB * 2 + tile)
-    assert need({"DepthMap.maxTCams": 20}) == pytest.approx(IMAGES_MB * 21 / 11 + tile)
-    assert need({"DepthMap.tiling.tileBufferWidth": 1536}) == pytest.approx(IMAGES_MB + tile * 1.5)
-    assert need({"DepthMap.sgm.sgmMaxDepths": 3000}) == pytest.approx(
-        IMAGES_MB + 2 * SGM_MB + REFINE_MB
-    )
-    assert need({"DepthMap.refine.refineStepXY": 2}) == pytest.approx(
-        IMAGES_MB + SGM_MB + REFINE_MB / 4
-    )
-    # No tiling: one buffer for the whole downscaled image (2016 x 1512 > 1024 x 1024).
-    untiled = need({"DepthMap.tiling.tileBufferWidth": -1})
-    assert untiled == pytest.approx(IMAGES_MB + tile * REF_MP * 1e6 / 4 / 1024**2)
+def _plan_mb(library, images, stage=Stage.S3, overrides=None, megapixels=REF_MP):
+    return depth_map_plan_mb(_settings(config(library, images, stage, overrides)), megapixels)
 
 
-def test_the_requirement_matches_the_forced_oom_logs_plan_or_overstates_it(
-    model, library, images
+@pytest.mark.parametrize(
+    ("stage", "overrides", "logged"),
+    [
+        # Spike 0's reference: S3 defaults (downscale 2), two 1024 px tiles' worth of buffers.
+        (Stage.S3, {}, (IMAGES_MB, SGM_MB, REFINE_MB)),
+        # The S2 preview on mini6 (fixture): downscale 4, one tile, SGM stepXY dropped to 1.
+        (Stage.S2, {}, (95.931, 757.867, 94.0)),
+        # The forced OOM (fixture): downscale 1, 2000 px tiles, 5000 SGM depths.
+        (
+            Stage.S3,
+            {
+                "DepthMap.downscale": 1,
+                "DepthMap.tiling.tileBufferWidth": 2000,
+                "DepthMap.tiling.tileBufferHeight": 2000,
+                "DepthMap.sgm.sgmMaxDepths": 5000,
+            },
+            (1534.89, 2462.91, 367.188),
+        ),
+    ],
+)
+def test_depth_map_requirement_reproduces_every_logged_plan(
+    library, images, stage, overrides, logged
 ) -> None:
-    # The fixture: downscale 1, 2000 px tiles, 5000 SGM depths; it logged 1534.89 MB of input
-    # images and a 4364.99 MB first tile. SGM's depths are data-dependent, capped by the max.
-    overrides = {
-        "DepthMap.downscale": 1,
-        "DepthMap.tiling.tileBufferWidth": 2000,
-        "DepthMap.tiling.tileBufferHeight": 2000,
-        "DepthMap.sgm.sgmMaxDepths": 5000,
-    }
-    need = _depth(model, config(library, images, Stage.S3, overrides)).peak_vram_bytes.expected
+    settings = _settings(config(library, images, stage, overrides))
+    plan = depth_map_plan_mb(settings, REF_MP, (4032, 3024))
+    assert plan == pytest.approx(logged, abs=0.01)
+
+
+def test_the_logged_plans_first_tiles_are_the_estimates(model, library, images) -> None:
+    for stage, overrides, log in (
+        (Stage.S2, {}, PLANS / "s2-preview-mini6.depthmap.log"),
+        (
+            Stage.S3,
+            {
+                "DepthMap.downscale": 1,
+                "DepthMap.tiling.tileBufferWidth": 2000,
+                "DepthMap.tiling.tileBufferHeight": 2000,
+                "DepthMap.sgm.sgmMaxDepths": 5000,
+            },
+            FIXTURES / "depthmap-out-of-gpu-memory.log",
+        ),
+    ):
+        need = _depth(model, config(library, images, stage, overrides)).peak_vram_bytes
+        logged = first_tile_requirement_bytes(log.read_text())
+        assert need.expected == pytest.approx(logged, rel=1e-5)
+        assert need.upper >= logged
+
+
+def test_sgm_step_drops_to_one_only_for_a_single_small_tile(library, images) -> None:
+    def step(stage=Stage.S2, overrides=None, megapixels=REF_MP, size=(4032, 3024)):
+        settings = _settings(config(library, images, stage, overrides))
+        return effective_sgm_step(settings, megapixels, size)
+
+    assert step() == 1  # 1008 x 756 fits one 1024 px tile, at SGM scale under half of it
+    assert step(Stage.S3) == 2  # 2016 x 1512 needs several tiles
+    assert step(megapixels=24.0, size=(5657, 4243)) == 2  # 1415 px wide at downscale 4
+    assert step(overrides={"DepthMap.sgm.sgmStepXY": 3}) == 3  # only a default 2 drops
+    assert step(overrides={"DepthMap.sgm.sgmScale": -1}) == 2  # nor an automatic scale/step
+    # Untiled, the buffer is the image itself: one tile only if it is portrait (the quirk below).
+    untiled = {"DepthMap.tiling.tileBufferWidth": -1}
+    assert step(overrides=untiled) == 2
+    assert step(overrides=untiled, size=(3024, 4032)) == 1
+    # Without a size, the orientation that needs more counts.
+    assert step(overrides=untiled, size=None) == 1
+    # hasOnlyOneTile reads the buffer height for both sides (as AliceVision 3.3 does), so a
+    # buffer narrower than the image still counts as one tile.
+    assert step(overrides={"DepthMap.tiling.tileBufferWidth": 600}) == 1
+    assert step(overrides={"DepthMap.tiling.tileBufferWidth": 500}) == 2  # 252 px >= 250
+
+
+UNTILED = {"DepthMap.tiling.tileBufferWidth": 0, "DepthMap.tiling.tileBufferHeight": 0}
+
+
+@pytest.mark.parametrize(
+    ("downscale", "size", "by_hand"),
+    [
+        # Portrait 3000 x 4000, untiled: buffers are the 750 x 1000 image, which counts as one
+        # tile (bufferHeight >= both sides), so SGM runs at stepXY 1 over 375 x 500.
+        (4, (3000, 4000), (94.414, 739.754, 68.848)),
+        # At downscale 2 the 1500 x 2000 image is still one tile: SGM 750 x 1000 at stepXY 1,
+        # its 750-byte volume rows padded to 1024.
+        (2, (3000, 4000), (377.655, 2947.275, 275.391)),
+    ],
+)
+def test_portrait_untiled_buffers_follow_the_real_image_size(
+    library, images, downscale, size, by_hand
+) -> None:
+    overrides = {**UNTILED, "DepthMap.downscale": downscale}
+    settings = _settings(config(library, images, Stage.S3, overrides))
+    assert depth_map_plan_mb(settings, 12.0, size) == pytest.approx(by_hand, abs=0.01)
+    # Landscape the same pixels is not one tile (hasOnlyOneTile reads bufferHeight), so SGM
+    # keeps stepXY 2: a 4:3 guess in the wrong orientation would miss most of it.
+    landscape = depth_map_plan_mb(settings, 12.0, (size[1], size[0]))
+    assert landscape[1] < by_hand[1] / 2
+    # Without a size, both 4:3 orientations are tried and the larger kept.
+    assert sum(depth_map_plan_mb(settings, 12.0)) == pytest.approx(sum(by_hand), abs=0.01)
+
+
+def test_a_square_image_at_downscale_4_runs_one_tile(library, images) -> None:
+    settings = _settings(config(library, images, Stage.S2))
+    assert effective_sgm_step(settings, 16.0, (4000, 4000)) == 1
+    images_mb, sgm, refine = depth_map_plan_mb(settings, 16.0, (4000, 4000))
+    # 1000 x 1000 images; SGM over 512 x 512 (the 1024 px buffer at scale 2, step 1).
+    assert images_mb == pytest.approx(1000 * 1.5 * 1000 * 8 * 11 / MIB, abs=0.01)
+    assert (sgm, refine) == pytest.approx((757.867, 94.0), abs=0.01)
+
+
+def test_the_largest_image_size_reaches_the_estimate(model, library, images) -> None:
+    preview = config(library, images, Stage.S2, UNTILED)
+    landscape = _depth_size(model, preview, (4032, 3024))
+    portrait = _depth_size(model, preview, (3024, 4032))
+    assert portrait.peak_vram_bytes.expected > 2 * landscape.peak_vram_bytes.expected
+    assert dict(portrait.vram_settings)["DepthMap.sgm.sgmStepXY"] == 1
+    assert _depth(model, preview).peak_vram_bytes == portrait.peak_vram_bytes
+
+
+def test_depth_map_requirement_follows_its_settings(library, images) -> None:
+    def total(stage=Stage.S3, overrides=None, megapixels=REF_MP):
+        return sum(_plan_mb(library, images, stage, overrides, megapixels))
+
+    base = total()
+    assert total(megapixels=REF_MP * 2) > base
+    assert total(overrides={"DepthMap.maxTCams": 20}) == pytest.approx(
+        base + IMAGES_MB * 10 / 11, abs=0.01
+    )
+    assert total(overrides={"DepthMap.sgm.sgmMaxDepths": 3000}) > base + SGM_MB * 0.99
+    assert total(overrides={"DepthMap.refine.refineStepXY": 2}) < base - REFINE_MB * 0.7
+    # No tiling: one buffer for the whole downscaled image (2016 x 1512 > 1024 x 1024).
+    assert total(overrides={"DepthMap.tiling.tileBufferWidth": -1}) > base * 1.4
+
+
+def test_the_forced_oom_logs_input_images_are_its_mipmaps(model, library, images) -> None:
     logged = first_tile_requirement_bytes((FIXTURES / "depthmap-out-of-gpu-memory.log").read_text())
     assert logged == round(4364.99 * MIB)
-    assert need > logged
     assert IMAGES_MB * 4 == pytest.approx(1534.89, abs=0.01)
 
 
@@ -384,11 +496,23 @@ def test_scaled_gpu_sift_gets_a_wider_bound(model, library, images) -> None:
     assert _spread(scaled.peak_vram_bytes) > _spread(at_reference.peak_vram_bytes)
 
 
-def test_a_coarser_preview_is_capped_by_the_seeds_reference_bound(model, library, images) -> None:
+def test_a_coarser_setting_is_capped_by_the_seeds_reference_bound(model, library, images) -> None:
+    coarser = _depth(model, config(library, images, Stage.S3, {"DepthMap.maxTCams": 5}))
+    full = _depth(model, config(library, images, Stage.S3))
+    assert coarser.peak_vram_bytes.expected < full.peak_vram_bytes.expected
+    assert coarser.peak_vram_bytes.upper <= full.peak_vram_bytes.upper
+
+
+def test_the_single_tile_preview_is_not_capped_by_the_full_runs_bound(
+    model, library, images
+) -> None:
+    # A coarser downscale that makes SGM finer needs more than the full run: no cap applies.
     preview = _depth(model, config(library, images, Stage.S2))
     full = _depth(model, config(library, images, Stage.S3))
-    assert preview.peak_vram_bytes.expected < full.peak_vram_bytes.expected
-    assert preview.peak_vram_bytes.upper <= full.peak_vram_bytes.upper
+    assert dict(preview.vram_settings)["DepthMap.sgm.sgmStepXY"] == 1
+    assert preview.peak_vram_bytes.expected > full.peak_vram_bytes.expected
+    assert "capped" not in preview.vram_basis
+    assert preview.peak_vram_bytes.upper >= 947.798 * MIB  # the fixture's logged requirement
 
 
 def test_raised_settings_without_a_model_are_not_admitted_without_a_measurement(
@@ -546,10 +670,10 @@ def test_preview_requirements_never_lower_the_full_runs_bound(model, library, im
     preview = config(library, images, Stage.S2)
     full = config(library, images, Stage.S3)
     learned = _learn(
-        model, preview, 5, {"DepthMap_1": 10.0}, vram_requirement_bytes={"DepthMap_1": 400 * MIB}
+        model, preview, 5, {"DepthMap_1": 10.0}, vram_requirement_bytes={"DepthMap_1": 700 * MIB}
     )
     assert _depth(learned, full).peak_vram_bytes == _depth(model, full).peak_vram_bytes
-    assert _depth(learned, preview).peak_vram_bytes.expected < 450 * MIB
+    assert _depth(learned, preview).peak_vram_bytes.expected < 760 * MIB
 
 
 def test_a_coarser_key_borrows_a_finer_runs_bound(model, library, images) -> None:
@@ -623,7 +747,7 @@ def test_an_oom_without_a_logged_requirement_blocks_a_retry_until_more_is_free(
 def test_after_an_s2_oom_s3_is_admitted_once_free_vram_is_clearly_higher(
     model, library, images
 ) -> None:
-    learned = model.with_history(_oom(model, config(library, images, Stage.S2), 2130))
+    learned = model.with_history(_oom(model, config(library, images, Stage.S2, SMALL_TILES), 2130))
     full = config(library, images, Stage.S3)
     assert _admits(learned, full, 2130)
     assert _admits(learned, full, 2600) == ()
@@ -635,7 +759,7 @@ def test_after_an_s2_oom_s3_is_admitted_once_free_vram_is_clearly_higher(
 def test_a_later_completed_run_at_least_as_demanding_supersedes_an_oom(
     model, library, images
 ) -> None:
-    preview = config(library, images, Stage.S2)
+    preview = config(library, images, Stage.S2, SMALL_TILES)
     full = config(library, images, Stage.S3)
     learned = model.with_history(_oom(model, preview, 2130))
     learned = learned.with_history(_observe(learned, full, {"DepthMap_1": 30.0}, free=2600 * MIB))
@@ -826,6 +950,32 @@ def test_history_comes_from_finished_runs_and_their_results(model, library, imag
     # The record without an image size keeps its seconds; its VRAM is skipped and noted.
     assert history[2].nodes[0].seconds == 7.0 and history[2].nodes[0].vram_settings == ()
     assert any(n.startswith("experiment 4: DepthMap_1: VRAM not learned") for n in history[2].notes)
+
+
+def test_the_results_own_vram_requirement_is_learned_without_run_facts(
+    model, library, images
+) -> None:
+    configuration = config(library, images, Stage.S2)
+    logged = RunResult.model_validate(
+        {
+            **_result({"DepthMap_1": 10.0}, free=2000 * MIB).model_dump(),
+            "vram_requirement_bytes": {"DepthMap_1": 700 * MIB},
+        }
+    )
+    (depth,) = model.observe(configuration, logged, megapixels=REF_MP).nodes
+    assert depth.vram_requirement_bytes == 700 * MIB
+    assert depth.vram_free_at_start_bytes == 2000 * MIB
+    # An explicitly given requirement (a log parsed later) still wins.
+    (depth,) = model.observe(
+        configuration,
+        logged,
+        megapixels=REF_MP,
+        vram_requirement_bytes={"DepthMap_1": 800 * MIB},
+    ).nodes
+    assert depth.vram_requirement_bytes == 800 * MIB
+    ok = _finished(model, configuration, ExperimentState.SUCCEEDED, logged)
+    (run,) = history_from(model, [ok], lambda e: RunFacts(megapixels=REF_MP))
+    assert run.nodes[0].vram_requirement_bytes == 700 * MIB
 
 
 def test_an_unreadable_record_is_noted_not_fatal(model, library, images) -> None:
