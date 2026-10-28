@@ -33,6 +33,8 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Shared scene generators (tests/fixtures/*.py) import by module name.
+pythonpath = ["tests/fixtures"]
 markers = [
     "engine: needs the photogrammetry engine on enzo (run with RA_ENGINE_TESTS=1)",
     "gpu: needs the GPU on enzo (run with RA_ENGINE_TESTS=1)",

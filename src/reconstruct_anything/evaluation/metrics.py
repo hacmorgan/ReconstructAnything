@@ -36,8 +36,9 @@ On-object shares need an object region: an Object Frame (any box with `centre`, 
 `half_extents`) or anything with `contains(points)` (a Mask Set). Without one they are reported
 in `Metrics.absent`, as is anything else a reached stage should have but could not be computed:
 an unreadable or empty output never aborts the evaluation. A region's `version` (when it has
-one) is recorded and suffixes the on-object names (`sparse_on_object_share.<version>`), so
-deltas only ever compare shares measured against the same region version.
+one) is recorded with its `region_kind` and suffixes the on-object names
+(`sparse_on_object_share.object-frame-2`, `dense_on_object_share.mask-set-1`), so deltas only
+ever compare shares measured against the same region, kind and version.
 """
 
 from __future__ import annotations
@@ -115,6 +116,21 @@ def in_region(region: ObjectRegion, points: np.ndarray) -> np.ndarray:
         local = (points - np.asarray(region.centre, dtype=np.float64)) @ axes.T
         return np.all(np.abs(local) <= np.asarray(region.half_extents, dtype=np.float64), axis=1)
     return np.asarray(region.contains(points), dtype=bool)
+
+
+def default_region_version(region: ObjectRegion) -> str | None:
+    """`<region_kind>-<version>` (`object-frame-3`, `mask-set-2`) for a versioned region.
+
+    The kind keeps Object Frame 3 and Mask Set 3 shares from comparing as one, so a region
+    with a `version` must say what kind it is.
+    """
+    version = getattr(region, "version", None)
+    if version is None:
+        return None
+    kind = getattr(region, "region_kind", None)
+    if not kind:
+        raise ValueError(f"a versioned region needs a region_kind: {type(region).__name__}")
+    return f"{kind}-{version}"
 
 
 def _share(mask: np.ndarray) -> float | None:
@@ -454,14 +470,15 @@ def compute_metrics(
 ) -> Metrics:
     """Every metric the located outputs allow; the converted dense cloud goes in `work_dir`.
 
-    `region_version` defaults to the region's own `version` attribute, when it has one.
+    `region_version` defaults to the region's kind and its own `version` attribute, when it has
+    one (`default_region_version`). A region with a `version` but no `region_kind` is a
+    programming error and raises ValueError rather than being reported absent.
     """
     absent: list[tuple[str, str]] = list(outputs.unavailable)
     sparse = dense = texture = None
     sfm = stats = None
     if region_version is None and region is not None:
-        version = getattr(region, "version", None)
-        region_version = None if version is None else str(version)
+        region_version = default_region_version(region)
     if outputs.sfm_json is not None:
         try:
             sfm = read_sfm_json(outputs.sfm_json)

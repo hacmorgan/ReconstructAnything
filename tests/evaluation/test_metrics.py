@@ -18,6 +18,7 @@ from reconstruct_anything.evaluation.metrics import (
     ExperimentMetrics,
     Metrics,
     compute_metrics,
+    default_region_version,
     evaluate_experiment,
     in_region,
     mesh_metrics,
@@ -760,6 +761,7 @@ def test_cameras_registered_counts_the_posed_views(tmp_path: Path) -> None:
 @dataclass(frozen=True)
 class VersionedBox(Box):
     version: int = 1
+    region_kind: str = "object-frame"
 
 
 def test_on_object_shares_carry_the_region_version_and_only_delta_within_it(
@@ -774,11 +776,11 @@ def test_on_object_shares_carry_the_region_version_and_only_delta_within_it(
         outputs, tmp_path, region=VersionedBox(centre, _rotation_z(0), (2, 2, 2), version=2)
     )
 
-    assert v1.region_version == "1"
-    assert "sparse_on_object_share.1" in dict(v1.headline())
+    assert v1.region_version == "object-frame-1"
+    assert "sparse_on_object_share.object-frame-1" in dict(v1.headline())
     deltas = metric_deltas(v2.headline(), v1.headline(), parent=1)
-    assert "sparse_on_object_share.2" in deltas.only_here
-    assert "sparse_on_object_share.1" in deltas.only_parent
+    assert "sparse_on_object_share.object-frame-2" in deltas.only_here
+    assert "sparse_on_object_share.object-frame-1" in deltas.only_parent
     assert all("on_object" not in c.name for c in deltas.changes)
 
 
@@ -793,3 +795,30 @@ def test_without_a_matching_centre_the_leading_green_run_is_dropped(tmp_path: Pa
     points = read_dense_cloud(ply, np.array([[9.0, 9.0, 9.0]]))
 
     assert points.tolist() == [[0, 0, 0], [5, 5, 5]]
+
+
+@dataclass(frozen=True)
+class VersionedMasks:
+    version: int = 1
+    region_kind: str = "mask-set"
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        return np.ones(len(points), dtype=bool)
+
+
+@dataclass(frozen=True)
+class UnkindedRegion:
+    version: int = 1
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        return np.ones(len(points), dtype=bool)
+
+
+def test_region_versions_carry_their_kind_so_frames_and_masks_never_compare() -> None:
+    frame = VersionedBox((0, 0, 0), _rotation_z(0), (1, 1, 1), version=3)
+
+    assert default_region_version(frame) == "object-frame-3"
+    assert default_region_version(VersionedMasks(version=3)) == "mask-set-3"
+    assert default_region_version(Box((0, 0, 0), _rotation_z(0), (1, 1, 1))) is None
+    with pytest.raises(ValueError, match="region_kind"):
+        default_region_version(UnkindedRegion())

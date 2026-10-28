@@ -222,12 +222,13 @@
     {
       "id": 22,
       "subject": "Task 22: Object Frame",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: derive, adjust and accept the Object Frame from the sparse reconstruction (spec 3.5.1).\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/object_frame.py`\n- Test: `tests/evaluation/test_object_frame.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_object_frame.py -x`\n\n**Acceptance Criteria**:\n- [ ] Centre from optical-axis convergence; floor plane fitted; object cluster boxed and oriented to the floor normal\n- [ ] With leg points the box reaches the floor; with them removed it stops short and reports it (spec test 7)\n- [ ] Adjustments in object-relative terms (extend/shrink a face by a fraction) produce a new frame version\n- [ ] Proposal returns one annotated top+side render sheet\n\n**Dependencies**: Tasks 20, 21",
       "blockedBy": [
         20,
         21
-      ]
+      ],
+      "notes": "evaluation/object_frame/ package: axis convergence, plausibility-checked local RANSAC floor with reflection-robust band, voxel clusters, camera-vote object choice, supports (only lower the bottom), min-area-rect yaw, versioned OBJECT_FRAMES with SfmIdentity, meshing_bounds (bottom to floor unless bottom_fixed; Euler Ry*Rx*Rz verified vs AliceVision modelMatrix). Real xylophone capture: vibraphone 0.624 x 1.203 x 0.726 model units, top 0.664 above floor; xylophone flagged as 22% under the overhang."
     },
     {
       "id": 23,
