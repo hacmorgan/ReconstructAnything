@@ -8,11 +8,12 @@ SAM 2.1 runs through the same adapter (`SAM_MODELS`). Masking only sees the `Seg
 a segmenter that runs as an engine node would instead go through the Runner and the Cost Model's
 VRAM admission like every other node.
 
-**GPU exclusion.** A segmenter only gets the GPU from `segmenter_device`, which holds the run lock
-of every job under the jobs root while it runs: an engine run that is live refuses the GPU
-(masking falls back to the CPU, or stops when the GPU was demanded), and no engine run can start
-until the segmenter is done (its start finds the run lock taken). Free VRAM is then checked
-against the model's need plus the engine's margin, as the Cost Model admits a GPU node.
+**GPU exclusion.** A segmenter only gets the GPU from `segmenter_device`, which holds the
+machine's GPU lock exclusively while it runs. An engine start takes that lock shared (and is
+refused with `GpuHeldError` while a segmenter holds it); a live engine run or a start in progress
+keeps the segmenter off the GPU (masking falls back to the CPU, or stops when the GPU was
+demanded). Free VRAM is then checked against the model's need plus the engine's margin, as the
+Cost Model admits a GPU node.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from typing import Literal, Protocol, Self
 import numpy as np
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
 
-from ..experiments._procs import try_run_lock
+from ..experiments._procs import run_is_live, try_gpu_lock
 from ..experiments.cost_model import (
     DEFAULT_VRAM_MARGIN_BYTES,
     MIB,
@@ -35,7 +36,7 @@ from ..experiments.cost_model import (
     VramProbeError,
     nvidia_smi_probe,
 )
-from ..job import Job
+from ..job import Job, JobPaths
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
@@ -119,25 +120,22 @@ class DeviceGrant(BaseModel):
     free_vram_bytes: NonNegativeInt | None = None
 
 
-def _run_lock_files(jobs_root: Path) -> list[Path]:
-    return sorted(p for p in jobs_root.glob("*/.run.lock") if p.is_file())
+def _live_engine_jobs(jobs_root: Path) -> list[str]:
+    """Jobs under the root whose run lock a live engine run holds."""
+    return sorted(
+        d.name
+        for d in jobs_root.iterdir()
+        if d.is_dir() and JobPaths(d).job_file.is_file() and run_is_live(d / ".run.lock")
+    )
 
 
 @contextmanager
-def _hold_run_locks(lock_files: Sequence[Path]) -> Iterator[list[Path]]:
-    """Take every run lock that is free; yields the ones a live run holds."""
-    held: list[int] = []
-    busy: list[Path] = []
+def _exclusive_gpu(job: Job) -> Iterator[bool]:
+    fd = try_gpu_lock(job.paths.gpu_lock_file, exclusive=True)
     try:
-        for path in lock_files:
-            fd = try_run_lock(path)
-            if fd is None:
-                busy.append(path)
-            else:
-                held.append(fd)
-        yield busy
+        yield fd is not None
     finally:
-        for fd in held:
+        if fd is not None:
             os.close(fd)
 
 
@@ -150,24 +148,28 @@ def segmenter_device(
     probe: VramProbe = nvidia_smi_probe,
     margin_bytes: int = DEFAULT_VRAM_MARGIN_BYTES,
 ) -> Iterator[DeviceGrant]:
-    """The device a segmenter may use for the `with` block, and the locks that keep it so.
+    """The device a segmenter may use for the `with` block, and the lock that keeps it so.
 
-    `cpu` never touches the GPU or the locks. `auto` and `cuda` take every job's run lock under
-    the job's jobs root (this job's included) for the whole block; a live engine run or too
-    little free VRAM gives the CPU under `auto` and raises GpuUnavailableError under `cuda`.
+    `cpu` never touches the GPU or its lock. `auto` and `cuda` take the machine's GPU lock
+    (`JobPaths.gpu_lock_file`) exclusively for the whole block, then look for a live engine run
+    in every job under the jobs root. An engine start takes the GPU lock shared after its run
+    lock and holds it until the engine is launched, so either the start is refused while the
+    segmenter holds the lock, or its run lock is already held when the segmenter looks. A live
+    run, a start in progress or too little free VRAM gives the CPU under `auto` and raises
+    GpuUnavailableError under `cuda`.
     """
     if policy == "cpu":
         yield DeviceGrant(device="cpu", reason="the CPU was asked for")
         return
-    locks = _run_lock_files(job.paths.root.parent)
-    if job.paths.run_lock_file not in locks:
-        locks.append(job.paths.run_lock_file)
-    with _hold_run_locks(locks) as busy:
+    with _exclusive_gpu(job) as held:
         problem = None
         free = None
-        if busy:
-            jobs = ", ".join(p.parent.name for p in busy)
-            problem = f"an engine run is live (job {jobs}): the segmenter never shares the GPU"
+        live = _live_engine_jobs(job.paths.root.parent) if held else []
+        if not held:
+            problem = "an engine run is being started: the segmenter never shares the GPU"
+        elif live:
+            problem = f"an engine run is live (job {', '.join(live)}): the segmenter never "
+            problem += "shares the GPU"
         else:
             try:
                 memory = probe()
@@ -186,7 +188,7 @@ def segmenter_device(
             yield DeviceGrant(
                 device="cuda",
                 reason=f"no engine run live and {free // MIB} MiB free; engine starts are "
-                "held off while it runs",
+                "refused while it runs",
                 free_vram_bytes=free,
             )
             return

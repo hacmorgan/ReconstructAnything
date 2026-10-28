@@ -16,7 +16,9 @@ dies, the server's status polls take over the disk check.
 **Run lock.** The server takes `<job>/.run.lock` (flock) before preparing a run and hands it to
 the supervisor, which hands it to `meshroom_compute`; it is held while either lives. A second
 start is refused, and "can the lock be taken" is the liveness test. PIDs are only used to
-signal, after their start time and boot are matched (`_procs.py`).
+signal, after their start time and boot are matched (`_procs.py`). After the run lock, a start
+takes the machine's GPU lock shared until the engine is launched; a segmenter refining masks
+holds it exclusively, and the start is then refused with `GpuHeldError` (`capture/segmenter.py`).
 
 **Progress** comes from the per-node status files in the precomputed node folders (stdout is
 block-buffered). A node is reused if it was SUCCESS at launch and its start time is unchanged.
@@ -63,6 +65,7 @@ from ._procs import (
     run_is_live,
     send_signal,
     stop_engine,
+    try_gpu_lock,
     try_run_lock,
     wait_gone,
 )
@@ -101,7 +104,14 @@ from .node_status import (
     stage_leaves,
     tail,
 )
-from .runner import OrphanRun, Reattachment, RunInProgressError, RunnerError, RunProgress
+from .runner import (
+    GpuHeldError,
+    OrphanRun,
+    Reattachment,
+    RunInProgressError,
+    RunnerError,
+    RunProgress,
+)
 from .supervisor import (
     CANCEL_FILE,
     COMPUTE_LOG,
@@ -251,6 +261,15 @@ class MeshroomRunner:
             raise RunInProgressError(
                 f"another engine run of job {job.id} is live; wait for it or cancel it first.{hint}"
             )
+        # Held until the engine is launched: a segmenter taking the GPU after that sees this
+        # job's run lock held, and one holding it now makes this start wait for it.
+        gpu_fd = try_gpu_lock(job.paths.gpu_lock_file, exclusive=False)
+        if gpu_fd is None:
+            os.close(lock_fd)
+            raise GpuHeldError(
+                f"a segmenter is using the GPU (a mask set being refined); experiment "
+                f"{experiment_id} stays queued: start it again once the mask set is made"
+            )
         try:
             job.check_current()
             running = [e.id for e in list_experiments(job) if e.state == ExperimentState.RUNNING]
@@ -276,6 +295,7 @@ class MeshroomRunner:
             write_model(run_dir / PLAN_FILE, plan)
             engine = self._launch(run_dir, lock_fd)
         finally:
+            os.close(gpu_fd)
             os.close(lock_fd)
         identity = RunIdentity(
             host=self.hostname,

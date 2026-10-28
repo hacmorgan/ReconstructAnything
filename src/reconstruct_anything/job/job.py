@@ -110,6 +110,12 @@ class JobPaths:
         return self.root / ".run.lock"
 
     @property
+    def gpu_lock_file(self) -> Path:
+        """Shared by every job under the jobs root: an engine start takes it shared, a GPU
+        segmenter exclusive, so neither starts on the GPU while the other is using it."""
+        return self.root.parent / ".gpu.lock"
+
+    @property
     def images_dir(self) -> Path:
         """One working copy per source image, at `<images_dir>/<image id>`.
 

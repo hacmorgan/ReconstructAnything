@@ -238,7 +238,7 @@
       "blockedBy": [
         22
       ],
-      "notes": "capture/masking.py + capture/segmenter.py. Targets: object and/or neighbour ids (point roles, so overhang neighbours keep their points). Projection = convex hull of distorted box edges | point discs; refined = best-IoU-with-discs candidate of 3 prompts (frame box, points box, clicks) x 3 SAM candidates, clipped to grown box, | discs; per-view fallback to projection when >60% of discs missed. Masks <viewId>.png, 0/255, exact image size (PrepareDenseScene silently ignores other sizes); write-once masks/<name>/<digest>; MASK_SETS versioned records with provenance and per-view coverage; mask_set_spot_check (one budgeted image). Segmenter: SAM ViT-H checkpoint bundled with Meshroom via in-process adapter (segment extra), SAM 2.1 swappable; CPU spike on xylophone: ViT-H best, guided choice removes catastrophic misses. GPU gate holds every job's run lock + VRAM check, else CPU. Follow-up: GPU VRAM/speed run on enzo (spike doc); torch sm_52 check."
+      "notes": "capture/masking.py + capture/segmenter.py. Targets: object and/or neighbour ids (point roles, so overhang neighbours keep their points). Projection = convex hull of distorted box edges | point discs; refined = best-IoU-with-discs candidate of 3 prompts (frame box, points box, clicks) x 3 SAM candidates, clipped to grown box, | discs; per-view fallback to projection when >60% of discs missed. Masks <viewId>.png, 0/255, exact image size (PrepareDenseScene silently ignores other sizes); write-once masks/<name>/<digest>; MASK_SETS versioned records with provenance and per-view coverage; mask_set_spot_check (one budgeted image). Segmenter: SAM ViT-H checkpoint bundled with Meshroom via in-process adapter (segment extra), SAM 2.1 swappable; CPU spike on xylophone: ViT-H best, guided choice removes catastrophic misses. GPU exclusion: machine-wide <jobs root>/.gpu.lock; engine starts take it shared until launched (GpuHeldError if a segmenter holds it), segmenter takes it exclusive and checks no run lock is live, then VRAM; else CPU. Fallback is per target. Follow-up: GPU VRAM/speed run on enzo (spike doc); torch sm_52 check."
     },
     {
       "id": 24,
@@ -357,5 +357,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-29T10:16:40.649192+11:00"
+  "lastUpdated": "2026-10-29T10:30:40.131161+11:00"
 }

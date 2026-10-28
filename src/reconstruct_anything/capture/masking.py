@@ -13,8 +13,8 @@ points. Every other object's points are what a segmenter is told to leave out.
 - refined: for each target, the segmenter is prompted several ways (`MaskParams.prompts`) and,
   of all its candidate masks clipped to the projected box grown by a margin, the one agreeing
   best with the target's discs is kept; then it is united with the discs. The union is what
-  stops refinement dropping reconstructed parts (thin legs a segmenter misses). A view whose
-  kept mask still leaves out most of the discs keeps its projection mask instead.
+  stops refinement dropping reconstructed parts (thin legs a segmenter misses). A target whose
+  kept mask still leaves out most of its discs keeps its projected box instead.
 
 **Engine contract** (PrepareDenseScene, AliceVision 3.3): `masksFolders` is searched for
 `<viewId>.<maskExtension>`, then `<image stem>.<maskExtension>`; a pixel is masked out where the
@@ -109,9 +109,9 @@ class MaskParams(BaseModel):
     # A point is hidden when a point in its cell (this size) is nearer by this share of depth.
     visibility_cell: float = Field(default=0.006, gt=0)
     visibility_tolerance: float = Field(default=0.05, ge=0)
-    # A segmenter that leaves out more than this share of the targets' discs has segmented
-    # something else (the floor, a neighbour, the background): that view keeps its projection
-    # mask. None always keeps the union.
+    # A segmenter mask that leaves out more than this share of a target's discs has segmented
+    # something else (the floor, a neighbour, the background): that target keeps its projected
+    # box in that view. None always keeps the union.
     max_restored: float | None = Field(default=0.6, ge=0, le=1)
 
 
@@ -128,6 +128,10 @@ class TargetChoice(BaseModel):
     agreement: float
     # How many candidate masks it was chosen from.
     tried: PositiveInt
+    # Share of the target's discs the kept candidate leaves out; over `MaskParams.max_restored`
+    # the target falls back to its projected box.
+    restored: float
+    fallback: bool = False
 
 
 class ViewMask(BaseModel):
@@ -149,7 +153,8 @@ class ViewMask(BaseModel):
     segmenter_coverage: float | None = None
     clipped: float | None = None
     restored: float | None = None
-    # The segmenter's mask was rejected (`MaskParams.max_restored`): the projection mask is used.
+    # Some target's segmenter mask was rejected (`MaskParams.max_restored`): its projected box
+    # is used (`choices` says which).
     fallback: bool = False
     choices: tuple[TargetChoice, ...] = ()
 
@@ -321,7 +326,11 @@ def _polygon_mask(
         polygon = [(float(x), float(y)) for x, y in outline]
         draw.polygon(polygon, fill=255)
         if grow > 0:
+            # Thick edges plus a disc at each corner: the polygon dilated by `grow`, corners
+            # included (a wide line alone leaves them notched).
             draw.line([*polygon, polygon[0]], fill=255, width=max(1, round(2 * grow)))
+            for x, y in polygon:
+                draw.ellipse((x - grow, y - grow, x + grow, y + grow), fill=255)
     return np.asarray(canvas) > 0
 
 
@@ -348,9 +357,9 @@ def points_mask(camera: Camera, points: np.ndarray, radius: float) -> tuple[np.n
     inside = _in_image(camera, uv, radius)
     seen = int(_in_image(camera, uv).sum())
     if inside.any():
-        # Points closer than a quarter radius would draw the same disc.
-        step = max(1.0, radius / 4)
-        centres = np.unique(np.round(uv[inside] / step), axis=0) * step
+        # Points in the same pixel draw the same disc; a coarser grid would move discs off
+        # their points.
+        centres = np.unique(np.round(uv[inside]), axis=0)
         draw = ImageDraw.Draw(canvas)
         for x, y in centres:
             draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=255)
@@ -479,10 +488,12 @@ def mask_view(
     outlines = [box_outline(camera, r, params.edge_samples) for r in regions]
     box = np.zeros((camera.height, camera.width), dtype=bool)
     discs = np.zeros_like(box)
+    boxes_by_target = []
     discs_by_target = []
     seen = 0
     for region, outline in zip(regions, outlines, strict=True):
-        box |= _polygon_mask(size, outline)
+        boxes_by_target.append(_polygon_mask(size, outline))
+        box |= boxes_by_target[-1]
         disc, count = points_mask(camera, region.points, radius)
         discs |= disc
         discs_by_target.append(disc)
@@ -517,7 +528,15 @@ def mask_view(
     stacks = segmenter.segment(image, [p for _, _, p in tried]) if tried else []
     best: dict[int, tuple[float, int, int, np.ndarray]] = {}
     counts: dict[int, int] = {}
+    if len(stacks) != len(tried):
+        raise MaskingError(f"the segmenter answered {len(stacks)} of {len(tried)} prompts")
     for k, ((t, _, _), stack) in enumerate(zip(tried, stacks, strict=True)):
+        stack = np.asarray(stack)
+        if stack.dtype != bool or stack.ndim != 3 or stack.shape[1:] != box.shape:
+            raise MaskingError(
+                f"the segmenter's masks for view {camera.name} are {stack.dtype} "
+                f"{stack.shape}; expected bool (K, {camera.height}, {camera.width})"
+            )
         for c, candidate in enumerate(stack):
             counts[t] = counts.get(t, 0) + 1
             agreement = _iou(candidate & grown[t], discs_by_target[t])
@@ -525,10 +544,17 @@ def mask_view(
                 best[t] = (agreement, k, c, candidate)
     raw = np.zeros_like(box)
     kept = np.zeros_like(box)
+    mask = discs.copy()
     choices = []
     for t, (agreement, k, c, candidate) in sorted(best.items(), key=lambda item: item[0]):
+        clipped = candidate & grown[t]
         raw |= candidate
-        kept |= candidate & grown[t]
+        kept |= clipped
+        disc = discs_by_target[t]
+        area = disc.sum()
+        restored = float((disc & ~clipped).sum() / area) if area else 0.0
+        fallback = params.max_restored is not None and restored > params.max_restored
+        mask |= boxes_by_target[t] if fallback else clipped
         _, kind, prompt = tried[k]
         choices.append(
             TargetChoice(
@@ -538,18 +564,18 @@ def mask_view(
                 candidate=c,
                 agreement=agreement,
                 tried=counts[t],
+                restored=restored,
+                fallback=fallback,
             )
         )
     disc_area = discs.sum()
     restored = float((discs & ~kept).sum() / disc_area) if disc_area else 0.0
-    fallback = params.max_restored is not None and restored > params.max_restored
-    mask = (box if fallback else kept) | discs
     return mask, ViewMask(
         coverage=_share(mask),
         segmenter_coverage=_share(raw),
         clipped=_share(raw & ~kept),
         restored=restored,
-        fallback=fallback,
+        fallback=any(choice.fallback for choice in choices),
         choices=tuple(choices),
         **record,
     )
@@ -638,11 +664,16 @@ def _publish(job: Job, name: str, staging: Path) -> str:
     """Move the staged masks to their write-once folder; the digest names it."""
     digest = mask_set_digest(staging)
     target = mask_set_folder(job, name, digest)
-    if target.exists():
-        if mask_set_digest(target) != digest:
-            raise MaskingError(f"{target} holds other masks than its name says; remove it")
-    else:
-        staging.rename(target)
+    if not target.exists():
+        try:
+            staging.rename(target)
+            return digest
+        except OSError:
+            # Another create of the same masks published them first.
+            if not target.is_dir():
+                raise
+    if mask_set_digest(target) != digest:
+        raise MaskingError(f"{target} holds other masks than its name says; remove it")
     return digest
 
 

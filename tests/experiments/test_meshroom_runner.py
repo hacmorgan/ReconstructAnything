@@ -33,6 +33,7 @@ from reconstruct_anything.experiments._procs import (
     process_alive,
     run_is_live,
     send_signal,
+    try_gpu_lock,
 )
 from reconstruct_anything.experiments.meshroom_runner import MeshroomRunner
 from reconstruct_anything.experiments.node_status import (
@@ -46,7 +47,11 @@ from reconstruct_anything.experiments.node_status import (
     stage_leaves,
     successful_cache_nodes,
 )
-from reconstruct_anything.experiments.runner import RunInProgressError, RunnerError
+from reconstruct_anything.experiments.runner import (
+    GpuHeldError,
+    RunInProgressError,
+    RunnerError,
+)
 from reconstruct_anything.experiments.supervisor import (
     CANCEL_FILE,
     ENGINE_FILE,
@@ -416,6 +421,23 @@ def test_a_second_concurrent_run_is_refused(
         runner.start(job, second)
     assert get_experiment(job, second).state == S.QUEUED
     runner.cancel(job, first, reason="done testing")
+
+
+def test_a_start_is_refused_while_a_segmenter_holds_the_gpu(
+    job, library, images, small_policy, make_runner
+) -> None:
+    runner = make_runner(FAKE_SECONDS="0.2")
+    experiment_id = queue(job, library, images, small_policy)
+    held = try_gpu_lock(job.paths.gpu_lock_file, exclusive=True)
+    try:
+        with pytest.raises(GpuHeldError, match="segmenter is using the GPU"):
+            runner.start(job, experiment_id)
+        assert get_experiment(job, experiment_id).state == S.QUEUED
+        assert not run_is_live(job.paths.run_lock_file)
+    finally:
+        os.close(held)
+    runner.start(job, experiment_id)
+    assert runner.wait(job, experiment_id, timeout=60).state == S.SUCCEEDED
 
 
 def test_a_failure_is_classified_and_not_retried(

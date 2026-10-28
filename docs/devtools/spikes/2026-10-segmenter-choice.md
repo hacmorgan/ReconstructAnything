@@ -90,14 +90,23 @@ What the overlays showed:
 
 ## GPU exclusion
 
-The segmenter is not an engine node, so it does not go through the Runner. Instead
-`segmenter_device` grants the GPU only when no engine run is live in any job under the jobs root,
-holds every job's run lock while the segmenter runs (so no engine run can start: its start is
-refused as "another engine run is live"), and checks free VRAM against the model's need plus the
-Cost Model's 256 MiB margin. Otherwise it falls back to the CPU (`auto`) or refuses (`cuda`). On
-enzo, ViT-H will always fall back to the CPU: at the 22 s per view measured here, 40 views take
-about 15 minutes, acceptable for an optional refinement. A job created while a segmenter holds the locks is not
-covered; its own VRAM admission still sees the segmenter's memory.
+The segmenter is not an engine node, so it does not go through the Runner. Instead both sides
+share one machine-wide lock, `<jobs root>/.gpu.lock` (`JobPaths.gpu_lock_file`):
+
+- `MeshroomRunner.start` takes its job's run lock, then the GPU lock **shared** (non-blocking),
+  and holds it until the engine is launched. If a segmenter holds it, the start is refused with
+  `GpuHeldError` ("a segmenter is using the GPU"), the experiment stays queued and the run lock
+  is let go, so status, cancel and reattach see no run.
+- `segmenter_device` takes the GPU lock **exclusive** (non-blocking) for the whole segmentation.
+  If an engine start holds it shared, or any job under the jobs root has a live run lock, it
+  uses the CPU (`auto`) or refuses (`cuda`); then free VRAM is checked against the model's need
+  plus the Cost Model's 256 MiB margin.
+
+Either order is safe: an engine that took the GPU lock first already holds its run lock when the
+segmenter looks, and an engine that comes second is refused, whether its job is old, new or has
+never run. Several engine runs (in different jobs) can still start side by side, since they share
+the lock. On enzo, ViT-H will always fall back to the CPU: at the 22 s per view measured here,
+40 views take about 15 minutes, acceptable for an optional refinement.
 
 ## GPU experiment still to run (on enzo, when no engine run is planned)
 

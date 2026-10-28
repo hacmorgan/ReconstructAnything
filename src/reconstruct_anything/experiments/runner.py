@@ -29,6 +29,10 @@ class RunInProgressError(RunnerError):
     """Another run of this job is live: one job runs one engine process at a time."""
 
 
+class GpuHeldError(RunnerError):
+    """A segmenter holds the GPU (Masking); the start can be retried once it is done."""
+
+
 class RunProgress(BaseModel):
     """Where a run stands. `state` is running until the run has been recorded as ended."""
 

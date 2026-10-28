@@ -165,3 +165,21 @@ def run_is_live(path: Path) -> bool:
         return True
     os.close(fd)
     return False
+
+
+# --- the GPU lock ---------------------------------------------------------------------------
+
+
+def try_gpu_lock(path: Path, *, exclusive: bool) -> int | None:
+    """An fd holding the machine's GPU lock, or None if it is held the other way.
+
+    Engine starts take it shared, only while they launch; a segmenter takes it exclusive for as
+    long as it runs (`capture.segmenter.segmenter_device`).
+    """
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
