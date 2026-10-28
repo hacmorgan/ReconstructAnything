@@ -243,12 +243,13 @@
     {
       "id": 24,
       "subject": "Task 24: Reprojection",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: per-camera comparison of the model against the photos, with a sampled composite for the\nagent.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/reprojection.py`\n- Test: `tests/evaluation/test_reprojection.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_reprojection.py -x`\n\n**Acceptance Criteria**:\n- [ ] With masks: silhouette agreement and \"present in photo, missing in model\" score per camera\n- [ ] Removing part of a fixture mesh raises the missing score only for cameras that see it (spec test 8)\n- [ ] Default sample is 4 spread cameras plus the 2 worst, composited into one image with missing regions highlighted\n- [ ] Without masks, overlays only, and the evidence says so\n\n**Dependencies**: Tasks 21, 23",
       "blockedBy": [
         21,
         23
-      ]
+      ],
+      "notes": "evaluation/reprojection.py. Scores per camera at max_side 640: agreement=IoU(M,S), missing=|M\\S|/|M|, extra=|S\\M|/|S|; M = mask set's mask (area-downsampled), S = mesh silhouette clipped to the mask set's target boxes (masking.target_regions, +5%), united per target. Needs cameras from the mask set's SfM (SfmIdentity check). No mask set: overlays only (optional frame clip), scored=False + note. Sample: 4 farthest-first by direction about the target + 2 highest missing (6 spread without masks), one budgeted sheet; ledger names mask set name/digest, targets, picks. Test helpers: tests/evaluation/raster.py (CPU filled-triangle raster), tests/fixtures/synthetic_solve.py (moved from test_masking). Follow-ups: projection masks give a box-hull floor on missing; persist Reprojection in Task 25 evidence; real-mesh run on enzo."
     },
     {
       "id": 25,
