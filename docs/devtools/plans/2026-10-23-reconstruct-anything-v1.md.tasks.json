@@ -254,13 +254,14 @@
     {
       "id": 25,
       "subject": "Task 25: Evidence, comparison and goals",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: one Evidence bundle per experiment, diffs between experiments, and goal verdicts.\n\n**Files**:\n- Create: `src/reconstruct_anything/evaluation/evidence.py`, `evaluation/goals.py`\n- Test: `tests/evaluation/test_evidence.py`, `tests/evaluation/test_goals.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/evaluation/test_evidence.py tests/evaluation/test_goals.py -x`\n\n**Acceptance Criteria**:\n- [ ] Tier 1 (numbers) by default; tier 2/3 only on request\n- [ ] Every bundle records what was sampled and why\n- [ ] Comparing two experiments gives metric deltas and same-view render pairs\n- [ ] Goals: presence and completeness verdicts with evidence references; dimensional goals evaluate to cannot-evaluate\n\n**Dependencies**: Tasks 20, 21, 24",
       "blockedBy": [
         20,
         21,
         24
-      ]
+      ],
+      "notes": "evaluation/evidence.py + goals.py. EVIDENCE versioned docs (evidence/bundles); adding to an experiment records a new version carrying the previous one (supersedes), latest = the bundle, older versions stay citable. Tier 1 collect_evidence: metrics/deltas, failure, frame_version, sfm, artefacts (role:engine[:target], path+sha256; ready for OpenMVS/fused cloud and Task 29 per-object cuts); no rendering. Tier 2 attach_views (ViewSheet, Object Frame version checked against the recorded frame), tier 3 attach_reprojection (Reprojection stored without its sample; scores stay visible at tier 1) and attach_image. Every image: shows/selection/reason; sampled(), sampling_note(); at_tier(); check_references re-hashes, never re-renders. compare_evidence: relation + common ancestor, metric_deltas b vs a (deltas.parent = baseline), render pairs only on equal views_digest AND frame_version (else notes name the difference), reprojection changes on same mask-set digest+targets (relative_only for projection); render_pair_sheet composites stored JPEGs (one budgeted image, ledgered). goals.py: GOAL_SETS (user's words kept), presence (pass/fail must cite an image item on the goal's target), completeness (CompletenessCheck: refined masks -> mean missing vs max_missing suggestion; projection masks never thresholded, relative to a baseline on the same mask set or no suggestion; only reprojections on the goal's target alone; measure stored with the verdict), dimension -> cannot-evaluate always. GOAL_VERDICTS cite evidence version + items. Follow-ups: MCP wiring (Task 28) decides when to collect/attach; proportion goals not modelled; comparison sheets are ledgered but not stored in a bundle; goal_verdicts skips unreadable verdict docs silently."
     },
     {
       "id": 26,
@@ -375,5 +376,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-29T10:30:40.131161+11:00"
+  "lastUpdated": "2026-10-29T12:20:56.508905+11:00"
 }

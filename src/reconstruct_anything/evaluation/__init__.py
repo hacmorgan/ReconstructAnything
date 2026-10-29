@@ -1,5 +1,16 @@
 """Evaluation: metrics, renders, reprojection and evidence for experiments (spec 3.5, 5)."""
 
+from .evidence import (
+    Evidence,
+    EvidenceComparison,
+    attach_image,
+    attach_reprojection,
+    attach_views,
+    collect_evidence,
+    compare_evidence,
+    get_evidence,
+)
+from .goals import GoalSet, GoalVerdict, goal_checks, record_goal_verdict, set_goals
 from .metrics import (
     DenseMetrics,
     ExperimentMetrics,
@@ -34,8 +45,12 @@ from .outputs import (
 __all__ = [
     "ConversionError",
     "DenseMetrics",
+    "Evidence",
+    "EvidenceComparison",
     "ExperimentMetrics",
     "FocalEstimate",
+    "GoalSet",
+    "GoalVerdict",
     "MeshMetrics",
     "MetricDelta",
     "MetricDeltas",
@@ -47,15 +62,24 @@ __all__ = [
     "RunOutputs",
     "SparseMetrics",
     "TextureMetrics",
+    "attach_image",
+    "attach_reprojection",
+    "attach_views",
+    "collect_evidence",
+    "compare_evidence",
     "compute_metrics",
     "convert_dense_cloud",
     "evaluate_experiment",
+    "get_evidence",
+    "goal_checks",
     "locate_outputs",
     "metric_deltas",
     "read_dense_cloud",
     "read_obj",
     "read_sfm_json",
     "read_sfm_stats",
+    "record_goal_verdict",
     "run_folders",
     "run_metrics",
+    "set_goals",
 ]
