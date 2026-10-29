@@ -45,7 +45,8 @@ from reconstruct_anything.evaluation.reprojection import (
 )
 from reconstruct_anything.evaluation.views import ViewFrame, ViewSheet, render_view_sheet
 from reconstruct_anything.job import Job
-from reconstruct_anything.storage.prune import prune, run_plan_folders
+from reconstruct_anything.storage.prune import prune
+from reconstruct_anything.storage.references import run_plan_folders
 
 
 @pytest.fixture(scope="module")

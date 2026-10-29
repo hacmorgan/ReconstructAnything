@@ -56,6 +56,7 @@ from ..engine.recipes import RecipeLibrary, load_recipe_library
 from ..engine.stages import Stage, stage_of
 from ..job import BudgetLimits, Job, JobRecord
 from ..storage import StoragePolicy
+from ..storage.retention import refuse_if_ended
 from .cost_model import (
     DEFAULT_VRAM_MARGIN_BYTES,
     CostModel,
@@ -320,7 +321,11 @@ class ExperimentService:
         parent: int | None = None,
         selection: str = ALL_IMAGES,
     ) -> Proposal:
-        """Validate, estimate and record an experiment. Never runs anything (spec 6)."""
+        """Validate, estimate and record an experiment. Never runs anything (spec 6).
+
+        Refused (JobEndedError) once the Job has ended: its kept outputs may be archived.
+        """
+        refuse_if_ended(job, "propose an experiment")
         configuration = self.configure(
             job, stage, recipes=recipes, overrides=overrides, selection=selection
         )
@@ -367,8 +372,10 @@ class ExperimentService:
 
         Returns at once with the run's first progress; StartRefusedError if a rule refuses. A
         launch the runner refuses (RunnerError) cancels the queued experiment, so its estimate
-        stops counting against the budget and disk, and re-raises.
+        stops counting against the budget and disk, and re-raises. Refused (JobEndedError) once
+        the Job has ended.
         """
+        refuse_if_ended(job, f"start experiment {experiment_id}")
         configuration = get_experiment(job, experiment_id).record.configuration
         estimated = self.estimate(job, configuration)
         experiment = start_experiment(

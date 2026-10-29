@@ -18,9 +18,13 @@ back and every member checked against the manifest (size and sha256), renamed in
 ledgered, and only then are the hot folders deleted (through `.trash`, as a prune does). The job
 lock and the run lock are held throughout.
 
-**Restore** (`restore_job`) reads the last archive back into the job: members are checked
-against the manifest into a staging folder inside the job, then moved into the cache; a folder
-already present (the engine made it again) is left as it is.
+Archiving is refused while any run is neither kept nor pruned (it may share the kept folders),
+and once a Job has ended the service takes no new experiments. Hardlinks and symlinks are kept
+as such, recorded in the manifest; running out of space while writing defers, like a full disk.
+
+**Restore** (`restore_job`) reads every archive not restored since back into the job, oldest
+first: members are checked against the manifest (contents, link targets) into a staging folder
+inside the job, then moved into the cache; a folder already present is left as it is.
 """
 
 from __future__ import annotations
@@ -42,7 +46,8 @@ from ..experiments._procs import try_run_lock
 from ..experiments.experiment import IN_FLIGHT, list_experiments
 from ..job import Actor, Job
 from .policy import FreeSpace, MountCheck, StoragePolicy, archive_status, disk_free, format_bytes
-from .prune import experiment_folders, folder_path, remove_folders
+from .prune import remove_folders, trash_problem
+from .references import experiment_folders, folder_path
 from .retention import ARCHIVE_DEFERRED, ARCHIVED, RESTORED, retention
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
@@ -60,9 +65,10 @@ class ArchivedFile(BaseModel):
     model_config = _MODEL_CONFIG
 
     path: str
-    kind: Literal["file", "dir", "symlink"]
+    kind: Literal["file", "dir", "symlink", "hardlink"]
     bytes: NonNegativeInt = 0
     sha256: str | None = None
+    # A symlink's target as stored; a hardlink's is the archived file listed before it.
     target: str | None = None
 
 
@@ -127,7 +133,10 @@ def _sha256(stream: IO[bytes]) -> str:
 
 
 def _manifest_files(job: Job, folders: tuple[str, ...]) -> tuple[ArchivedFile, ...]:
+    """Every entry in manifest order, which is also the tar's order: a hardlink always comes
+    after the file it links to."""
     files = []
+    inodes: dict[tuple[int, int], str] = {}
     for folder in folders:
         root = job.paths.root / folder
         for dirpath, dirnames, filenames in os.walk(root):
@@ -140,7 +149,12 @@ def _manifest_files(job: Job, folders: tuple[str, ...]) -> tuple[ArchivedFile, .
                 info = path.lstat()
                 if stat.S_ISLNK(info.st_mode):
                     files.append(ArchivedFile(path=rel, kind="symlink", target=os.readlink(path)))
+                elif stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) in inodes:
+                    first = inodes[(info.st_dev, info.st_ino)]
+                    files.append(ArchivedFile(path=rel, kind="hardlink", target=first))
                 elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink > 1:
+                        inodes[(info.st_dev, info.st_ino)] = rel
                     with path.open("rb") as f:
                         sha = _sha256(f)
                     files.append(
@@ -176,6 +190,18 @@ def archive_job(
         in_flight = [e.id for e in list_experiments(job) if e.state in IN_FLIGHT]
         if in_flight:
             raise ValueError(f"experiments {in_flight} are queued or running; nothing archived")
+        active = [
+            e.id
+            for e in list_experiments(job)
+            if e.ran and e.id not in state.kept and e.id not in state.pruned
+        ]
+        if active:
+            raise ValueError(
+                f"experiments {', '.join(map(str, active))} ran and are neither kept nor pruned, "
+                "and may use the kept outputs; prune them (or pin them) first"
+            )
+        if (problem := trash_problem(job)) is not None:
+            raise ArchiveError(f"{problem}; nothing archived")
         run_lock = try_run_lock(job.paths.run_lock_file)
         if run_lock is None:
             raise ArchiveError("an engine run holds the job's run lock; nothing archived")
@@ -223,14 +249,18 @@ def _archive(
         )
 
     directory = policy.archive_root / job.id
-    directory.mkdir(parents=True, exist_ok=True)
     name = f"outputs-{created:%Y%m%dT%H%M%S}"
     archive = directory / f"{name}.tar"
     if archive.exists():
         raise ArchiveError(f"{archive} already exists")
     partial = directory / f".{name}.{uuid.uuid4().hex[:8]}.partial"
     try:
-        _write_tar(job, partial, folders)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            _write_tar(job, partial, manifest)
+        except OSError as err:  # out of space, or the disk went away mid-write
+            partial.unlink(missing_ok=True)
+            return _defer(job, actor, reason, f"writing the archive failed: {err}")
         _verify_tar(partial, manifest)
         os.replace(partial, archive)
     finally:
@@ -264,13 +294,37 @@ def _archive(
     )
 
 
-def _write_tar(job: Job, path: Path, folders: tuple[str, ...]) -> None:
+def _write_tar(job: Job, path: Path, manifest: ArchiveManifest) -> None:
+    """Write the manifest's entries in its order; types come from the manifest, so tarfile's
+    own hardlink detection cannot disagree with it."""
     with path.open("xb") as raw:
         with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            for folder in folders:
-                tar.add(job.paths.root / folder, arcname=folder, recursive=True)
+            for entry in manifest.files:
+                source = job.paths.root / entry.path
+                info = tar.gettarinfo(str(source), arcname=entry.path)
+                if entry.kind == "file":
+                    info.type, info.linkname, info.size = tarfile.REGTYPE, "", entry.bytes
+                    with source.open("rb") as f:
+                        tar.addfile(info, f)
+                elif entry.kind == "hardlink":
+                    info.type, info.linkname, info.size = tarfile.LNKTYPE, entry.target or "", 0
+                    tar.addfile(info)
+                else:
+                    tar.addfile(info)
         raw.flush()
         os.fsync(raw.fileno())
+
+
+def _member_kind(member: tarfile.TarInfo) -> str | None:
+    if member.isreg():
+        return "file"
+    if member.isdir():
+        return "dir"
+    if member.issym():
+        return "symlink"
+    if member.islnk():
+        return "hardlink"
+    return None
 
 
 def _verify_tar(path: Path, manifest: ArchiveManifest) -> None:
@@ -294,10 +348,9 @@ def _verify_tar(path: Path, manifest: ArchiveManifest) -> None:
 def _check_member(
     tar: tarfile.TarFile, member: tarfile.TarInfo, entry: ArchivedFile, path: Path
 ) -> None:
-    kind = "file" if member.isreg() else "dir" if member.isdir() else "symlink"
-    if not (member.isreg() or member.isdir() or member.issym()) or kind != entry.kind:
+    if _member_kind(member) != entry.kind:
         raise ArchiveError(f"{path}: {member.name} is not the {entry.kind} it was")
-    if member.issym() and member.linkname != entry.target:
+    if entry.kind in ("symlink", "hardlink") and member.linkname != entry.target:
         raise ArchiveError(f"{path}: link {member.name} points elsewhere")
     if member.isreg():
         stream = tar.extractfile(member)
@@ -309,15 +362,15 @@ def _check_member(
 # --- restoring ------------------------------------------------------------------------------
 
 
-def last_archive(job: Job) -> dict | None:
-    """The details of the job's last archiving, if it has not been restored since."""
-    found = None
+def unrestored_archives(job: Job) -> tuple[dict, ...]:
+    """The details of each archiving not restored since, oldest first."""
+    found: dict[str, dict] = {}
     for entry in job.ledger.entries():
         if entry.action == ARCHIVED:
-            found = entry.details
+            found[entry.details["archive"]] = entry.details
         elif entry.action == RESTORED:
-            found = None
-    return found
+            found.pop(entry.details["archive"], None)
+    return tuple(found.values())
 
 
 def restore_job(
@@ -327,35 +380,41 @@ def restore_job(
     actor: Actor = "user",
     reason: str,
     is_mount: MountCheck = os.path.ismount,
-) -> RestoreReport:
+) -> tuple[RestoreReport, ...]:
+    """Bring back every archive of the job not restored since, oldest first, each ledgered."""
     with job.locked():
         job.check_current()
-        details = last_archive(job)
-        if details is None:
+        pending = unrestored_archives(job)
+        if not pending:
             raise ValueError(f"job {job.id} has no archive to restore")
         status = archive_status(policy, is_mount=is_mount)
         if not status.available:
             raise ArchiveError(f"cannot restore: archive root unavailable: {status.reason}")
-        manifest = _load_manifest(job, details)
-        archive = Path(details["archive"])
+        manifests = [_load_manifest(job, details) for details in pending]
         run_lock = try_run_lock(job.paths.run_lock_file)
         if run_lock is None:
             raise ArchiveError("an engine run holds the job's run lock; nothing restored")
+        reports = []
         try:
-            staging = job.paths.root / f".restore-{uuid.uuid4().hex[:8]}"
-            try:
-                _extract(archive, manifest, staging)
-                restored, present = _move_into_cache(job, manifest, staging)
-            finally:
-                shutil.rmtree(staging, ignore_errors=True)
-            job.log_event(
-                actor,
-                RESTORED,
-                reason,
-                {"archive": str(archive), "folders": list(manifest.folders)},
-            )
+            for details, manifest in zip(pending, manifests, strict=True):
+                reports.append(_restore_one(job, Path(details["archive"]), manifest, actor, reason))
         finally:
             os.close(run_lock)
+    return tuple(reports)
+
+
+def _restore_one(
+    job: Job, archive: Path, manifest: ArchiveManifest, actor: Actor, reason: str
+) -> RestoreReport:
+    staging = job.paths.root / f".restore-{uuid.uuid4().hex[:8]}"
+    try:
+        _extract(archive, manifest, staging)
+        restored, present = _move_into_cache(job, manifest, staging)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    job.log_event(
+        actor, RESTORED, reason, {"archive": str(archive), "folders": list(manifest.folders)}
+    )
     return RestoreReport(archive=str(archive), restored=restored, already_present=present)
 
 
@@ -407,16 +466,24 @@ def _extract_members(
             raise ArchiveError(f"{archive}: unexpected member {member.name}")
         seen.add(member.name)
         target = staging / _safe_member_path(member.name, manifest.folders)
-        if member.isdir():
-            target.mkdir(parents=True, exist_ok=True)
-        elif member.issym() and entry.kind == "symlink":
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(member.linkname, target)
-        elif member.isreg() and entry.kind == "file":
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _copy_checked(tar, member, entry, target, archive)
-        else:
+        kind = _member_kind(member)
+        if kind != entry.kind:
             raise ArchiveError(f"{archive}: {member.name} is not the {entry.kind} it was")
+        if kind in ("symlink", "hardlink") and member.linkname != entry.target:
+            raise ArchiveError(f"{archive}: link {member.name} points elsewhere")
+        if kind == "dir":
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "symlink":
+            os.symlink(member.linkname, target)
+        elif kind == "hardlink":
+            first = expected.get(member.linkname)
+            if first is None or first.kind != "file" or member.linkname not in seen:
+                raise ArchiveError(f"{archive}: hardlink {member.name} to an unrestored file")
+            os.link(staging / _safe_member_path(member.linkname, manifest.folders), target)
+        else:
+            _copy_checked(tar, member, entry, target, archive)
 
 
 def _copy_checked(

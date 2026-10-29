@@ -31,6 +31,8 @@ from reconstruct_anything.experiments.service import (
     megapixels,
 )
 from reconstruct_anything.storage import StoragePolicy
+from reconstruct_anything.storage.prune import end_job
+from reconstruct_anything.storage.retention import JobEndedError
 
 GB = 10**9
 GIB = 2**30
@@ -332,3 +334,15 @@ def test_run_job_proposes_starts_follows_and_reports(service, capture, tmp_path,
     assert "DepthMap runs from S2" in capsys.readouterr().err
     assert run_job.run([*images, "--stop-orphan"], service) == 0
     assert "no orphan" in capsys.readouterr().out
+
+
+def test_an_ended_job_takes_no_new_experiments(service, capture) -> None:
+    job = service.create_job(capture, prompt="Reconstruct the trunk")
+    service.prepare_capture(job)
+    proposal = service.propose(job, Stage.S1, hypothesis=hypothesis("baseline"), reason="start")
+    end_job(job, best=None, outcome="capture-limited", reason="reshoot first")
+
+    with pytest.raises(JobEndedError, match="ended .*cannot propose"):
+        service.propose(job, Stage.S1, hypothesis=hypothesis("again"), reason="r")
+    with pytest.raises(JobEndedError, match="cannot start experiment 1"):
+        service.start(job, proposal.record.id, reason="r")

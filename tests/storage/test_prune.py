@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -21,10 +22,10 @@ from reconstruct_anything.job import Job
 from reconstruct_anything.storage.prune import (
     PruneRefusedError,
     end_job,
-    experiment_folders,
     plan_prune,
     prune,
 )
+from reconstruct_anything.storage.references import experiment_folders, run_plan_folders
 from reconstruct_anything.storage.retention import (
     pin_experiment,
     rerun_from_record,
@@ -315,3 +316,87 @@ def test_pins_are_ledgered_and_checked(job: Job) -> None:
         pin_experiment(job, 5, reason="r")
     pin_experiment(job, 2, reason="keep it")
     assert retention(job).pinned == (4, 2)
+
+
+# --- review follow-ups ----------------------------------------------------------------------
+
+
+def test_an_auto_prune_that_fails_leaves_the_end_and_a_later_prune_finishes_it(
+    job: Job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reconstruct_anything.storage import prune as prune_module
+
+    def broken(*_: object) -> list[str]:
+        raise ValueError("cache/../x is not a cache node folder")
+
+    monkeypatch.setattr(prune_module, "remove_folders", broken)
+    ended = end_job(job, best=2, outcome="satisfied", reason="done")
+    monkeypatch.undo()
+
+    assert ended.prune is None and "ValueError" in (ended.prune_refused or "")
+    assert retention(job).ended is not None
+    result = prune(job, reason="finish the auto-prune")
+    assert sorted(retention(job).pruned) == [1, 3, 5]
+    assert result.plan.items and plan_prune(job).items == ()
+
+
+def test_a_run_plan_naming_a_folder_outside_the_cache_reads_as_unknown(job: Job) -> None:
+    for experiment_id in (3, 2):
+        plan_file = job.paths.experiments_dir / str(experiment_id) / "run.json"
+        data = json.loads(plan_file.read_text())
+        node = data["nodes"][0]
+        node["folder"] = str(Path(data["cache_dir"]) / node["node_type"] / "..")
+        plan_file.write_text(json.dumps(data))
+        assert run_plan_folders(job, experiment_id) is None
+    plan = plan_prune(job)  # selects 3, whose plan is now unknown
+    assert plan.refused and "experiment 2" in plan.refused  # 2 protects folders: refuse
+    assert "experiment 3" not in plan.refused and "experiment 3" in plan.notes[0]
+
+
+def test_a_symlinked_cache_is_refused_before_anything_is_ledgered(job: Job, tmp_path: Path) -> None:
+    moved = tmp_path / "elsewhere-cache"
+    job.paths.cache_dir.rename(moved)
+    job.paths.cache_dir.symlink_to(moved)
+    entries = len(job.ledger.entries())
+    assert "symlink" in (plan_prune(job).refused or "")
+    with pytest.raises(PruneRefusedError, match="symlink"):
+        prune(job, reason="r")
+    assert len(job.ledger.entries()) == entries
+
+
+def test_a_pruned_experiment_whose_outputs_survived_can_be_pinned_or_best(job: Job) -> None:
+    prune(job, experiments=[1], reason="r")  # every folder of 1 is shared with 2 and 4
+    assert retention(job).pruned == (1,)
+    pin_experiment(job, 1, reason="keep the sparse result")
+    state = retention(job)
+    assert state.pruned == () and state.class_of(1) == "kept"
+    unpin_experiment(job, 1, reason="r")
+    prune(job, experiments=[1], reason="r")
+    end_job(job, best=1, outcome="capture-limited", reason="sparse is the best there is")
+    assert retention(job).class_of(1) == "kept"
+    assert _present(_folders(job, 1))
+
+
+def test_folders_no_experiment_names_survive_a_prune(job: Job) -> None:
+    orphan = job.paths.cache_dir / "Meshing" / "orphan-uid"
+    orphan.mkdir()
+    (orphan / "status").write_text('{"status": "SUCCESS"}')
+    end_job(job, best=2, outcome="satisfied", reason="done")
+    assert orphan.is_dir() and retention(job).pruned
+
+
+def test_pruning_a_folder_never_follows_its_symlinks(job: Job, tmp_path: Path) -> None:
+    outside = tmp_path / "precious.txt"
+    outside.write_text("keep me")
+    (outside_dir := tmp_path / "precious-dir").mkdir()
+    (outside_dir / "a").write_text("keep me too")
+    own = next(job.paths.root / i.folder for i in plan_prune(job).items)
+    (own / "link-to-file").symlink_to(outside)
+    (own / "link-to-dir").symlink_to(outside_dir)
+    os.link(own / "output.bin", tmp_path / "hardlinked.bin")
+
+    prune(job, reason="r")
+
+    assert not own.exists()
+    assert outside.read_text() == "keep me" and (outside_dir / "a").read_text() == "keep me too"
+    assert (tmp_path / "hardlinked.bin").stat().st_size > 0

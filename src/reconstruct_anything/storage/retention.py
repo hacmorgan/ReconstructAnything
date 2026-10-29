@@ -6,7 +6,8 @@
   (`experiments/<id>/`, small: graphs, logs and `run.json`, which lists the cache folders it used)
   and the job's images and mask sets all stay; only cache folders that no other experiment
   still needs are deleted (`prune.py`). It stays reproducible from its record
-  (`rerun_from_record`).
+  (`rerun_from_record`). One whose folders all survived (others still used them) can still be
+  pinned or named best, which makes it kept again.
 - **Active**: anything else; before the Job ends, nothing is pruned without a request.
 
 Nothing here is stored outside the ledger: pins, the Job's end, prunes, archives and restores
@@ -23,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, PositiveInt
 from ..engine.pipeline_config import PipelineConfiguration
 from ..experiments.experiment import (
     IN_FLIGHT,
+    Experiment,
     ExperimentRecord,
     ExperimentState,
     Hypothesis,
@@ -31,6 +33,7 @@ from ..experiments.experiment import (
     propose_experiment,
 )
 from ..job import Actor, Job
+from .references import experiment_folders, folder_path
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
@@ -45,6 +48,10 @@ RESTORED = "storage.restored"
 # Spec 4.4's stopping reasons.
 StopReason = Literal["satisfied", "budget-exhausted", "plateau", "capture-limited"]
 RetentionClass = Literal["kept", "evidence-only", "active"]
+
+
+class JobEndedError(ValueError):
+    """The Job has ended: no new experiments are proposed or started in it."""
 
 
 class JobEnd(BaseModel):
@@ -64,8 +71,9 @@ class Retention(BaseModel):
     ended: JobEnd | None = None
     pinned: tuple[PositiveInt, ...] = ()
     pruned: tuple[PositiveInt, ...] = ()
-    # Experiments whose outputs are in an archive and not restored since.
+    # Experiments whose outputs are in an archive not restored since, and those archives.
     archived: tuple[PositiveInt, ...] = ()
+    archives: tuple[str, ...] = ()
     removed: tuple[tuple[str, str], ...] = ()
 
     @property
@@ -95,14 +103,17 @@ def retention(job: Job) -> Retention:
     ended: JobEnd | None = None
     pinned: dict[int, None] = {}
     pruned: dict[int, None] = {}
-    archived: dict[int, None] = {}
+    archives: dict[str, list[int]] = {}
     removed: dict[str, str] = {}
     for entry in job.ledger.entries():
         details = entry.details
         if entry.action == JOB_ENDED:
             ended = JobEnd(best=details.get("best"), outcome=details["outcome"], at=entry.timestamp)
+            # Named best only while its outputs were all still there (`check_best`).
+            pruned.pop(details.get("best"), None)
         elif entry.action == PINNED:
             pinned[details["experiment"]] = None
+            pruned.pop(details["experiment"], None)  # likewise (`pin_experiment`)
         elif entry.action == UNPINNED:
             pinned.pop(details["experiment"], None)
         elif entry.action == PRUNED:
@@ -113,35 +124,52 @@ def retention(job: Job) -> Retention:
                     "the experiment from its record to remake it"
                 )
         elif entry.action == ARCHIVED:
-            archived.update(dict.fromkeys(details["experiments"]))
+            archives[details["archive"]] = details["experiments"]
             for folder in details["folders"]:
                 removed[folder] = (
                     f"archived to {details['archive']} (ledger entry {entry.seq}); restore the "
-                    "job's archive to bring it back"
+                    "job's archives to bring it back"
                 )
         elif entry.action == RESTORED:
-            archived.clear()
+            archives.pop(details["archive"], None)
             for folder in details["folders"]:
                 removed.pop(folder, None)
+    archived = dict.fromkeys(i for ids in archives.values() for i in ids)
     return Retention(
         ended=ended,
         pinned=tuple(pinned),
         pruned=tuple(pruned),
         archived=tuple(archived),
+        archives=tuple(archives),
         removed=tuple(sorted(removed.items())),
     )
+
+
+def refuse_if_ended(job: Job, what: str) -> None:
+    ended = retention(job).ended
+    if ended is not None:
+        raise JobEndedError(
+            f"job {job.id} ended on {ended.at:%Y-%m-%d} ({ended.outcome}); cannot {what}. "
+            "Create a new job over the same capture to keep experimenting"
+        )
+
+
+def outputs_intact(job: Job, experiment: Experiment) -> bool:
+    """Whether every cache folder the experiment used is still in the hot cache."""
+    folders = experiment_folders(job, experiment)
+    return folders is not None and all(folder_path(job, f).is_dir() for f in folders)
 
 
 def pin_experiment(job: Job, experiment_id: int, *, actor: Actor = "user", reason: str) -> None:
     """Keep an experiment's full outputs: no prune deletes a cache folder it uses."""
     with job.locked():
         job.check_current()
-        get_experiment(job, experiment_id)
+        experiment = get_experiment(job, experiment_id)
         state = retention(job)
-        if experiment_id in state.pruned:
+        if experiment_id in state.pruned and not outputs_intact(job, experiment):
             raise ValueError(
-                f"experiment {experiment_id} was pruned to evidence-only; re-run it from its "
-                "record (rerun_from_record) and pin the re-run"
+                f"experiment {experiment_id} was pruned to evidence-only and its outputs are "
+                "gone; re-run it from its record (rerun_from_record) and pin the re-run"
             )
         if experiment_id in state.pinned:
             raise ValueError(f"experiment {experiment_id} is already pinned")
@@ -198,7 +226,7 @@ def rerun_from_record(
 
 
 def check_best(job: Job, best: int) -> None:
-    """A best experiment must be one whose run succeeded and was not pruned."""
+    """A best experiment must be one whose run succeeded and whose outputs are all there."""
     experiment = get_experiment(job, best)
     if experiment.state not in (ExperimentState.SUCCEEDED, ExperimentState.EVALUATED) or (
         experiment.failure is not None
@@ -208,5 +236,7 @@ def check_best(job: Job, best: int) -> None:
             f"{' (failed)' if experiment.failure else ''}; the best experiment must be one whose "
             "run succeeded"
         )
-    if best in retention(job).pruned:
-        raise ValueError(f"experiment {best} was pruned; re-run it from its record first")
+    if best in retention(job).pruned and not outputs_intact(job, experiment):
+        raise ValueError(
+            f"experiment {best} was pruned and its outputs are gone; re-run it from its record"
+        )

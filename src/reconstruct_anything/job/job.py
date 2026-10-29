@@ -275,20 +275,23 @@ class Job:
         return cls._opened(record, paths, clock)
 
     @classmethod
-    def open_dir(cls, root: Path, clock: Clock = utc_now) -> Self:
+    def open_dir(cls, root: Path, clock: Clock = utc_now, *, read_only: bool = False) -> Self:
         """Open the job in directory `root`, whatever the directory is called.
 
         For a job directory given by path (the command line, a copied fixture); `open` is the
-        way to reopen a job under its jobs root.
+        way to reopen a job under its jobs root. `read_only` replays a ledger that is ahead of
+        job.json in memory only, for callers that must write nothing (a dry run).
         """
         paths = JobPaths(root.resolve())
         record = JobRecord.model_validate_json(paths.job_file.read_text(encoding="utf-8"))
         if not _JOB_ID.fullmatch(record.id):
             raise ValueError(f"{paths.job_file} holds no valid job id: {record.id!r}")
-        return cls._opened(record, paths, clock)
+        return cls._opened(record, paths, clock, read_only=read_only)
 
     @classmethod
-    def _opened(cls, record: JobRecord, paths: JobPaths, clock: Clock) -> Self:
+    def _opened(
+        cls, record: JobRecord, paths: JobPaths, clock: Clock, *, read_only: bool = False
+    ) -> Self:
         job = cls(record, paths, clock)
         entries = job.ledger.entries()
         if len(entries) < record.ledger_seq:
@@ -297,7 +300,11 @@ class Job:
                 f"{record.ledger_seq}"
             )
         if len(entries) > record.ledger_seq:
-            job._persist(_replay(record, entries))
+            replayed = _replay(record, entries)
+            if read_only:
+                job._record = replayed
+            else:
+                job._persist(replayed)
         return job
 
     @contextmanager

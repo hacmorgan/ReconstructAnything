@@ -27,13 +27,15 @@ from .storage.retention import pin_experiment, retention, unpin_experiment
 DEFAULT_REASON = "requested from the command line"
 
 
-def open_job(spec: str, config: Path | None) -> Job:
+def open_job(spec: str, config: Path | None, *, read_only: bool = False) -> Job:
+    """`read_only` for commands that change nothing: job.json is not rewritten even when the
+    ledger is ahead of it."""
     path = Path(spec).expanduser()
     if (path / "job.json").is_file():
-        return Job.open_dir(path)
+        return Job.open_dir(path, read_only=read_only)
     jobs_root = load_policy(config).jobs_root
     if (jobs_root / spec / "job.json").is_file():
-        return Job.open(jobs_root, spec)
+        return Job.open_dir(jobs_root / spec, read_only=read_only)
     raise SystemExit(f"no job at {path} and no job {spec!r} under {jobs_root}")
 
 
@@ -96,10 +98,10 @@ def _archive(job: Job, args: argparse.Namespace) -> int:
 
 
 def _restore(job: Job, args: argparse.Namespace) -> int:
-    report = restore_job(job, load_policy(args.config), actor="user", reason=args.reason)
-    print(f"restored {len(report.restored)} folders from {report.archive}")
-    for folder in report.already_present:
-        print(f"  already present, left as it is: {folder}")
+    for report in restore_job(job, load_policy(args.config), actor="user", reason=args.reason):
+        print(f"restored {len(report.restored)} folders from {report.archive}")
+        for folder in report.already_present:
+            print(f"  already present, left as it is: {folder}")
     return 0
 
 
@@ -139,10 +141,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    job = open_job(args.job, args.config)
+    changes = args.command in ("pin", "unpin", "restore") or (
+        getattr(args, "apply", False) or (args.command == "archive" and not args.dry_run)
+    )
+    job = open_job(args.job, args.config, read_only=not changes)
     try:
         return args.handler(job, args)
-    except (PruneRefusedError, ArchiveError, ValueError, KeyError) as err:
+    except (PruneRefusedError, ArchiveError, ValueError, KeyError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
 

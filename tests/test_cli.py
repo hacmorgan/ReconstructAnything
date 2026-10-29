@@ -71,3 +71,31 @@ def test_a_job_is_found_by_id_under_the_configured_hot_root(
     assert f"job {job_id}:" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="no job"):
         main(["--config", str(config), "usage", "--job", "nothing-here"])
+
+
+def test_read_only_commands_never_rewrite_job_json(
+    job_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = (job_dir / "job.json").read_bytes()
+    Job.open_dir(job_dir).log_event("user", "note", "a later entry")
+    (job_dir / "job.json").write_bytes(before)  # the ledger is now ahead of job.json
+
+    assert main(["prune", "--dry-run", "--job", str(job_dir)]) == 0
+    assert main(["usage", "--job", str(job_dir)]) == 0
+    assert main(["archive", "--dry-run", "--job", str(job_dir)]) == 0
+
+    assert (job_dir / "job.json").read_bytes() == before
+    assert not (job_dir / ".lock").exists()
+
+
+def test_an_os_error_is_reported_without_a_traceback(
+    job_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reconstruct_anything import cli
+
+    def full(*_: object, **__: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli, "restore_job", full)
+    assert main(["restore", "--job", str(job_dir)]) == 2
+    assert "No space left" in capsys.readouterr().err
