@@ -20,6 +20,12 @@ from reconstruct_anything.engine.openmvs.catalogue import (
     parse_help,
 )
 
+# Types the --help defaults get wrong: integral defaults of fractional options whose
+# descriptions the parser's heuristic does not catch.
+TYPE_OVERRIDES = {
+    "DensifyPointCloud.sample-mesh": "float",
+    "DensifyPointCloud.sub-scene-area": "float",
+}
 TOOLS = ("InterfaceCOLMAP", "DensifyPointCloud", "ReconstructMesh", "RefineMesh", "TextureMesh")
 OUT = Path(__file__).resolve().parents[2] / "src/reconstruct_anything/engine/openmvs/catalogues"
 
@@ -65,7 +71,13 @@ def main() -> None:
             capture_output=True,
             text=True,
         ).stdout
-        options.extend(parse_help(tool, text))
+        for option in parse_help(tool, text):
+            kind = TYPE_OVERRIDES.get(option.path)
+            if kind == "float" and option.kind == "int":
+                option = option.model_copy(
+                    update={"kind": "float", "default": float(option.default)}
+                )
+            options.append(option)
     catalogue = OpenMVSCatalogue(version=args.version, build=build, tools=TOOLS, options=options)
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / f"{args.version}.json"

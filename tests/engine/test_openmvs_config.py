@@ -12,6 +12,7 @@ from reconstruct_anything.engine.graph_writer import build_graph, prepare_projec
 from reconstruct_anything.engine.meshroom_api import ResolvedGraph
 from reconstruct_anything.engine.openmvs.catalogue import (
     DEFAULT_VERSION,
+    OpenMVSOption,
     load_openmvs_catalogue,
     parse_help,
 )
@@ -269,3 +270,47 @@ def test_the_project_texturing_defaults_apply_from_s4(library, images) -> None:
     local = settings["TextureMesh.local-seam-leveling"]
     assert (local.value, local.source) == (1, "override")
     assert local.superseded == ("pipeline: 0",)
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "reason"),
+    [
+        ("DensifyPointCloud.mask-path", "masks", "give a mask set"),
+        ("DensifyPointCloud.view-neighbors-file", "n.txt", "outside the node's folder"),
+        ("DensifyPointCloud.output-view-neighbors-file", "n.txt", "outside the node's folder"),
+        ("DensifyPointCloud.normalize-coordinates", 1, "out of the SfM frame"),
+        ("DensifyPointCloud.fusion-mode", 1, "fuse no cloud"),
+    ],
+)
+def test_options_reaching_outside_the_node_are_refused(path, value, reason) -> None:
+    catalogue = load_openmvs_catalogue()
+    assert not catalogue.option(path).settable
+    with pytest.raises(CatalogueError, match=reason):
+        catalogue.validate(path, value)
+
+
+@pytest.mark.parametrize("value", ["/etc/passwd", "../../other/x", "a/../../b"])
+def test_string_options_never_name_paths_outside_the_folder(value) -> None:
+    shipped = load_openmvs_catalogue()
+    # The shipped build has no settable string option; a future one might.
+    future = OpenMVSOption(tool="TextureMesh", name="atlas-name", kind="string", default="a")
+    catalogue = shipped.model_copy(update={"options": (*shipped.options, future)})
+    assert catalogue.validate(future.path, "atlas_1") == "atlas_1"
+    with pytest.raises(CatalogueError, match="outside the node's folder"):
+        catalogue.validate(future.path, value)
+
+
+def test_no_settable_string_option_is_left_unreviewed() -> None:
+    # A new build's string options must be reviewed into FIXED_OPTIONS or FORBIDDEN_OPTIONS.
+    for version in ("2.4.0-cpu", "2.4.0-cuda"):
+        catalogue = load_openmvs_catalogue(version)
+        tools = {"DensifyPointCloud", "ReconstructMesh", "RefineMesh", "TextureMesh"}
+        strings = [o.path for o in catalogue.options if o.tool in tools and o.kind == "string"]
+        assert [p for p in strings if catalogue.option(p).settable] == []
+
+
+def test_fractional_options_with_integral_defaults_are_floats() -> None:
+    catalogue = load_openmvs_catalogue()
+    for name in ("sample-mesh", "sub-scene-area"):
+        assert catalogue.option(f"DensifyPointCloud.{name}").kind == "float"
+    assert catalogue.validate("DensifyPointCloud.sub-scene-area", 2.5) == 2.5

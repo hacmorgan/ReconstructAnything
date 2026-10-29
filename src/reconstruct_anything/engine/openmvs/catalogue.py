@@ -7,7 +7,9 @@ option is ever taken from documentation or memory. Paths are `<Tool>.<option>`, 
 read from its `--help` default (an option without a default takes a string).
 
 Options the driver sets itself (input and output files, the working folder, the export type,
-logging) are listed but not settable; `max-threads` and `cuda-device` only choose resources, so
+logging) are listed but not settable; options that would reach outside the node's folder or
+leave the SfM frame are refused with a reason (`FORBIDDEN_OPTIONS`), and no string option may
+hold an absolute path or `..`; `max-threads` and `cuda-device` only choose resources, so
 they are settable but left out of node fingerprints (`RESOURCE_OPTIONS`).
 """
 
@@ -51,6 +53,18 @@ FIXED_OPTIONS = frozenset(
     }
 )
 RESOURCE_OPTIONS = frozenset({"max-threads", "cuda-device"})
+# Options that would read or write outside the node's folder (the container has the whole job
+# cache mounted read-write) or move outputs out of the SfM frame, with why they are refused.
+FORBIDDEN_OPTIONS = {
+    "mask-path": "it reads masks from an arbitrary folder; give a mask set, which feeds "
+    "PrepareDenseScene",
+    "view-neighbors-file": "it reads a file outside the node's folder",
+    "output-view-neighbors-file": "it writes a file outside the node's folder",
+    "normalize-coordinates": "it moves the outputs out of the SfM frame, which every reader "
+    "relies on",
+    "fusion-mode": "its non-default modes export depth or disparity maps and fuse no cloud for "
+    "the next steps",
+}
 
 
 class OpenMVSOption(BaseModel):
@@ -70,7 +84,7 @@ class OpenMVSOption(BaseModel):
 
     @property
     def settable(self) -> bool:
-        return self.name not in FIXED_OPTIONS
+        return self.name not in FIXED_OPTIONS and self.name not in FORBIDDEN_OPTIONS
 
     @property
     def resource(self) -> bool:
@@ -139,6 +153,8 @@ class OpenMVSCatalogue(BaseModel):
     def validate(self, path: str, value: Any) -> Any:
         """The value normalised to the option's type, or CatalogueError."""
         option = self.option(path)
+        if option.name in FORBIDDEN_OPTIONS:
+            raise CatalogueError(f"'{path}' cannot be set: {FORBIDDEN_OPTIONS[option.name]}")
         if not option.settable:
             raise CatalogueError(f"'{path}' is set by the OpenMVS driver and cannot be changed")
         if option.kind == "flag":
@@ -159,6 +175,12 @@ class OpenMVSCatalogue(BaseModel):
             return float(value)
         if not isinstance(value, str) or any(c in value for c in "\n\0"):
             raise CatalogueError(f"'{path}' takes a single-line string, not {value!r}")
+        # A backstop for path-like options not listed above: nothing outside the node's folder.
+        if value.startswith("/") or ".." in value.replace("\\", "/").split("/"):
+            raise CatalogueError(
+                f"'{path}' = {value!r} names a path outside the node's folder; absolute paths "
+                "and '..' are refused"
+            )
         return value
 
     def search(self, keyword: str) -> tuple[OpenMVSOption, ...]:
