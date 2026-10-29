@@ -37,6 +37,7 @@ from reconstruct_anything.experiments import (
     record_evaluation,
 )
 from reconstruct_anything.experiments.meshroom_runner import nvidia_smi_memory
+from reconstruct_anything.experiments.rules import StartRefusedError
 from reconstruct_anything.experiments.service import ExperimentService
 from reconstruct_anything.storage import StoragePolicy
 from reconstruct_anything.storage.references import run_plan_folders
@@ -90,7 +91,12 @@ class Session:
         self.rows: list[str] = []
 
     def run(self, proposal, label: str, **start):
-        started = self.service.start(self.job, proposal.record.id, reason=label, **start)
+        try:
+            started = self.service.start(self.job, proposal.record.id, reason=label, **start)
+        except StartRefusedError as err:
+            if {r.rule for r in err.check.refusals} == {"admission"}:
+                pytest.skip(f"the desktop holds the GPU: {err}")
+            raise
         progress = self.service.wait(self.job, proposal.record.id, timeout=1800)
         assert progress.state == ExperimentState.SUCCEEDED, progress
         result = progress.result
