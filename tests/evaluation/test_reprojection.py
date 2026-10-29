@@ -13,14 +13,15 @@ from reconstruct_anything.evaluation.reprojection import (
     Reprojection,
     ReprojectionError,
     ReprojectionParams,
-    downsample_mask,
+    coverage,
     reproject,
     score_cameras,
     silhouette_score,
     spread_cameras,
 )
 from reconstruct_anything.job import BudgetLimits, Job
-from reconstruct_anything.render.cameras import Camera, load_cameras, look_at
+from reconstruct_anything.render.cameras import Camera, load_cameras, look_at, project
+from reconstruct_anything.render.renderer import ClipBox, Render
 
 # --- a mesh of the synthetic scene ----------------------------------------------------------
 
@@ -120,16 +121,29 @@ def test_silhouette_scores_are_iou_missing_share_and_extra_share() -> None:
         silhouette_score(mask, model[:5])
 
 
-def test_masks_are_downsampled_by_area() -> None:
+def test_coverage_is_the_share_of_each_coarse_pixel_covered() -> None:
     mask = np.zeros((4, 8), bool)
     mask[0:2, 0:2] = True  # a full cell
     mask[0:2, 2:4] = [[True, True], [True, False]]  # three quarters
     mask[0, 4] = True  # one quarter
 
-    small = downsample_mask(mask, (4, 2))
+    small = coverage(mask, (4, 2))
 
     assert small.shape == (2, 4)
-    assert small.tolist() == [[True, True, False, False], [False, False, False, False]]
+    assert small.tolist() == [[1.0, 0.75, 0.25, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    assert coverage(mask, (8, 4)).tolist() == mask.astype(float).tolist()
+
+
+def test_soft_scores_keep_the_area_of_partly_covered_pixels() -> None:
+    mask = np.array([[1.0, 0.25]])
+    model = np.array([[1.0, 0.0]])
+
+    score = silhouette_score(mask, model)
+
+    assert score is not None
+    assert score.missing == pytest.approx(0.25 / 1.25)
+    assert score.agreement == pytest.approx(1 / 1.25)
+    assert score.extra == 0.0
 
 
 # --- spec test 8 ----------------------------------------------------------------------------
@@ -184,23 +198,26 @@ def test_cameras_are_scored_at_reduced_scale_against_downsampled_full_size_masks
         renderer, (camera,), (), lambda c: full_mask, ReprojectionParams(max_side=640)
     )
 
-    assert renderer.calls[0][1] == pytest.approx(640 / 4000)
+    # Rendered finer than the scoring grid by the supersample factor.
+    assert renderer.calls[0][1] == pytest.approx(3 * 640 / 4000)
     assert result.score is not None
     assert result.score.agreement > 0.97 and result.score.missing < 0.02
 
 
-def test_a_mask_of_the_wrong_size_or_absent_or_empty(scene: SyntheticScene) -> None:
+def test_a_mask_of_the_wrong_size_or_absent_or_empty_leaves_only_that_camera_unscored(
+    scene: SyntheticScene,
+) -> None:
     camera = scene.cameras[0]
     renderer = RasterRenderer()
     renderer.set_mesh(_body(scene))
     params = ReprojectionParams(max_side=160)
 
-    with pytest.raises(ReprojectionError, match="mask is 10x10"):
-        score_cameras(renderer, (camera,), (), lambda c: np.ones((10, 10), bool), params)
+    (wrong,) = score_cameras(renderer, (camera,), (), lambda c: np.ones((10, 10), bool), params)
     (absent,) = score_cameras(renderer, (camera,), (), lambda c: None, params)
     empty_mask = np.zeros((camera.height, camera.width), bool)
     (empty,) = score_cameras(renderer, (camera,), (), lambda c: empty_mask, params)
 
+    assert wrong.score is None and "mask is 10x10" in (wrong.unscored or "")
     assert absent.score is None and "no mask" in (absent.unscored or "")
     assert empty.score is None and "empty" in (empty.unscored or "")
     assert absent.model_share > 0
@@ -402,3 +419,312 @@ def test_the_gpu_renderer_scores_like_the_reference_raster(scene: SyntheticScene
         assert want.score is not None and got.score is not None
         assert got.score.agreement == pytest.approx(want.score.agreement, abs=0.02)
         assert got.score.missing == pytest.approx(want.score.missing, abs=0.02)
+
+
+# --- analytic checks, independent of the code under test -----------------------------------
+
+
+def _plate_box() -> Mesh:
+    """A box facing the camera: x in [-0.5, 0.5], y in [-0.25, 0.75], z in [5, 6]."""
+    corners = np.array([(x, y, z) for x in (-0.5, 0.5) for y in (-0.25, 0.75) for z in (5.0, 6.0)])
+    return Mesh(corners, _BOX_FACES)
+
+
+# A portrait camera with an off-centre principal point at the origin looking along +z, and the
+# same camera rolled a quarter turn (stored landscape). f = 500 and the front face is at z = 5,
+# so by hand: u = cx + 100 x, v = cy + 100 y.
+_UPRIGHT = Camera(
+    name="1",
+    width=480,
+    height=640,
+    rotation=((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+    centre=(0, 0, 0),
+    fx=500,
+    fy=500,
+    cx=269.5,
+    cy=299.5,
+)
+# Rolled: x_cam = y, y_cam = -x, so u = cx + 100 y and v = cy - 100 x.
+_ROLLED = Camera(
+    name="2",
+    width=640,
+    height=480,
+    rotation=((0, 1, 0), (-1, 0, 0), (0, 0, 1)),
+    centre=(0, 0, 0),
+    fx=500,
+    fy=500,
+    cx=339.75,
+    cy=219.5,
+)
+# Hand-computed silhouette bounds (the front face; the back face projects inside it):
+# upright u in [219.5, 319.5], v in [274.5, 374.5]; rolled u in [314.75, 414.75], v in
+# [169.5, 269.5]. Pixel centres are at integers, so the covered pixels are inclusive ranges; a
+# half-scale pixel c samples u = 2c + 0.5.
+_EXPECTED = {
+    "1": {
+        "u": (219.5, 319.5),
+        "v": (274.5, 374.5),
+        "cols": (220, 319),
+        "rows": (275, 374),
+        "half_cols": (110, 159),
+    },
+    "2": {
+        "u": (314.75, 414.75),
+        "v": (169.5, 269.5),
+        "cols": (315, 414),
+        "rows": (170, 269),
+        "half_cols": (158, 207),
+    },
+}
+
+
+@pytest.mark.parametrize("camera", [_UPRIGHT, _ROLLED], ids=["portrait", "rolled"])
+def test_a_box_lands_on_hand_computed_pixels_in_projection_raster_and_scores(
+    camera: Camera,
+) -> None:
+    want = _EXPECTED[camera.name]
+    uv, z = project(camera, _plate_box().vertices)
+    front = uv[z == 5.0]
+    assert front[:, 0].min() == pytest.approx(want["u"][0])
+    assert front[:, 0].max() == pytest.approx(want["u"][1])
+    assert front[:, 1].min() == pytest.approx(want["v"][0])
+    assert front[:, 1].max() == pytest.approx(want["v"][1])
+
+    drawn = rasterise(_plate_box(), camera).mask
+    rows, cols = np.nonzero(drawn)
+    assert (cols.min(), cols.max()) == want["cols"]
+    assert (rows.min(), rows.max()) == want["rows"]
+    assert drawn.sum() == 100 * 100
+    half = rasterise(_plate_box(), camera, scale=0.5).mask
+    rows, cols = np.nonzero(half)
+    assert (cols.min(), cols.max()) == want["half_cols"]
+
+    mask = np.zeros((camera.height, camera.width), bool)
+    (c0, c1), (r0, r1) = want["cols"], want["rows"]
+    mask[r0 : r1 + 1, c0 : c1 + 1] = True
+    renderer = RasterRenderer()
+    renderer.set_mesh(_plate_box())
+    (exact,) = score_cameras(renderer, (camera,), (), lambda c: mask, ReprojectionParams())
+    cut = mask.copy()
+    cut[r0 : r1 + 1, c1 + 1 : c1 + 21] = True  # 20 columns the model does not have
+    (short,) = score_cameras(renderer, (camera,), (), lambda c: cut, ReprojectionParams())
+    assert exact.score is not None and short.score is not None
+    # The rolled camera's edge columns are a quarter off the pixel grid: coverage there is
+    # partial on the model side only.
+    assert exact.score.agreement > 0.99 and exact.score.missing < 0.01
+    assert short.score.missing == pytest.approx(20 / 120, abs=0.01)
+    assert short.score.agreement == pytest.approx(100 / 120, abs=0.01)
+
+
+class _RectRenderer:
+    """Draws a fixed full-resolution pixel rectangle at any scale, sampling pixel centres as the
+    GPU renderer does."""
+
+    def __init__(self, cols: tuple[float, float], rows: tuple[float, float]) -> None:
+        self.cols, self.rows = cols, rows
+
+    def set_mesh(self, mesh: Mesh) -> None:
+        pass
+
+    def render_mesh(
+        self, camera: Camera, *, scale: float = 1.0, clip: ClipBox | None = None
+    ) -> Render:
+        w, h = camera.scaled_size(scale)
+        u = (np.arange(w) + 0.5) * camera.width / w - 0.5
+        v = (np.arange(h) + 0.5) * camera.height / h - 0.5
+        inside = ((v >= self.rows[0]) & (v <= self.rows[1]))[:, None] & (
+            (u >= self.cols[0]) & (u <= self.cols[1])
+        )[None, :]
+        return Render(np.zeros((h, w, 3), np.uint8), inside.astype(np.float32))
+
+
+def test_a_thin_part_missing_from_the_model_is_scored_by_its_area() -> None:
+    # 3000x4000 portrait photo scored at 480x640 (6.25 photo pixels per scoring pixel): a leg
+    # two photo pixels wide covers under a third of any scoring pixel.
+    camera = _UPRIGHT.model_copy(update={"width": 3000, "height": 4000, "cx": 1600, "cy": 1900})
+    mask = np.zeros((4000, 3000), bool)
+    mask[1000:1600, 1000:2000] = True  # the body, 600 000 pixels
+    mask[1600:3600, 1500:1502] = True  # the leg, 4 000 pixels
+    renderer = _RectRenderer(cols=(999.5, 1999.5), rows=(999.5, 1599.5))
+
+    (result,) = score_cameras(renderer, (camera,), (), lambda c: mask, ReprojectionParams())
+
+    assert result.score is not None
+    assert result.score.missing == pytest.approx(4000 / 604000, rel=0.1)
+
+
+# --- the floor and other objects -----------------------------------------------------------
+
+
+def _floor(scene: SyntheticScene) -> Mesh:
+    return _box(scene, (-2.0, 2.0), (-2.0, 2.0), (-0.004, 0.0))
+
+
+def test_the_floor_under_a_missing_leg_does_not_fill_it_in(
+    job: Job, solve: Solve, scene: SyntheticScene
+) -> None:
+    frame = solve.record(job)
+    mask_set = create_mask_set(
+        job, "coarse", frame_version=frame.version, sfm_json=solve.sfm_json, reason="t"
+    )
+    legs = _legs(scene)
+    kwargs = {"mask_set": mask_set.version, "sample": False}
+    floor = _floor(scene)
+
+    bare = _run(job, solve, _join(_body(scene), *legs), **kwargs)
+    full = _run(job, solve, _join(floor, _body(scene), *legs, _neighbour(scene)), **kwargs)
+    without = _run(job, solve, _join(floor, _body(scene), *legs[:3], _neighbour(scene)), **kwargs)
+
+    # The floor is cut away in every camera; legs stand on it.
+    assert full.scores == bare.scores
+    rest = _join(_body(scene), *legs[:3])
+    seen = 0
+    for camera in load_cameras(solve.sfm_json):
+        rise = without.scores[camera.name].missing - full.scores[camera.name].missing
+        sees = _sees(camera, legs[3], rest, scale=320 / max(camera.width, camera.height))
+        assert (rise > 1e-4) == sees, camera.name
+        seen += sees
+    assert seen >= 2
+
+
+def test_clip_boxes_stop_at_the_floor_band_and_at_a_neighbour_they_are_apart_from(
+    job: Job, solve: Solve
+) -> None:
+    from reconstruct_anything.alicevision import read_sfm_json
+    from reconstruct_anything.evaluation.reprojection import target_clips
+
+    frame = solve.record(job)
+    landmarks = read_sfm_json(solve.sfm_json).landmarks
+    axes = np.array(frame.axes)
+    floor_top = float(np.array(frame.floor.point) @ axes[2]) + frame.floor.band
+
+    clips = target_clips(frame, landmarks, ("object",), padding=0.5)
+
+    (box,) = clips.boxes
+    centre = np.array(box.centre) @ axes.T
+    assert centre[2] - box.half_extents[2] == pytest.approx(floor_top)
+    neighbour = next(n for n in frame.neighbours if n.id == 1)
+    high = centre + np.array(box.half_extents)
+    low = centre - np.array(box.half_extents)
+    # Grown by half its size, the box would reach into the neighbour; it stops at its near face.
+    frame_centre = np.array(frame.centre) @ axes.T
+    grown = 1.5 * np.array(frame.half_extents)
+    assert np.all(frame_centre + grown > np.array(neighbour.low))
+    assert np.all(frame_centre - grown < np.array(neighbour.high))
+    assert np.any(high <= np.array(neighbour.low) + 1e-9) or np.any(
+        low >= np.array(neighbour.high) - 1e-9
+    )
+    assert clips.labels == ("object",)
+
+
+def test_a_neighbour_overlapping_the_target_is_noted_in_the_evidence(
+    job: Job, tmp_path: Path
+) -> None:
+    overhang = Solve(synthetic_scene(neighbour=True, cameras=8, neighbour_gap=-0.3), tmp_path)
+    frame = overhang.record(job)
+    if not frame.neighbours:
+        pytest.skip("the overlapping neighbour was merged into the object")
+    mask_set = create_mask_set(
+        job, "coarse", frame_version=frame.version, sfm_json=overhang.sfm_json, reason="t"
+    )
+    scene = overhang.scene
+
+    report = reproject(
+        job,
+        RasterRenderer(),
+        _join(_body(scene), *_legs(scene)),
+        overhang.sfm_json,
+        mask_set=mask_set.version,
+        params=ReprojectionParams(max_side=160, supersample=1),
+        sample=False,
+    )
+
+    assert report.clip_notes and "overlaps the object's box" in report.clip_notes[0]
+    assert "counts as model" in report.note
+
+
+# --- robustness and the sample -------------------------------------------------------------
+
+
+def test_a_photo_of_the_wrong_size_gets_a_stand_in_tile_and_a_note(
+    job: Job, solve: Solve, scene: SyntheticScene
+) -> None:
+    frame = solve.record(job)
+    mask_set = create_mask_set(
+        job, "coarse", frame_version=frame.version, sfm_json=solve.sfm_json, reason="t"
+    )
+    for photo in sorted((solve.sfm_json.parents[3] / "photos").iterdir()):
+        Image.new("RGB", (32, 32)).save(photo)
+
+    report = _run(job, solve, _join(_body(scene), *_legs(scene)), mask_set=mask_set.version)
+
+    assert report.sample is not None and len(report.scores) == len(solve.cameras)
+    problems = job.ledger.entries()[-1].details["photo_problems"]
+    assert set(problems) == set(report.sample.images)
+    assert all("photo is 32x32" in p for p in problems.values())
+
+
+def test_every_pick_records_its_scores_in_the_ledger(
+    job: Job, solve: Solve, scene: SyntheticScene
+) -> None:
+    frame = solve.record(job)
+    mask_set = create_mask_set(
+        job, "coarse", frame_version=frame.version, sfm_json=solve.sfm_json, reason="t"
+    )
+
+    report = _run(job, solve, _join(_body(scene), *_legs(scene)), mask_set=mask_set.version)
+
+    picks = job.ledger.entries()[-1].details["picks"]
+    for pick in picks:
+        score = report.scores[pick["view_id"]]
+        assert pick["missing"] == pytest.approx(score.missing)
+        assert pick["agreement"] == pytest.approx(score.agreement)
+        assert pick["unscored"] is None
+
+
+def test_with_no_camera_scored_the_sample_is_all_spread(scene: SyntheticScene) -> None:
+    from reconstruct_anything.evaluation.object_frame import SfmIdentity
+    from reconstruct_anything.evaluation.reprojection import (
+        CameraScore,
+        MaskSetRef,
+        choose_sample,
+    )
+
+    report = Reprojection(
+        sfm=SfmIdentity(node=None, sha256="0" * 64),
+        mask_set=MaskSetRef(
+            version=1,
+            name="m",
+            digest="d",
+            method="projection",
+            frame_version=1,
+            targets=("object",),
+        ),
+        targets=("object",),
+        scored=True,
+        note="",
+        params=ReprojectionParams(),
+        cameras=tuple(
+            CameraScore(view_id=c.name, image=None, model_share=0.1, unscored="its mask is empty")
+            for c in scene.cameras
+        ),
+    )
+
+    picks = choose_sample(report, scene.cameras, scene.body_centre)
+
+    assert [p.reason for p in picks] == ["spread"] * 6
+
+
+def test_without_a_frame_the_spread_is_about_where_the_cameras_look(
+    scene: SyntheticScene,
+) -> None:
+    from reconstruct_anything.evaluation.reprojection import view_centre
+
+    # A room-sized mesh off to one side: its bounding box centre is nowhere near the object.
+    room = _box(scene, (-1.0, 9.0), (-1.0, 9.0), (0.0, 3.0))
+
+    centre = view_centre(scene.cameras, room)
+
+    target = scene.at(np.zeros(1), np.zeros(1), np.array([scene.body_top]))[0]
+    assert np.linalg.norm(centre - target) < 0.05 * scene.scale * 1.6
+    assert sorted(int(v) for v in spread_cameras(scene.cameras, centre, 4)) == [0, 2, 4, 6]
