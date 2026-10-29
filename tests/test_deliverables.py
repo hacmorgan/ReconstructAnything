@@ -1,3 +1,4 @@
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -88,8 +89,15 @@ def test_overlapping_boxes_of_separable_footprints_are_split_by_a_line_through_t
     assert 0.1 - 3 * 0.0102 <= line.gap <= 0.1
 
 
-def test_a_neighbour_whose_box_is_inside_the_objects_is_still_separated(job: Job):
+@pytest.mark.parametrize("sampled", [True, False])
+def test_a_neighbour_whose_box_is_inside_the_objects_is_still_separated(job: Job, sampled):
     scene = contained()
+    if not sampled:  # no sparse sample to say whose points are whose: the inner box decides
+        (n,) = scene.frame.neighbours
+        frame = scene.frame.model_copy(
+            update={"neighbours": (n.model_copy(update={"sample": ()}),)}
+        )
+        scene = dataclasses.replace(scene, frame=frame)
     boxes = target_boxes(scene.frame, PARAMS)
     inside = (boxes[1].low[:2] >= boxes["object"].low[:2]).all() and (
         boxes[1].high[:2] <= boxes["object"].high[:2]

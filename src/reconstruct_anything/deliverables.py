@@ -367,6 +367,7 @@ def footprints(
     params: CutParams,
     seeds_a: np.ndarray | None = None,
     seeds_b: np.ndarray | None = None,
+    inner: tuple[int, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Plan cell centres of a's footprint, b's, and the unclaimed cells.
 
@@ -375,8 +376,10 @@ def footprints(
     (touching cells, diagonals included), and each component goes whole to the target it is
     evidently part of: one whose seeds (its sparse cluster's sample) are in it, or with a
     real share of its cells inside only that target's box. A component with evidence for
-    both, or for neither, stays unclaimed. So a target whose box sits inside the other's
-    still has a footprint, from its own points.
+    both stays unclaimed. One with evidence for neither stays unclaimed too, unless one
+    target's box sits inside the other's (`inner`: which, and its plan low and high) and the
+    component lies wholly in that inner box: then it is the inner target's. So a target whose
+    box sits inside the other's still has a footprint, from its own points.
     """
     empty = np.empty((0, 2))
     points = np.concatenate([p.reshape(-1, 2) for p in (plan_a, plan_b, plan_shared)])
@@ -407,6 +410,11 @@ def footprints(
         evidence_b = hit_b[members].any() or only_b[kept[members]].mean() >= _REGION_SHARE
         if evidence_a != evidence_b:
             owner[members] = 0 if evidence_a else 1
+        elif not evidence_a and inner is not None:
+            which, low, high = inner
+            centre = origin + (cells[kept[members]] + 0.5) * cell
+            if ((centre >= low) & (centre <= high)).all():
+                owner[members] = which
     centres = origin + (cells[kept] + 0.5) * cell
     return centres[owner == 0], centres[owner == 1], centres[owner == 2]
 
@@ -449,12 +457,20 @@ def find_gap(
     params: CutParams,
     seeds_a: np.ndarray | None = None,
     seeds_b: np.ndarray | None = None,
+    inner: tuple[int, np.ndarray, np.ndarray] | None = None,
 ) -> Gap | None:
     """The plan-view line through the widest strip between a's footprint (kept below it) and
     b's (`footprints`), among the unclaimed cells; None when the footprints cannot be put on
     opposite sides of any line (an empty footprint included)."""
     a, b, shared = footprints(
-        plan_a, plan_b, plan_shared, cell=cell, params=params, seeds_a=seeds_a, seeds_b=seeds_b
+        plan_a,
+        plan_b,
+        plan_shared,
+        cell=cell,
+        params=params,
+        seeds_a=seeds_a,
+        seeds_b=seeds_b,
+        inner=inner,
     )
     if not len(a) or not len(b):
         return None
@@ -505,6 +521,19 @@ class Unit:
         return "line" if self.lines else "box"
 
 
+def _inner(u: Unit, v: Unit) -> tuple[int, np.ndarray, np.ndarray] | None:
+    """Which of two one-box units has its plan box inside the other's (0 for u, 1 for v)."""
+    if len(u.boxes) != 1 or len(v.boxes) != 1:
+        return None
+    (a,), (b,) = u.boxes, v.boxes
+    for which, inside, outside in ((0, a, b), (1, b, a)):
+        if (inside.low[:2] >= outside.low[:2]).all() and (
+            inside.high[:2] <= outside.high[:2]
+        ).all():
+            return which, inside.low[:2], inside.high[:2]
+    return None
+
+
 def _merge(a: Unit, b: Unit) -> Unit:
     return Unit(a.targets | b.targets, a.boxes + b.boxes)
 
@@ -551,6 +580,7 @@ def plan_units(
                 params=params,
                 seeds_a=seeds(u),
                 seeds_b=seeds(v),
+                inner=_inner(u, v),
             )
             gaps[key] = (found, cell)
         return gaps[key]
