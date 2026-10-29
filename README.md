@@ -1,136 +1,81 @@
 # ReconstructAnything
 
-An MCP server that lets an LLM agent drive AliceVision/Meshroom photogrammetry: capture
-images, run reconstruction jobs, compare experiments and evaluate the results.
+Give Claude a folder of phone photos. Get back a 3D model of each object, built with open-source
+photogrammetry, checked with hard evidence, and kept inside a budget you set.
+
+![95 phone photos of a xylophone and a vibraphone, an arrow, and the textured 3D model of both](docs/img/readme/hero.jpg)
+
+> **Status: early, in development.** The engine, evaluation and MCP tools are built and tested.
+> Full agent-driven runs are not done yet. The pictures below came from those engine pieces plus
+> a few steps run by hand.
+
+## How it works
+
+ReconstructAnything is an [MCP](https://modelcontextprotocol.io) server. An agent such as Claude
+calls its tools to run photogrammetry experiments, judge the results, and ask you before it
+spends more than you allowed.
+
+```mermaid
+flowchart LR
+    U(["You"]) <-->|"photos, goals"| C["Claude (agent)"]
+    C <-->|"MCP tools"| S["ReconstructAnything<br/>MCP server"]
+    S --> M["Meshroom / AliceVision<br/>camera solve, dense, mesh"]
+    S --> O["OpenMVS in Docker<br/>dense, mesh, texture"]
+    S --> E["Evaluation<br/>metrics, fixed-view renders,<br/>reprojection vs masks, goals"]
+    S --> B{"Budget gate<br/>GPU-hours, iterations,<br/>wall-clock"}
+    B -.->|"over a limit: approve?<br/>(Claude Code dialog)"| U
+```
+
+- **Cheap experiments first.** Each experiment states a hypothesis. The agent tests it on small
+  runs (a subset of photos, a single stage) before it pays for a full build.
+- **Budgets are hard limits.** GPU-hours, iterations and wall-clock are capped per job. Going
+  over needs your approval in a Claude Code dialog.
+- **Evidence, not vibes.** Results are judged on numbers, renders from fixed views, reprojection
+  against masks, and goals you set.
+- **Work is reused.** Experiments share a cache, so a new one only redoes the stages it changes.
+- **A choice of dense engine.** Meshroom or OpenMVS, compared side by side on the same camera
+  solve.
+
+## Case study: will the instruments fit the trailer?
+
+The owner needed 3D models of a xylophone and a slightly larger vibraphone, to check in Onshape
+that both fit a trailer. Input: 95 photos from a Pixel 10a phone, taken around both instruments.
+
+**Two dense engines, same photos.** OpenMVS (right) keeps the thin legs and frame that Meshroom
+(left) melts into blobs. Orange marks holes, where you see the inside of the surface.
+
+![Meshroom mesh on the left, OpenMVS mesh on the right, same view](docs/img/readme/engines.jpg)
+
+**One scene, two objects.** The vibraphone overhangs the xylophone, yet one line in plan view
+separates them cleanly.
+
+<img src="docs/img/readme/separation.jpg" alt="Plan view of the dense cloud: vibraphone points in blue, xylophone points in green" width="480">
+
+**A textured model of each instrument.**
+
+![Textured OpenMVS models: the xylophone on the left, the vibraphone on the right](docs/img/readme/models.jpg)
+
+**Proportions for the trailer check.** Footprints (stands included) and heights, in units of the
+xylophone's length. The model has no scale yet: one tape-measured length fixes it, and every other
+size follows.
+
+<img src="docs/img/readme/footprints.jpg" alt="Plan view of both textured models with footprint boxes: vibraphone 1.15 long, 0.65 wide, 0.73 tall; xylophone 1.00 long, 0.52 wide, 0.63 tall" width="640">
+
+## Status
+
+- **Built and tested:** jobs, budgets and the ledger; capture inspection; recipes and the engine
+  catalogue; the Meshroom runner and the OpenMVS engine; metrics, renders, object frames, masks,
+  reprojection and goals; storage pruning and archiving; the MCP server with approval dialogs;
+  the agent playbook, the final report, and per-object cuts (each object's cloud and mesh, floor
+  removed, separated from its neighbours).
+- **Next:** end-to-end runs judged by a person.
+- **Runs on:** one Linux machine with an NVIDIA GPU (a GTX 980 so far).
+
+## Under the hood
+
+Python 3.12, the MCP Python SDK, Meshroom/AliceVision, OpenMVS in Docker, and moderngl (headless
+EGL) for renders.
+
+Building, testing and running it: [docs/development.md](docs/development.md).
 
 License: undecided (no license file yet; all rights reserved until one is chosen).
-
-## Development
-
-Python 3.12, managed by [uv](https://docs.astral.sh/uv/).
-
-```sh
-uv sync
-uv run pytest
-uv run ruff check .
-```
-
-## Hosts
-
-- This machine: where code is edited. Unit tests run here.
-- `enzo` (Arch Linux, GPU, photogrammetry engine): a git working copy at
-  `~/src/personal/ReconstructAnything`, pushed to from the `enzo` remote.
-
-`scripts/sync-enzo.sh` pushes the current branch (committed state only) to enzo, checks it out
-there and runs `uv sync`.
-
-## Engine tests
-
-Tests marked `engine` or `gpu` are skipped unless `RA_ENGINE_TESTS=1`. Run them on enzo:
-
-```sh
-scripts/sync-enzo.sh
-ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest -q'
-```
-
-## OpenMVS dense engine
-
-S3/S4 can run on OpenMVS (`dense_engine="openmvs"`) from a pinned local Docker image, built once
-on enzo (CPU build; see `docker/openmvs/Dockerfile` for the CUDA 12 build for the GTX 980):
-
-```sh
-docker build -t reconstruct-anything/openmvs:2.4.0-cpu docker/openmvs
-```
-
-The runner checks the image's build label against the shipped OpenMVS catalogue
-(`engine/openmvs/catalogues/`); after changing the build, re-dump it with
-`scripts/openmvs/dump_catalogue.py`.
-
-## MCP server
-
-`reconstruct-anything serve` runs the MCP server over stdio (official `mcp` SDK 2.x,
-`MCPServer`). An MCP client launches it, for example Claude Code on enzo:
-
-```sh
-claude mcp add reconstruct-anything -- \
-    uv run --directory ~/src/personal/ReconstructAnything reconstruct-anything serve
-```
-
-`--config` picks the storage policy (default `~/.config/reconstruct-anything/config.toml`) and
-`--jobs-root` overrides its jobs root. Tools are stateless and take a job id; every tool that
-changes a job takes a `reason`, recorded in the job's ledger. Tool groups:
-
-- Job: `create_job`, `list_jobs`, `open_job`, `get_job_status`.
-- Capture: `inspect_capture`, `sample_images`, `record_scene_assessment`, `create_selection`,
-  `create_mask_set`.
-- Engine: `search_catalogue`, `list_recipes`, `describe_recipe`, `propose_experiment`.
-- Storage: `disk_usage`, `prune`, `pin_experiment`, `unpin_experiment`.
-- Experimentation: `start_experiment`, `wait_for_experiment`, `get_experiment_status`,
-  `cancel_experiment`, `withdraw_experiment`, `rerun_from_record`, `list_experiments`,
-  `describe_experiment`.
-- Evaluation: `propose_object_frame`, `adjust_object_frame`, `accept_object_frame`,
-  `list_object_frames`, `get_evidence` (tier 1, numbers only, by default), `record_evaluation`,
-  `get_reprojection`, `render_view`, `compare_experiments`, `show_render_pair`,
-  `compare_engines`, `set_goals`, `check_goals`, `record_goal_verdict`.
-- Approvals: `request_approval` (an elicitation dialog where the client supports it),
-  `record_relayed_approval` (only for clients without elicitation).
-
-Read-only resources: `recipes://library`, `recipes://{recipe_id}`, `jobs://{job_id}/ledger`,
-`jobs://{job_id}/report`.
-
-### Live check: approvals in Claude Code on enzo
-
-With the user at enzo's desktop, after syncing (`scripts/sync-enzo.sh`, clean tree, no run using
-the checkout). Uses a throwaway jobs root and a folder of a few non-private photos.
-
-1. `ssh enzo`, then `cd ~/src/personal/ReconstructAnything && uv run pytest tests/mcp -q`.
-2. Confirm no Claude Code `Elicitation` hook is configured (look for `Elicitation` in
-   `~/.claude/settings.json` and the project's `.claude/settings*.json`): a hook could answer
-   the dialog instead of the user.
-3. Register for this project only (`--scope local` writes the entry to `~/.claude.json`):
-   `claude mcp add --scope local reconstruct-anything -- uv run --directory
-   ~/src/personal/ReconstructAnything reconstruct-anything serve --jobs-root
-   /tmp/ra-live-check/jobs` (one line), then `claude mcp list` shows it connected.
-4. Start `claude --debug` in an empty directory and note the protocol version it negotiated
-   with the server (the MCP lines of the debug log; 2025-11-25 is expected).
-5. Ask the agent to create a job over the photo folder with `max_gpu_hours` 0, then propose an
-   S1 experiment. `propose_experiment` notes that starting it needs an approval.
-6. Smoke-test rendering from a server Claude Code launched: once an S1 run exists (step 11), or
-   on any finished experiment, ask for `propose_object_frame`; an image must come back
-   (`rendered_on: gpu`), which proves EGL works under Claude Code.
-7. Ask the agent to start the experiment: `start_experiment` is refused with `[budget]`; the
-   agent calls `request_approval`. Check the dialog appears, its multi-line message is
-   readable (experiment, estimate, "of 0 GPU-hours", "exceeds the job's gpu_hours limit"), with
-   an Approve tick box and a Comment field.
-8. Press decline. The tool returns `declined`, state `withdrawn`, and `start_experiment` is
-   refused; the ledger (`jobs://<job>/ledger`) ends with `approval.recorded`, actor `user`,
-   `decision: declined`.
-9. Propose again, request approval, and dismiss or cancel the dialog: declined, start blocked.
-10. Propose again twice more: accept once with the box unticked, and once without touching the
-    form. Both must be recorded as declined and block the start.
-11. Propose again and approve (tick Approve, accept): `start_experiment` must then queue it, its
-    `approval` naming the approval just recorded (an index into the job's approvals). This
-    launches a real S1 run, so do it only while no other run is in progress; cancel it straight
-    away with `cancel_experiment` unless it is needed for step 6.
-12. Ask the agent to call `record_relayed_approval` for a proposed experiment: it must be
-    refused ("supports elicitation"). With an eliciting client an experiment is left awaiting
-    approval only when the job changed while the dialog was open; the refusal comes before any
-    state check, so it holds then too (tested in `tests/mcp/test_approvals.py`).
-13. Optional: repeat step 7 from a background subagent to see whether the dialog reaches the
-    user there (undocumented; a cancel must still block the run).
-14. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
-    `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
-
-## Storage commands
-
-`reconstruct-anything` manages a job's disk without the agent (`--job` takes a job directory or
-a job id under the configured hot root):
-
-```sh
-uv run reconstruct-anything usage --job JOB
-uv run reconstruct-anything prune --job JOB            # dry run: what would go, and its size
-uv run reconstruct-anything prune --job JOB --apply    # prune failed (and, once ended, superseded) runs
-uv run reconstruct-anything pin --job JOB 4 --reason "keep this mesh"
-uv run reconstruct-anything archive --job JOB          # an ended job's kept outputs to the archive disk
-uv run reconstruct-anything restore --job JOB
-```

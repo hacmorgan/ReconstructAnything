@@ -1,0 +1,133 @@
+# Developer notes
+
+How to build, test and run ReconstructAnything. The project overview is in the [README](../README.md).
+
+## Development
+
+Python 3.12, managed by [uv](https://docs.astral.sh/uv/).
+
+```sh
+uv sync
+uv run pytest
+uv run ruff check .
+```
+
+## Hosts
+
+- This machine: where code is edited. Unit tests run here.
+- `enzo` (Arch Linux, GPU, photogrammetry engine): a git working copy at
+  `~/src/personal/ReconstructAnything`, pushed to from the `enzo` remote.
+
+`scripts/sync-enzo.sh` pushes the current branch (committed state only) to enzo, checks it out
+there and runs `uv sync`.
+
+## Engine tests
+
+Tests marked `engine` or `gpu` are skipped unless `RA_ENGINE_TESTS=1`. Run them on enzo:
+
+```sh
+scripts/sync-enzo.sh
+ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest -q'
+```
+
+## OpenMVS dense engine
+
+S3/S4 can run on OpenMVS (`dense_engine="openmvs"`) from a pinned local Docker image, built once
+on enzo (CPU build; see `docker/openmvs/Dockerfile` for the CUDA 12 build for the GTX 980):
+
+```sh
+docker build -t reconstruct-anything/openmvs:2.4.0-cpu docker/openmvs
+```
+
+The runner checks the image's build label against the shipped OpenMVS catalogue
+(`engine/openmvs/catalogues/`); after changing the build, re-dump it with
+`scripts/openmvs/dump_catalogue.py`.
+
+## MCP server
+
+`reconstruct-anything serve` runs the MCP server over stdio (official `mcp` SDK 2.x,
+`MCPServer`). An MCP client launches it, for example Claude Code on enzo:
+
+```sh
+claude mcp add reconstruct-anything -- \
+    uv run --directory ~/src/personal/ReconstructAnything reconstruct-anything serve
+```
+
+`--config` picks the storage policy (default `~/.config/reconstruct-anything/config.toml`) and
+`--jobs-root` overrides its jobs root. Tools are stateless and take a job id; every tool that
+changes a job takes a `reason`, recorded in the job's ledger. Tool groups:
+
+- Job: `create_job`, `list_jobs`, `open_job`, `get_job_status`.
+- Capture: `inspect_capture`, `sample_images`, `record_scene_assessment`, `create_selection`,
+  `create_mask_set`.
+- Engine: `search_catalogue`, `list_recipes`, `describe_recipe`, `propose_experiment`.
+- Storage: `disk_usage`, `prune`, `pin_experiment`, `unpin_experiment`.
+- Experimentation: `start_experiment`, `wait_for_experiment`, `get_experiment_status`,
+  `cancel_experiment`, `withdraw_experiment`, `rerun_from_record`, `list_experiments`,
+  `describe_experiment`.
+- Evaluation: `propose_object_frame`, `adjust_object_frame`, `accept_object_frame`,
+  `list_object_frames`, `get_evidence` (tier 1, numbers only, by default), `record_evaluation`,
+  `get_reprojection`, `render_view`, `compare_experiments`, `show_render_pair`,
+  `compare_engines`, `set_goals`, `check_goals`, `record_goal_verdict`.
+- Approvals: `request_approval` (an elicitation dialog where the client supports it),
+  `record_relayed_approval` (only for clients without elicitation).
+
+Read-only resources: `recipes://library`, `recipes://{recipe_id}`, `jobs://{job_id}/ledger`,
+`jobs://{job_id}/report`.
+
+### Live check: approvals in Claude Code on enzo
+
+With the user at enzo's desktop, after syncing (`scripts/sync-enzo.sh`, clean tree, no run using
+the checkout). Uses a throwaway jobs root and a folder of a few non-private photos.
+
+1. `ssh enzo`, then `cd ~/src/personal/ReconstructAnything && uv run pytest tests/mcp -q`.
+2. Confirm no Claude Code `Elicitation` hook is configured (look for `Elicitation` in
+   `~/.claude/settings.json` and the project's `.claude/settings*.json`): a hook could answer
+   the dialog instead of the user.
+3. Register for this project only (`--scope local` writes the entry to `~/.claude.json`):
+   `claude mcp add --scope local reconstruct-anything -- uv run --directory
+   ~/src/personal/ReconstructAnything reconstruct-anything serve --jobs-root
+   /tmp/ra-live-check/jobs` (one line), then `claude mcp list` shows it connected.
+4. Start `claude --debug` in an empty directory and note the protocol version it negotiated
+   with the server (the MCP lines of the debug log; 2025-11-25 is expected).
+5. Ask the agent to create a job over the photo folder with `max_gpu_hours` 0, then propose an
+   S1 experiment. `propose_experiment` notes that starting it needs an approval.
+6. Smoke-test rendering from a server Claude Code launched: once an S1 run exists (step 11), or
+   on any finished experiment, ask for `propose_object_frame`; an image must come back
+   (`rendered_on: gpu`), which proves EGL works under Claude Code.
+7. Ask the agent to start the experiment: `start_experiment` is refused with `[budget]`; the
+   agent calls `request_approval`. Check the dialog appears, its multi-line message is
+   readable (experiment, estimate, "of 0 GPU-hours", "exceeds the job's gpu_hours limit"), with
+   an Approve tick box and a Comment field.
+8. Press decline. The tool returns `declined`, state `withdrawn`, and `start_experiment` is
+   refused; the ledger (`jobs://<job>/ledger`) ends with `approval.recorded`, actor `user`,
+   `decision: declined`.
+9. Propose again, request approval, and dismiss or cancel the dialog: declined, start blocked.
+10. Propose again twice more: accept once with the box unticked, and once without touching the
+    form. Both must be recorded as declined and block the start.
+11. Propose again and approve (tick Approve, accept): `start_experiment` must then queue it, its
+    `approval` naming the approval just recorded (an index into the job's approvals). This
+    launches a real S1 run, so do it only while no other run is in progress; cancel it straight
+    away with `cancel_experiment` unless it is needed for step 6.
+12. Ask the agent to call `record_relayed_approval` for a proposed experiment: it must be
+    refused ("supports elicitation"). With an eliciting client an experiment is left awaiting
+    approval only when the job changed while the dialog was open; the refusal comes before any
+    state check, so it holds then too (tested in `tests/mcp/test_approvals.py`).
+13. Optional: repeat step 7 from a background subagent to see whether the dialog reaches the
+    user there (undocumented; a cancel must still block the run).
+14. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
+    `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
+
+## Storage commands
+
+`reconstruct-anything` manages a job's disk without the agent (`--job` takes a job directory or
+a job id under the configured hot root):
+
+```sh
+uv run reconstruct-anything usage --job JOB
+uv run reconstruct-anything prune --job JOB            # dry run: what would go, and its size
+uv run reconstruct-anything prune --job JOB --apply    # prune failed (and, once ended, superseded) runs
+uv run reconstruct-anything pin --job JOB 4 --reason "keep this mesh"
+uv run reconstruct-anything archive --job JOB          # an ended job's kept outputs to the archive disk
+uv run reconstruct-anything restore --job JOB
+```
