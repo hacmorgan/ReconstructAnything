@@ -9,11 +9,11 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from ..capture.masking import MASK_SETS
+from ..capture.masking import MASK_SETS, MaskSet
 from ..engine.catalogue import Catalogue, CatalogueError, load_catalogue
 from ..engine.fingerprint import plain_value
 from ..engine.openmvs.catalogue import OpenMVSCatalogue, OpenMVSOption, load_openmvs_catalogue
-from ..engine.pipeline_config import MaskSetInput, Override
+from ..engine.pipeline_config import Override
 from ..engine.recipes import Recipe, RecipeLibrary
 from ..engine.stages import NODES, DenseEngine, Stage
 from ..evaluation.object_frame import OBJECT_FRAMES, ObjectFrame, accepted_object_frame
@@ -142,13 +142,13 @@ def recipes_listing(library: RecipeLibrary, traits: list[str] | None = None) -> 
     }
 
 
-def _mask_set(job: Job, version: int | None) -> MaskSetInput | None:
+def _mask_set(job: Job, version: int | None) -> MaskSet | None:
     if version is None:
         return None
     recorded = MASK_SETS.recorded(job)
     if version not in recorded:
         raise ToolError(f"no mask set {version}; {known('mask sets', recorded)}")
-    return MASK_SETS.load(job, version).engine_input(job)
+    return MASK_SETS.load(job, version)
 
 
 def _object_frame(job: Job, version: int | None) -> ObjectFrame | None:

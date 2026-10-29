@@ -1,6 +1,6 @@
 """Job tools: create, list, open (reattaching to runs in flight) and status (spec 6).
 
-Requesting approval belongs with starting experiments, in the experimentation tools.
+Requesting approval is in `approvals`, beside the elicitation it needs.
 """
 
 from __future__ import annotations

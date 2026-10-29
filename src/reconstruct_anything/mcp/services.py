@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from ..experiments.rules import StartRefusedError
 from ..experiments.runner import RunnerError
 from ..experiments.service import ExperimentService, job_records
 from ..job import Job, JobStateError, NotRecordedError, StaleJobError
+from ..render.renderer import SceneRenderer
 from ..storage import StoragePolicy
 from ..storage.archive import ArchiveError
 from ..storage.prune import PruneRefusedError
@@ -35,6 +37,8 @@ from ..storage.prune import PruneRefusedError
 logger = logging.getLogger(__name__)
 
 SegmenterFactory = Callable[[DevicePolicy], SegmenterChoice]
+# A renderer for one call, released when the call is done (the GPU one holds an EGL context).
+RendererFactory = Callable[[], AbstractContextManager[SceneRenderer]]
 
 # The domain's own failures, which say what was wrong and what to do instead. Anything else is
 # a crash, which the SDK reports to the agent only by the tool's name.
@@ -64,6 +68,8 @@ class Services:
     experiments: ExperimentService
     # Builds the segmenter for refined masks; None when none is installed.
     segmenter: SegmenterFactory | None = None
+    # None when the server cannot render (no images from evaluation tools).
+    renderer: RendererFactory | None = None
 
     @property
     def jobs_root(self) -> Path:

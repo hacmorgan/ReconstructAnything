@@ -1,9 +1,14 @@
+import functools
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 from mcp_client import McpClient
 from PIL import Image
+from runs import ENGINE_UID, PRUNING_UID, FakeRunner, roomy_gpu
+from splat import SplatRenderer
+from synthetic_scene import SyntheticScene, synthetic_scene
 
 from reconstruct_anything.engine.graph_writer import PreparedProject
 from reconstruct_anything.engine.meshroom_api import MeshroomInstall, ResolvedGraph
@@ -18,9 +23,11 @@ from reconstruct_anything.storage import StoragePolicy
 GB = 10**9
 
 
-def cache_prepare(configuration, directory: Path, cache_dir: Path, *, install=None):
+def cache_prepare(
+    configuration, directory: Path, cache_dir: Path, *, install=None, uid_length=PRUNING_UID
+):
     """Graph preparation without the engine: every node's folder is
-    `cache/<type>/<fingerprint[:24]>`, as `pruning_job` lays out the cache."""
+    `cache/<type>/<fingerprint[:uid_length]>`."""
     fingerprints = configuration.fingerprints_by_node
     graph_file, project_file = directory / "graph.mg", directory / "project.mg"
     graph_file.write_text("{}")
@@ -29,9 +36,10 @@ def cache_prepare(configuration, directory: Path, cache_dir: Path, *, install=No
         graph_file=graph_file,
         project_file=project_file,
         resolved=ResolvedGraph(
-            uids={n: fingerprints[n][:24] for n in configuration.nodes},
+            uids={n: fingerprints[n][:uid_length] for n in configuration.nodes},
             folders={
-                n: cache_dir / NODES[n].type / fingerprints[n][:24] for n in configuration.nodes
+                n: cache_dir / NODES[n].type / fingerprints[n][:uid_length]
+                for n in configuration.nodes
             },
         ),
     )
@@ -62,20 +70,58 @@ def jobs_root(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def services(tmp_path: Path, policy: StoragePolicy, jobs_root: Path, library) -> Services:
-    install = MeshroomInstall(engine_root=tmp_path / "no-engine", source_tag=tmp_path / "no-src")
-    # "test" is the host `pruning_job` records its runs on.
-    runner = MeshroomRunner(policy, install=install, prepare=cache_prepare, hostname="test")
-    experiments = ExperimentService(
-        policy,
-        runner,
-        jobs_root=jobs_root,
-        library=library,
-        prepare=cache_prepare,
-        install=install,
-        probe=no_gpu_probe,
+def make_services(tmp_path: Path, policy: StoragePolicy, jobs_root: Path, library):
+    """Services over a fake engine; `runner` builds the runner from the policy, install and
+    prepare (default: a Meshroom runner that never finds an engine)."""
+
+    def make(*, uid_length=PRUNING_UID, runner=None, probe=no_gpu_probe, **options) -> Services:
+        install = MeshroomInstall(
+            engine_root=tmp_path / "no-engine", source_tag=tmp_path / "no-src"
+        )
+        prepare = functools.partial(cache_prepare, uid_length=uid_length)
+        if runner is None:
+            # "test" is the host `pruning_job` records its runs on.
+            built = MeshroomRunner(policy, install=install, prepare=prepare, hostname="test")
+        else:
+            built = runner(policy, install, prepare)
+        experiments = ExperimentService(
+            policy,
+            built,
+            jobs_root=jobs_root,
+            library=library,
+            prepare=prepare,
+            install=install,
+            probe=probe,
+        )
+        return Services(policy=policy, experiments=experiments, **options)
+
+    return make
+
+
+@pytest.fixture
+def services(make_services) -> Services:
+    return make_services()
+
+
+@pytest.fixture(scope="session")
+def fake_scene() -> SyntheticScene:
+    return synthetic_scene(cameras=6)
+
+
+@pytest.fixture
+def engine_services(make_services, fake_scene: SyntheticScene, tmp_path: Path) -> Services:
+    """Services whose runs finish with outputs (`runs.FakeRunner`), on 40-character uids, with
+    the CPU stand-in renderer; a module uses them by overriding `services`."""
+
+    def build(policy, install, prepare) -> FakeRunner:
+        return FakeRunner(fake_scene, tmp_path / "solve-photos", prepare, install)
+
+    return make_services(
+        uid_length=ENGINE_UID,
+        runner=build,
+        probe=roomy_gpu,
+        renderer=lambda: nullcontext(SplatRenderer()),
     )
-    return Services(policy=policy, experiments=experiments)
 
 
 @pytest.fixture

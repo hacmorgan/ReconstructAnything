@@ -13,13 +13,18 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 class McpClient:
     """Each call opens its own session, as a fresh agent session would."""
 
-    def __init__(self, server: MCPServer, mode: str = "auto") -> None:
+    def __init__(self, server: MCPServer, mode: str = "auto", elicitation=None) -> None:
         self.server = server
         self.mode = mode
+        # An async (context, params) -> ElicitResult; without one the client declares no
+        # elicitation support.
+        self.elicitation = elicitation
 
     def _run(self, request):
         async def go():
-            async with Client(self.server, mode=self.mode) as client:
+            async with Client(
+                self.server, mode=self.mode, elicitation_callback=self.elicitation
+            ) as client:
                 try:
                     return await request(client)
                 except MCPError as err:

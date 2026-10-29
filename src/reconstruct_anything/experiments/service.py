@@ -43,6 +43,7 @@ from ..capture import (
     prepare_working_copies,
     record_inspection,
 )
+from ..capture.masking import MaskSet
 from ..engine.graph_writer import prepare_project
 from ..engine.meshroom_api import MeshroomInstall
 from ..engine.pipeline_config import (
@@ -371,17 +372,20 @@ class ExperimentService:
         parent: int | None = None,
         selection: str = ALL_IMAGES,
         dense_engine: DenseEngine = "meshroom",
-        mask_set: MaskSetInput | None = None,
+        mask_set: MaskSet | None = None,
         object_frame: ObjectFrame | None = None,
     ) -> Proposal:
         """Validate, estimate and record an experiment. Never runs anything (spec 6).
 
         An Object Frame bounds meshing only in the solve it was derived from (frames are in
-        their solve's arbitrary frame), so it is refused for a configuration whose SfM differs.
-        Refused (JobEndedError) once the Job has ended: its kept outputs may be archived.
+        their solve's arbitrary frame), and a Mask Set holds masks only for the views of the
+        solve it was projected through, so either is refused for a configuration whose SfM
+        differs. Refused (JobEndedError) once the Job has ended: its kept outputs may be
+        archived.
         """
         refuse_if_ended(job, "propose an experiment")
         bounds = None if object_frame is None else meshing_bounds(object_frame)
+        masks = None if mask_set is None else mask_set.engine_input(job)
         configuration = self.configure(
             job,
             stage,
@@ -389,11 +393,11 @@ class ExperimentService:
             overrides=overrides,
             selection=selection,
             dense_engine=dense_engine,
-            mask_set=mask_set,
+            mask_set=masks,
             object_frame=bounds,
         )
-        if object_frame is not None:
-            self._check_frame_solve(job, configuration, object_frame)
+        if object_frame is not None or mask_set is not None:
+            self._check_solve(job, configuration, object_frame, mask_set)
         estimated = self.estimate(job, configuration)
         composed = self.library.compose(list(recipes))
 
@@ -405,7 +409,7 @@ class ExperimentService:
                 selection=selection,
                 overrides=overrides,
                 dense_engine=dense_engine,
-                mask_set=mask_set,
+                mask_set=masks,
                 object_frame=bounds,
             )
             if again.fingerprint != configuration.fingerprint:
@@ -424,28 +428,40 @@ class ExperimentService:
             reason=reason,
         )
         if parent is None:
-            changed = _all_stages(configuration)
+            changed = configured_stages(configuration)
         else:
             before = get_experiment(job, parent).record.configuration
             changed = invalidated_stages(before, configuration)
         return Proposal(record=record, estimate=estimated, invalidated_stages=changed)
 
-    def _check_frame_solve(
-        self, job: Job, configuration: PipelineConfiguration, frame: ObjectFrame
+    def _check_solve(
+        self,
+        job: Job,
+        configuration: PipelineConfiguration,
+        frame: ObjectFrame | None,
+        mask_set: MaskSet | None,
     ) -> None:
         folders = self.node_folders(job, configuration)
         keys = {f"{f.parent.name}/{f.name}" for f in folders.values()}
-        if frame.sfm.node in keys:
-            return
-        solve = [
-            f"{f.parent.name}/{f.name}" for n, f in folders.items() if n == SFM_JSON_NODE
-        ] or sorted(keys)
-        raise PipelineConfigError(
-            f"object frame {frame.version} was derived from {frame.derived_from} (SfM output "
-            f"{frame.sfm.node or 'outside the job cache'}), not from this configuration's solve "
-            f"({', '.join(solve)}); its axes mean nothing here. Derive a frame from this solve, "
-            "or keep the parent's SfM settings so its solve is reused"
+        solve = ", ".join(
+            [f"{f.parent.name}/{f.name}" for n, f in folders.items() if n == SFM_JSON_NODE]
+            or sorted(keys)
         )
+        if frame is not None and frame.sfm.node not in keys:
+            raise PipelineConfigError(
+                f"object frame {frame.version} was derived from {frame.derived_from} (SfM "
+                f"output {frame.sfm.node or 'outside the job cache'}), not from this "
+                f"configuration's solve ({solve}); its axes mean nothing here. Derive a frame "
+                "from this solve, or keep the parent's SfM settings so its solve is reused"
+            )
+        if mask_set is not None and mask_set.sfm.node not in keys:
+            raise PipelineConfigError(
+                f"mask set {mask_set.version} ('{mask_set.name}') was projected through the SfM "
+                f"output {mask_set.sfm.node or 'outside the job cache'}, not this "
+                f"configuration's solve ({solve}); it holds masks only for the views that solve "
+                "registered. Make a mask set from a frame of this solve, or keep the parent's "
+                "SfM settings so its solve is reused"
+            )
 
     def start(
         self,
@@ -529,6 +545,6 @@ class ExperimentService:
         return [facts[Path(p).relative_to(root).as_posix()] for p in configuration.images]
 
 
-def _all_stages(configuration: PipelineConfiguration) -> tuple[Stage, ...]:
+def configured_stages(configuration: PipelineConfiguration) -> tuple[Stage, ...]:
     stages = {stage_of(n, configuration.stage) for n in configuration.nodes}
     return tuple(s for s in Stage if s in stages)

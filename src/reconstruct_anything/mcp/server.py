@@ -21,8 +21,17 @@ from ..engine.meshroom_api import MeshroomInstall
 from ..engine.recipes import RecipeError
 from ..experiments.service import ExperimentService
 from ..job import Job
+from ..render.renderer import Renderer
 from ..storage import StoragePolicy, load_policy
-from . import tools_capture, tools_engine, tools_job, tools_storage
+from . import (
+    approvals,
+    tools_capture,
+    tools_engine,
+    tools_evaluation,
+    tools_experiments,
+    tools_job,
+    tools_storage,
+)
 from .services import SegmenterFactory, Services
 
 INSTRUCTIONS = """\
@@ -30,8 +39,11 @@ ReconstructAnything runs photogrammetry (AliceVision through Meshroom, OpenMVS f
 stages) on a folder of photos. The server owns facts, execution and records; every judgement \
 is yours. Tools are stateless: pass the job id to each. Every tool that changes a job takes a \
 `reason`, recorded verbatim in the job's ledger. Image-returning tools report the job's image \
-budget. Proposing an experiment never runs it. Resources: recipes://library, \
-recipes://{recipe_id}, jobs://{job_id}/ledger and jobs://{job_id}/report."""
+budget. Proposing an experiment never runs it; starting one enforces the hard rules and returns \
+at once, then wait with a timeout. Evidence is numbers first (tier 1); images only on request. \
+Approvals are the user's: request_approval asks them in a dialog where the client supports \
+it. Resources: recipes://library, recipes://{recipe_id}, jobs://{job_id}/ledger and \
+jobs://{job_id}/report."""
 
 
 def sam_segmenter(install: MeshroomInstall) -> SegmenterFactory:
@@ -47,7 +59,12 @@ def sam_segmenter(install: MeshroomInstall) -> SegmenterFactory:
 def local_services(policy: StoragePolicy, *, jobs_root: Path | None = None) -> Services:
     experiments = ExperimentService.local(policy, jobs_root=jobs_root)
     install = experiments.install or MeshroomInstall.from_env()
-    return Services(policy=policy, experiments=experiments, segmenter=sam_segmenter(install))
+    return Services(
+        policy=policy,
+        experiments=experiments,
+        segmenter=sam_segmenter(install),
+        renderer=Renderer,
+    )
 
 
 def build_server(services: Services) -> MCPServer:
@@ -56,7 +73,16 @@ def build_server(services: Services) -> MCPServer:
         version=version("reconstruct-anything"),
         instructions=INSTRUCTIONS,
     )
-    for group in (tools_job, tools_capture, tools_engine, tools_storage):
+    groups = (
+        tools_job,
+        tools_capture,
+        tools_engine,
+        tools_storage,
+        tools_experiments,
+        tools_evaluation,
+        approvals,
+    )
+    for group in groups:
         group.register(server, services)
     _register_resources(server, services)
     return server

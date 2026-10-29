@@ -21,6 +21,23 @@ MUTATING = {
     "prune",
     "pin_experiment",
     "unpin_experiment",
+    "start_experiment",
+    "cancel_experiment",
+    "withdraw_experiment",
+    "rerun_from_record",
+    "propose_object_frame",
+    "adjust_object_frame",
+    "accept_object_frame",
+    "get_evidence",
+    "record_evaluation",
+    "get_reprojection",
+    "render_view",
+    "show_render_pair",
+    "compare_engines",
+    "set_goals",
+    "record_goal_verdict",
+    "request_approval",
+    "record_relayed_approval",
 }
 READ_ONLY = {
     "list_jobs",
@@ -29,7 +46,14 @@ READ_ONLY = {
     "list_recipes",
     "describe_recipe",
     "disk_usage",
+    "list_experiments",
+    "describe_experiment",
+    "list_object_frames",
+    "compare_experiments",
+    "check_goals",
 }
+# Neither: they record a run's end (as the server) when they find it, and take no reason.
+OBSERVING = {"open_job", "wait_for_experiment", "get_experiment_status"}
 
 
 def test_the_tool_groups_are_served_and_every_mutation_requires_a_reason(
@@ -37,7 +61,7 @@ def test_the_tool_groups_are_served_and_every_mutation_requires_a_reason(
 ) -> None:
     tools = {t.name: t for t in client.tools()}
 
-    assert set(tools) == MUTATING | READ_ONLY | {"open_job"}
+    assert set(tools) == MUTATING | READ_ONLY | OBSERVING
     for name in MUTATING:
         assert "reason" in tools[name].input_schema["required"], name
     for name in READ_ONLY:

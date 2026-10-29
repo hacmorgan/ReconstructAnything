@@ -62,7 +62,7 @@ def _object_frame(job: Job, version: int | None) -> ObjectFrame:
     return frame
 
 
-def _sfm_json(job: Job, frame: ObjectFrame, experiment: int | None) -> Path:
+def solve_sfm_json(job: Job, frame: ObjectFrame, experiment: int | None) -> Path:
     """The SfM output the masks project through: the named experiment's, or the frame's own
     when it is still in the job cache."""
     if experiment is not None:
@@ -276,7 +276,7 @@ def register(server: MCPServer, services: Services) -> None:
             job,
             name,
             frame_version=frame.version,
-            sfm_json=_sfm_json(job, frame, experiment),
+            sfm_json=solve_sfm_json(job, frame, experiment),
             targets=targets,
             segmenter=segmenter,
             selection=selection,

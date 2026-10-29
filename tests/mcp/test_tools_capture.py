@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from mcp_client import McpClient, images_of, parsed, text_of
 from PIL import Image
+from runs import ENGINE_UID
 from synthetic_scene import synthetic_scene
 from synthetic_solve import write_sfm
 
@@ -19,6 +20,7 @@ from reconstruct_anything.evaluation.object_frame import (
     derive_object_frame,
     record_object_frame,
 )
+from reconstruct_anything.evaluation.outputs import SFM_JSON_NODE
 from reconstruct_anything.experiments import get_experiment
 from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, build_server, tools_capture
@@ -165,8 +167,10 @@ def scene():
     return synthetic_scene(cameras=6)
 
 
-def _solve_in_cache(job: Job, scene, tmp_path: Path) -> Path:
-    sfm_json = job.paths.cache_dir / SFM_NODE / ("c" * 40) / "sfm.json"
+def _solve_in_cache(job: Job, scene, tmp_path: Path, folder: Path | None = None) -> Path:
+    """A solve's sfm.json in the job cache: in `folder`, or a folder no configuration uses."""
+    folder = folder or job.paths.cache_dir / SFM_NODE / ("c" * 40)
+    sfm_json = folder / "sfm.json"
     sfm_json.parent.mkdir(parents=True)
     write_sfm(sfm_json, scene.cameras, scene.points, tmp_path / "solve-photos")
     return sfm_json
@@ -198,11 +202,22 @@ def test_a_mask_set_needs_an_accepted_frame_or_a_named_one(
     assert "no object frame 4; recorded object frames: 1" in text
 
 
+def _s2_solve_folder(services: Services, job: Job) -> Path:
+    """Where an S2 configuration of the job's images finds its solve."""
+    configuration = services.experiments.configure(job, "S2")
+    return services.experiments.node_folders(job, configuration)[SFM_JSON_NODE]
+
+
 def test_create_mask_set_projects_the_frame_and_shows_a_spot_check(
-    client: McpClient, job_id: str, jobs_root: Path, scene, tmp_path: Path
+    make_services, make_job, jobs_root: Path, scene, tmp_path: Path
 ) -> None:
+    services = make_services(uid_length=ENGINE_UID)
+    client = McpClient(build_server(services))
+    job_id = make_job(image_budget=3)
     job = _job(jobs_root, job_id)
-    frame = _frame(job, scene, _solve_in_cache(job, scene, tmp_path))
+    frame = _frame(
+        job, scene, _solve_in_cache(job, scene, tmp_path, _s2_solve_folder(services, job))
+    )
 
     result = client.call(
         "create_mask_set",
@@ -246,6 +261,30 @@ def test_create_mask_set_projects_the_frame_and_shows_a_spot_check(
         mask_set["digest"],
     )
     assert proposed["mask_set"] == "coarse"
+
+
+def test_a_mask_set_from_another_solve_is_refused(
+    client: McpClient, job_id: str, jobs_root: Path, scene, tmp_path: Path
+) -> None:
+    job = _job(jobs_root, job_id)
+    _frame(job, scene, _solve_in_cache(job, scene, tmp_path))
+    client.ok("create_mask_set", job_id=job_id, name="other", reason="r", spot_check_views=1)
+    before = len(_job(jobs_root, job_id).ledger.entries())
+
+    text = client.error(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S2",
+        mask_set=1,
+        change="mask",
+        expectation="no floor",
+        reason="r",
+    )
+
+    assert "mask set 1 ('other') was projected through the SfM output" in text
+    assert f"{SFM_NODE}/{'c' * 40}" in text
+    assert "Make a mask set from a frame of this solve" in text
+    assert len(_job(jobs_root, job_id).ledger.entries()) == before
 
 
 def test_a_failed_spot_check_still_reports_the_recorded_mask_set(
