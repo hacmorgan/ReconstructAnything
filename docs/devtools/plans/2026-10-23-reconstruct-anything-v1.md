@@ -781,19 +781,34 @@ separate mesh file; its MTL writes `Tr 1.0`, which some viewers read as fully tr
 report writer.
 
 **Files**:
-- Create: `src/reconstruct_anything/mcp/playbook.md`, `mcp/prompts.py`, `src/reconstruct_anything/report.py`
-- Test: `tests/test_report.py`, `tests/mcp/test_prompts.py`
+- Create: `src/reconstruct_anything/mcp/playbook.md`, `mcp/prompts.py`, `src/reconstruct_anything/report.py`,
+  `src/reconstruct_anything/deliverables.py` (per-object cuts)
+- Test: `tests/test_report.py`, `tests/mcp/test_prompts.py`, `tests/test_deliverables.py`
 
 **Steps**: TDD — write failing test → implement → verify → commit
 
-**Verify**: `uv run pytest tests/test_report.py tests/mcp/test_prompts.py -x`
+**Verify**: `uv run pytest tests/test_report.py tests/mcp/test_prompts.py tests/test_deliverables.py -x`
 
 **Acceptance Criteria**:
 - [ ] Playbook covers evidence tiers, when to ask (spec 4.3), hypotheses, stopping (spec 4.4) and the token/image budgets
 - [ ] Report contains best experiment and artefacts, lineage narrative, approvals, capture advice and open issues
 - [ ] Ending a Job writes the report and triggers auto-prune
+- [ ] Per-object deliverables: for each Object Frame target (the object, a neighbour), the best
+      dense cloud(s) and mesh(es) — untextured and textured, from either dense engine — are cut to
+      that object with the floor removed, in the SfM frame (Meshroom OBJs flipped back), with UVs
+      and materials kept; the report lists them with dimensions and top-above-floor height
+- [ ] Separating close objects: box crops are used when targets' boxes do not overlap; when they
+      do, the cut is a plane (a line in plan view, along the floor normal) through the gap between
+      the targets' plan-view footprints, chosen deterministically and recorded; if no clear gap
+      exists the deliverable says the objects touch and offers the combined cut
+- [ ] A plan-view and side-view preview per deliverable, and a test with two synthetic objects
+      whose rotated boxes overlap but whose footprints are separable by a line
 
-**Dependencies**: Tasks 26, 28
+**Context**: on the xylophone captures, a xylophone tucked under a vibraphone's overhang made box
+crops include part of the other instrument; a single line in plan view separated them cleanly
+(2026-10-29).
+
+**Dependencies**: Tasks 26, 28, 32
 
 ### Task 30: End-to-end runs (user-judged)
 
