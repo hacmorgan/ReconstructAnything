@@ -229,9 +229,11 @@ def completeness_check(
             ),
             None,
         )
-    cameras = sorted(scores)
-    if base is not None:
-        cameras = sorted(scores.keys() & base.report.scores.keys())
+    relative = ref.method == "projection" and base is not None
+    shared = sorted(scores.keys() & base.report.scores.keys()) if base is not None else []
+    # Only a relative comparison is restricted to the cameras both scored; an absolute threshold
+    # uses every scored camera.
+    cameras = shared if relative and shared else sorted(scores)
     worst = tuple(sorted(cameras, key=lambda v: -scores[v].missing)[:_WORST])
     found = {
         **common,
@@ -247,7 +249,7 @@ def completeness_check(
             "baseline_experiment": baseline.experiment,
             "baseline_evidence": baseline.version,
             "baseline_reprojection": base.id,
-            "baseline_value": _mean_missing(base, cameras),
+            "baseline_value": _mean_missing(base, shared),
         }
     if ref.method == "refined":
         if goal.max_missing is None:
@@ -263,12 +265,19 @@ def completeness_check(
             note=f"refined masks: mean missing {value:.3f} against max {goal.max_missing:.3f}",
         )
     ignored = "; max_missing is for refined masks and was not used" if goal.max_missing else ""
+    floor = (
+        "projection masks: missing has a floor from the box's empty corners and is only "
+        "meaningful against another experiment on the same mask set"
+    )
     if base is None:
+        return CompletenessCheck(**found, measure="projection-missing", note=floor + ignored)
+    if not shared:
+        assert baseline is not None
         return CompletenessCheck(
             **found,
             measure="projection-missing",
-            note="projection masks: missing has a floor from the box's empty corners and is "
-            f"only meaningful against another experiment on the same mask set{ignored}",
+            note=f"{floor}; experiment {baseline.experiment}'s reprojection on it has no scored "
+            f"cameras in common, so nothing is compared{ignored}",
         )
     return CompletenessCheck(
         **found,
@@ -429,15 +438,43 @@ def record_goal_verdict(
     """Record a verdict on a current goal for an experiment.
 
     `evidence` defaults to the experiment's latest bundle; a completeness verdict stores the
-    server's check on that bundle (against `baseline`'s latest bundle when given).
+    server's check on that bundle, against `baseline`'s bundle as it stood then (its newest no
+    later than the cited one).
     """
+    if not basis.strip():
+        raise GoalError("say what the verdict rests on (basis)")
+    with job.locked():
+        job.check_current()
+        return _record_verdict(
+            job,
+            goal_id,
+            experiment,
+            verdict,
+            basis,
+            tuple(items),
+            evidence,
+            baseline,
+            actor,
+            reason,
+        )
+
+
+def _record_verdict(
+    job: Job,
+    goal_id: str,
+    experiment: int,
+    verdict: Verdict,
+    basis: str,
+    items: tuple[str, ...],
+    evidence: int | None,
+    baseline: int | None,
+    actor: Actor,
+    reason: str,
+) -> GoalVerdict:
     goals = current_goals(job)
     if goals is None:
         raise GoalError("the Job has no goals; record them with set_goals first")
     goal = goals.goal(goal_id)
-    if not basis.strip():
-        raise GoalError("say what the verdict rests on (basis)")
-    items = tuple(items)
     if isinstance(goal, DimensionGoal):
         if verdict != "cannot-evaluate":
             raise GoalError(f"goal {goal_id!r}: {SCALE_OUT_OF_SCOPE}; it is cannot-evaluate")
@@ -457,9 +494,12 @@ def record_goal_verdict(
         if isinstance(goal, CompletenessGoal) and bundle is not None:
             base = None
             if baseline is not None:
-                base = latest_evidence(job, baseline)
+                base = latest_evidence(job, baseline, as_of=bundle.version)
                 if base is None:
-                    raise GoalError(f"baseline experiment {baseline} has no evidence yet")
+                    raise GoalError(
+                        f"baseline experiment {baseline} had no evidence when bundle "
+                        f"{bundle.version} was recorded"
+                    )
             check = completeness_check(bundle, goal, base)
             if check.value is not None:
                 measure = check.measure
@@ -469,7 +509,7 @@ def record_goal_verdict(
             "check": check,
             "evidence": None if bundle is None else bundle.version,
         }
-    return GOAL_VERDICTS.create_next(
+    return GOAL_VERDICTS.record_next(
         job,
         lambda v: GoalVerdict(
             version=v,
@@ -485,20 +525,45 @@ def record_goal_verdict(
         ),
         actor=actor,
         reason=reason or f"goal {goal_id!r}: {verdict} for experiment {experiment}",
-        details={"goal": goal_id, "experiment": experiment, "verdict": verdict},
+        details={
+            "goal": goal_id,
+            "goal_set": goals.version,
+            "experiment": experiment,
+            "verdict": verdict,
+        },
     )
 
 
 def goal_verdicts(job: Job, experiment: int) -> dict[str, GoalVerdict]:
-    """The latest verdict per goal of the current goal set for an experiment."""
+    """The latest verdict per goal of the current goal set for an experiment.
+
+    A latest verdict that no longer loads raises rather than giving way to an older one.
+    """
     goals = current_goals(job)
     if goals is None:
         return {}
-    latest: dict[str, GoalVerdict] = {}
-    for verdict in GOAL_VERDICTS.list(job).documents:
-        if verdict.goal_set == goals.version and verdict.experiment == experiment:
-            latest[verdict.goal] = verdict
-    return latest
+    recorded = GOAL_VERDICTS.recorded(job)
+    latest: dict[str, int] = {}
+    for entry in job.ledger.entries():
+        details = entry.details
+        version = details.get("version")
+        if (
+            entry.action == GOAL_VERDICTS.action
+            and type(version) is int
+            and version in recorded
+            and details.get("experiment") == experiment
+            and details.get("goal_set") == goals.version
+        ):
+            latest[details.get("goal")] = max(version, latest.get(details.get("goal"), 0))
+    verdicts = {goal: GOAL_VERDICTS.load(job, v) for goal, v in latest.items()}
+    for goal, verdict in verdicts.items():
+        if (verdict.goal, verdict.experiment, verdict.goal_set) != (
+            goal,
+            experiment,
+            goals.version,
+        ):
+            raise ValueError(f"goal verdict {verdict.version} disagrees with its ledger entry")
+    return verdicts
 
 
 __all__ = [

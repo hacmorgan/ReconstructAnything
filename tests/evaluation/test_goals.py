@@ -8,8 +8,10 @@ from reconstruct_anything.evaluation.evidence import (
     attach_image,
     attach_reprojection,
     collect_evidence,
+    latest_evidence,
 )
 from reconstruct_anything.evaluation.goals import (
+    GOAL_VERDICTS,
     SCALE_OUT_OF_SCOPE,
     CompletenessGoal,
     DimensionGoal,
@@ -269,3 +271,76 @@ def test_verdicts_cite_a_stable_bundle_version(job: Job) -> None:
         record_goal_verdict(
             job, "keys", other, "pass", basis="b", items=("metrics",), evidence=first.evidence
         )
+
+
+# --- review fixes ---------------------------------------------------------------------------
+
+
+def test_a_baseline_with_no_shared_cameras_gives_no_relative_suggestion(job: Job) -> None:
+    a, b = _experiment(job), _experiment(job, features=9)
+    attach_reprojection(job, a, _reprojection({"7": 0.4}, method="projection"), reason="r")
+    attach_reprojection(job, b, _reprojection({"0": 0.3}, method="projection"), reason="r")
+
+    (check,) = (c.completeness for c in goal_checks(job, b, baseline=a) if c.goal == "keys")
+
+    assert check is not None and check.measure == "projection-missing"
+    assert check.value == pytest.approx(0.3) and check.suggests is None
+    assert check.baseline_value is None and "no scored cameras" in check.note
+
+
+def test_a_baseline_does_not_shrink_the_cameras_of_a_refined_threshold(job: Job) -> None:
+    a, b = _experiment(job), _experiment(job, features=9)
+    attach_reprojection(job, a, _reprojection({"0": 0.0}), reason="r")
+    attach_reprojection(job, b, _reprojection({"0": 0.0, "1": 0.5}), reason="r")
+    attach_reprojection(job, a, _reprojection({"9": 0.0}, digest="f" * 64), reason="other")
+
+    (check,) = (c.completeness for c in goal_checks(job, b, baseline=a) if c.goal == "keys")
+    alone = completeness_check(latest_evidence(job, b), KEYS, None)
+
+    assert check is not None and check.cameras == 2
+    assert check.value == pytest.approx(0.25) and check.suggests == "fail"
+    assert check.value == alone.value
+    # A baseline with no shared cameras on the mask set still leaves the threshold alone.
+    disjoint = completeness_check(
+        latest_evidence(job, b),
+        KEYS,
+        latest_evidence(job, a).model_copy(
+            update={"reprojections": latest_evidence(job, a).reprojections[1:]}
+        ),
+    )
+    assert disjoint.suggests == "fail"
+
+
+def test_a_corrupt_newest_verdict_is_not_hidden_behind_an_older_one(job: Job) -> None:
+    experiment = _experiment(job)
+    attach_reprojection(job, experiment, _reprojection({"0": 0.05}), reason="r")
+    record_goal_verdict(job, "keys", experiment, "pass", basis="b", items=("reprojection-1",))
+    newest = record_goal_verdict(
+        job, "keys", experiment, "fail", basis="b", items=("reprojection-1",)
+    )
+    GOAL_VERDICTS.file(job, newest.version).write_text("{}")
+
+    with pytest.raises(ValueError, match="changed since it was recorded"):
+        goal_verdicts(job, experiment)
+
+
+def test_an_explicit_older_bundle_is_checked_against_the_baseline_as_it_was(job: Job) -> None:
+    a, b = _experiment(job), _experiment(job, features=9)
+    attach_reprojection(job, a, _reprojection({"0": 0.4}, method="projection"), reason="r")
+    cited = attach_reprojection(job, b, _reprojection({"0": 0.3}, method="projection"), reason="r")
+    collect_evidence(job, a, metrics=metrics(a), sfm=SFM, reason="later")
+    attach_reprojection(job, a, _reprojection({"0": 0.1}, method="projection"), reason="later")
+
+    verdict = record_goal_verdict(
+        job,
+        "keys",
+        b,
+        "pass",
+        basis="b",
+        items=("reprojection-1",),
+        evidence=cited.version,
+        baseline=a,
+    )
+
+    assert verdict.check is not None and verdict.check.baseline_value == pytest.approx(0.4)
+    assert verdict.check.baseline_evidence < cited.version

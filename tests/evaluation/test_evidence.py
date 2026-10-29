@@ -7,7 +7,10 @@ from splat import SplatRenderer
 from synthetic_scene import SyntheticScene, synthetic_scene
 from synthetic_solve import Solve
 
+from reconstruct_anything.capture.sampling import SampleResult
+from reconstruct_anything.evaluation import evidence as evidence_module
 from reconstruct_anything.evaluation.evidence import (
+    EVIDENCE,
     Artefact,
     Evidence,
     EvidenceError,
@@ -425,3 +428,144 @@ def test_evidence_items_are_what_verdicts_can_cite(job: Job, solve: Solve) -> No
     assert evidence.reprojection("reprojection-1").report.experiment == root
     with pytest.raises(KeyError, match="no render 'render-1'"):
         evidence.render("render-1")
+
+
+# --- review fixes ---------------------------------------------------------------------------
+
+OTHER_SFM = SfmIdentity(node=None, sha256="e" * 64)
+
+
+def _fallback_sheet(job: Job, experiment: int) -> ViewSheet:
+    frame = ViewFrame(
+        centre=(0.0, 0.0, 0.0),
+        axes=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        half_extents=(0.5, 0.5, 0.5),
+        source="robust_core",
+    )
+    return render_view_sheet(job, SplatRenderer(), frame, mesh=cube(), experiment=experiment)
+
+
+def test_a_sheet_on_an_object_frame_of_another_solve_is_refused(
+    job: Job, solve: Solve, frame: ObjectFrame
+) -> None:
+    root = propose(job)
+    collect_evidence(job, root, metrics=None, sfm=OTHER_SFM, reason="r")
+
+    with pytest.raises(EvidenceError, match="another solve"):
+        attach_views(job, root, _sheet(job, frame, root), frame_version=1, sources=(), reason="r")
+
+
+def test_the_fallback_frame_is_tied_to_the_solve_it_was_first_used_with(job: Job) -> None:
+    root = propose(job)
+    collect_evidence(job, root, metrics=None, reason="r")
+    with pytest.raises(EvidenceError, match="solve"):
+        attach_views(
+            job, root, _fallback_sheet(job, root), frame_version=None, sources=(), reason="r"
+        )
+
+    a, b = propose(job, features=9), propose(job, features=8)
+    collect_evidence(job, a, metrics=None, sfm=SfmIdentity(node=None, sha256="a" * 64), reason="r")
+    collect_evidence(job, b, metrics=None, sfm=OTHER_SFM, reason="r")
+    first = attach_views(
+        job, a, _fallback_sheet(job, a), frame_version=None, sources=(), reason="r"
+    )
+
+    assert first.renders[0].sfm == first.sfm
+    with pytest.raises(EvidenceError, match="fallback frame"):
+        attach_views(job, b, _fallback_sheet(job, b), frame_version=None, sources=(), reason="r")
+
+
+def test_renders_of_different_solves_are_never_paired(
+    job: Job, frame: ObjectFrame, solve: Solve
+) -> None:
+    _, a, b = _siblings(job, solve)
+    attach_views(job, a, _sheet(job, frame, a), frame_version=1, sources=(), reason="r")
+    eb = attach_views(job, b, _sheet(job, frame, b), frame_version=1, sources=(), reason="r")
+    ea = latest_evidence(job, a)
+    moved = eb.model_copy(
+        update={"renders": (eb.renders[0].model_copy(update={"sfm": OTHER_SFM}),)}
+    )
+
+    pairs, notes = evidence_module._pair_renders(ea, moved)
+
+    assert pairs == () and "solve" in notes[0]
+
+
+def test_ancestors_and_descendants_are_not_called_parents(job: Job) -> None:
+    root = propose(job)
+    child = propose(job, parent=root, features=9)
+    grandchild = propose(job, parent=child, features=8)
+    for experiment in (root, grandchild):
+        collect_evidence(job, experiment, metrics=None, reason="r")
+
+    assert compare_evidence(job, root, grandchild).relation == "ancestor"
+    assert compare_evidence(job, grandchild, root).relation == "descendant"
+
+
+def test_reprojection_changes_match_the_source_and_are_not_duplicated(
+    job: Job, solve: Solve
+) -> None:
+    _, a, b = _siblings(job, solve)
+    attach_reprojection(job, a, _reprojection(solve.identity, {"0": 0.3}), reason="r")
+    attach_reprojection(
+        job,
+        a,
+        _reprojection(solve.identity, {"0": 0.6}),
+        source="textured_mesh:meshroom",
+        reason="r",
+    )
+    for missing in (0.5, 0.2):
+        attach_reprojection(job, b, _reprojection(solve.identity, {"0": missing}), reason="r")
+
+    (change,) = compare_evidence(job, a, b).reprojections
+
+    assert (change.a, change.b) == ("reprojection-1", "reprojection-2")
+    assert change.missing_a == pytest.approx(0.3) and change.missing_b == pytest.approx(0.2)
+
+
+def test_malformed_ledger_entries_do_not_break_reading_evidence(job: Job) -> None:
+    root = propose(job)
+    evidence = collect_evidence(job, root, metrics=None, reason="r")
+    with job.locked():
+        job.log_event("server", EVIDENCE.action, "forged", {"experiment": root})
+        job.log_event("server", EVIDENCE.action, "forged", {"experiment": root, "version": True})
+
+    assert evidence_versions(job, root) == (evidence.version,)
+    assert latest_evidence(job, root) == evidence
+
+
+def test_only_a_delivered_sample_can_be_attached(job: Job, tmp_path: Path) -> None:
+    root = propose(job)
+    collect_evidence(job, root, metrics=None, reason="r")
+    stray = job.paths.evidence_dir / "samples" / "999999-image.jpg"
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_bytes(sample(job).path.read_bytes())
+    fake = SampleResult(
+        path=stray,
+        width=64,
+        height=48,
+        images=("IMG_0.jpg",),
+        images_used=1,
+        image_budget=None,
+        images_remaining=None,
+        over_budget=False,
+    )
+
+    with pytest.raises(EvidenceError, match="not a delivered sample"):
+        attach_image(job, root, fake, kind="photo", selection="s", reason="r")
+
+
+def test_unreadable_references_are_reported_not_raised(
+    job: Job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = propose(job)
+    collect_evidence(job, root, metrics=None, reason="r")
+    evidence = attach_image(job, root, sample(job), kind="photo", selection="s", reason="r")
+
+    def denied(path: Path) -> str:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(evidence_module, "_sha256", denied)
+
+    (problem,) = check_references(job, evidence)
+    assert "unreadable" in problem and "Permission denied" in problem

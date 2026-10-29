@@ -56,7 +56,10 @@ _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="al
 
 Tier = Literal[1, 2, 3]
 ArtefactRole = Literal["sfm", "dense_cloud", "fused_dense_cloud", "mesh", "textured_mesh"]
-Relation = Literal["same", "parent", "child", "siblings", "related", "unrelated"]
+# How a stands to b.
+Relation = Literal[
+    "same", "parent", "ancestor", "child", "descendant", "siblings", "related", "unrelated"
+]
 
 DEFAULT_ENGINE = "meshroom"
 _HASH_CHUNK = 1 << 20
@@ -98,10 +101,13 @@ class FileRef(BaseModel):
 
     def problem(self, job: Job) -> str | None:
         path = self.resolve(job)
-        if not path.is_file():
-            return f"{self.path} is missing"
-        if _sha256(path) != self.sha256:
-            return f"{self.path} changed since it was recorded"
+        try:
+            if not path.is_file():
+                return f"{self.path} is missing"
+            if _sha256(path) != self.sha256:
+                return f"{self.path} changed since it was recorded"
+        except OSError as err:
+            return f"{self.path} is unreadable: {err}"
         return None
 
 
@@ -111,6 +117,13 @@ class ImageRef(FileRef):
 
     @classmethod
     def of(cls, job: Job, sample: SampleResult) -> Self:
+        """The sample's image; it must be one `deliver_sample` published and ledgered."""
+        stored = _stored_path(job, sample.path)
+        if not any(e.details.get("sample") == stored for e in job.ledger.entries()):
+            raise EvidenceError(
+                f"{sample.path} is not a delivered sample: only images the agent was shown "
+                "(through deliver_sample) can be evidence"
+            )
         return cls(
             path=_stored_path(job, sample.path),
             sha256=_sha256(sample.path),
@@ -187,6 +200,8 @@ class RenderRecord(BaseModel):
     frame_source: FrameSource
     # The Object Frame version the views were framed on; None for the Job's fallback frame.
     frame_version: PositiveInt | None
+    # The solve whose coordinates the frame is in: views of different solves never compare.
+    sfm: SfmIdentity
     # Equal digests mean the same cameras.
     views_digest: str
     kinds: tuple[RenderKind, ...]
@@ -409,15 +424,22 @@ EVIDENCE = DocumentStore.versioned(
 
 def evidence_versions(job: Job, experiment: int) -> tuple[int, ...]:
     """The recorded bundle versions for an experiment, oldest first."""
-    versions = []
+    recorded = EVIDENCE.recorded(job)
+    versions: dict[int, None] = {}
     for entry in job.ledger.entries():
-        if entry.action == EVIDENCE.action and entry.details.get("experiment") == experiment:
-            versions.append(entry.details["version"])
+        if entry.action != EVIDENCE.action or entry.details.get("experiment") != experiment:
+            continue
+        version = entry.details.get("version")
+        # `type is`: True is an int and equal to 1, but no version.
+        if type(version) is int and version in recorded:
+            versions[version] = None
     return tuple(versions)
 
 
-def latest_evidence(job: Job, experiment: int) -> Evidence | None:
-    versions = evidence_versions(job, experiment)
+def latest_evidence(job: Job, experiment: int, *, as_of: int | None = None) -> Evidence | None:
+    """The experiment's newest bundle, or with `as_of` its newest no later than that version
+    (bundle versions count across the Job, so this is the bundle as it stood then)."""
+    versions = [v for v in evidence_versions(job, experiment) if as_of is None or v <= as_of]
     return EVIDENCE.load(job, versions[-1]) if versions else None
 
 
@@ -537,14 +559,18 @@ def attach_views(
 ) -> Evidence:
     """Add a fixed-view sheet (tier 2), rendered on request by `views.render_view_sheet`.
 
-    A sheet framed on an Object Frame must name that version, and its frame must be it.
+    A sheet framed on an Object Frame must name that version, its frame must be it, and the
+    frame must be of the experiment's solve. The Job's fallback frame is in the coordinates of
+    the solve it was first used with, so it is refused for an experiment of another solve.
     """
+    frame_sfm: SfmIdentity | None = None
     if sheet.frame.source == "object_frame":
         if frame_version is None:
             raise EvidenceError("a sheet framed on an Object Frame must name its version")
         recorded = OBJECT_FRAMES.load(job, frame_version)
         if ViewFrame.from_box(recorded) != sheet.frame:
             raise EvidenceError(f"the sheet was not framed on object frame {frame_version}")
+        frame_sfm = recorded.sfm
     elif frame_version is not None:
         raise EvidenceError("the sheet was framed on the fallback frame, not an Object Frame")
     image = ImageRef.of(job, sheet.sample)
@@ -554,12 +580,19 @@ def attach_views(
 
     def build(version: int, previous: Evidence | None) -> Evidence:
         assert previous is not None
+        sfm = frame_sfm if frame_sfm is not None else _fallback_solve(job, previous)
+        if previous.sfm is not None and previous.sfm != sfm:
+            raise EvidenceError(
+                f"object frame {frame_version} is of another solve than the experiment's "
+                "evidence; its views do not apply"
+            )
         record = RenderRecord(
             id=_next_id(previous.renders, "render"),
             sheet=image,
             frame=sheet.frame,
             frame_source=sheet.frame.source,
             frame_version=frame_version,
+            sfm=sfm,
             views_digest=sheet.views_digest,
             kinds=kinds,
             sources=tuple(sources),
@@ -572,6 +605,23 @@ def attach_views(
     return _record(
         job, experiment_id, build, actor=actor, reason=reason, added="views", need_previous=True
     )
+
+
+def _fallback_solve(job: Job, previous: Evidence) -> SfmIdentity:
+    """The experiment's solve, if it is the one the Job's fallback frame is in."""
+    if previous.sfm is None:
+        raise EvidenceError(
+            "a sheet on the fallback frame needs the experiment's solve: collect its evidence "
+            "with sfm= first"
+        )
+    for bundle in EVIDENCE.list(job).documents:
+        for render in bundle.renders:
+            if render.frame_source != "object_frame" and render.sfm != previous.sfm:
+                raise EvidenceError(
+                    "the Job's fallback frame is in the coordinates of another solve (used by "
+                    f"experiment {bundle.experiment}); frame this experiment on an Object Frame"
+                )
+    return previous.sfm
 
 
 def attach_reprojection(
@@ -673,6 +723,8 @@ class ReprojectionChange(BaseModel):
 
     mask_set: MaskSetRef
     targets: tuple[str, ...]
+    # The artefact drawn on both sides (`mesh:meshroom`).
+    source: str
     a: str
     b: str
     cameras: NonNegativeInt
@@ -713,9 +765,9 @@ def _relation(experiments: Sequence[Experiment], a: int, b: int) -> tuple[Relati
     if common is None:
         return "unrelated", None
     if common == a:
-        return "parent", a
+        return ("parent" if by_id[b].parent == a else "ancestor"), a
     if common == b:
-        return "child", b
+        return ("child" if by_id[a].parent == b else "descendant"), b
     if by_id[a].parent == by_id[b].parent == common:
         return "siblings", common
     return "related", common
@@ -738,6 +790,7 @@ def _pair_renders(a: Evidence, b: Evidence) -> tuple[tuple[RenderPair, ...], lis
                 for rb in reversed(b.renders)
                 if rb.views_digest == ra.views_digest
                 and rb.frame_version == ra.frame_version
+                and rb.sfm == ra.sfm
                 and set(rb.kinds) & set(ra.kinds)
             ),
             None,
@@ -781,6 +834,8 @@ def _framing_difference(ra: RenderRecord, rb: RenderRecord) -> str:
     def frame(r: RenderRecord) -> str:
         return f"object frame {r.frame_version}" if r.frame_version else "the fallback frame"
 
+    if ra.sfm != rb.sfm:
+        return "solve (the frames are in different solves' coordinates)"
     if ra.frame_version != rb.frame_version or ra.frame_source != rb.frame_source:
         return f"framing ({frame(ra)} against {frame(rb)})"
     if ra.views_digest != rb.views_digest:
@@ -793,20 +848,25 @@ def _mean(values: Iterable[float]) -> float | None:
     return float(np.mean(values)) if values else None
 
 
+def _latest_scored(
+    evidence: Evidence,
+) -> dict[tuple[str, tuple[str, ...], str], ReprojectionRecord]:
+    """Each scored reprojection by mask set, targets and mesh drawn; the latest one wins."""
+    latest = {}
+    for record in evidence.reprojections:
+        if record.report.mask_set is not None:
+            latest[(record.report.mask_set.digest, record.report.targets, record.source)] = record
+    return latest
+
+
 def _reprojection_changes(a: Evidence, b: Evidence) -> tuple[ReprojectionChange, ...]:
     changes = []
-    for ra in a.reprojections:
-        if ra.report.mask_set is None:
+    in_b = _latest_scored(b)
+    for key, ra in _latest_scored(a).items():
+        rb = in_b.get(key)
+        if rb is None:
             continue
-        for rb in reversed(b.reprojections):
-            if (
-                rb.report.mask_set is not None
-                and rb.report.mask_set.digest == ra.report.mask_set.digest
-                and rb.report.targets == ra.report.targets
-            ):
-                break
-        else:
-            continue
+        assert ra.report.mask_set is not None
         sa, sb = ra.report.scores, rb.report.scores
         shared = sorted(sa.keys() & sb.keys())
         rises = sorted(shared, key=lambda v: sa[v].missing - sb[v].missing)
@@ -814,6 +874,7 @@ def _reprojection_changes(a: Evidence, b: Evidence) -> tuple[ReprojectionChange,
             ReprojectionChange(
                 mask_set=ra.report.mask_set,
                 targets=ra.report.targets,
+                source=ra.source,
                 a=ra.id,
                 b=rb.id,
                 cameras=len(shared),
