@@ -5,6 +5,7 @@ import pytest
 from PIL import Image
 from two_objects import A_SIZE, B_SIZE, YAW_DEG, two_objects, write_box_meshes
 
+from reconstruct_anything import deliverables
 from reconstruct_anything.alicevision import read_obj, read_ply_points
 from reconstruct_anything.deliverables import (
     DELIVERABLES,
@@ -246,3 +247,25 @@ def test_unknown_targets_and_missing_sources_are_refused(job: Job):
         _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", cloud)], ("object", 7))
     with pytest.raises(DeliverableError, match="is missing"):
         _cut(job, scene, [Source(3, "dense_cloud", "openmvs", cloud.with_name("gone.ply"))])
+
+
+def test_a_texture_too_large_to_sample_leaves_the_preview_shaded(job: Job, monkeypatch):
+    scene = two_objects(gap=1.2)
+    folder = job.paths.root / "cache" / "TextureMesh" / ("f" * 40)
+    folder.mkdir(parents=True)
+    Image.new("RGB", (8, 8), (200, 10, 10)).save(folder / "texture.png")
+    obj = folder / "textured.obj"
+    write_box_meshes(obj, scene, lift=0.02, meshroom=False, texture="texture.png")
+
+    def bomb(path: Path):
+        raise Image.DecompressionBombError(f"{path}: 268435456 pixels")
+
+    monkeypatch.setattr(deliverables, "read_texture", bomb)
+
+    recorded = _cut(job, scene, [Source(6, "textured_mesh", "openmvs", obj)])
+
+    (cut,) = recorded.deliverables[0].files
+    assert cut.faces == 12 and {Path(c.path).name for c in cut.companions} == {
+        "textured.mtl",
+        "texture.png",
+    }

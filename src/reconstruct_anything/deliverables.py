@@ -672,7 +672,9 @@ def _face_colours(mesh: Mesh, keep: np.ndarray, mtl_dir: Path | None) -> np.ndar
             continue
         try:
             image = read_texture(textures[name])
-        except (OSError, OutputFormatError):
+        # OpenMVS writes one texture of up to 16k x 16k, past Pillow's decompression-bomb
+        # limit: such a face keeps its shading in the preview.
+        except (OSError, OutputFormatError, Image.DecompressionBombError):
             continue
         h, w = image.shape[:2]
         cols = np.clip((uv[chosen, 0] % 1.0) * (w - 1), 0, w - 1).astype(int)
