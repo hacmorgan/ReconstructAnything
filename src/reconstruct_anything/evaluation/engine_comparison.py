@@ -14,7 +14,9 @@ versioned documents (`ENGINE_COMPARISONS`), ledgered like evidence bundles.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, NonNegativeFloat, PositiveInt
 
@@ -48,6 +50,9 @@ class EngineRun(BaseModel):
     reprojection_agreement: float | None = None
     reprojection_mask_set: str | None = None
     artefacts: tuple[str, ...] = ()
+    # The fused dense cloud in its evidence (a Meshroom run's), from the cloud's own meta.
+    fused_points: int | None = None
+    fused_voxel: float | None = None
 
 
 class MetricDifference(BaseModel):
@@ -108,7 +113,20 @@ def _engine_run(job: Job, experiment: Experiment) -> EngineRun:
             missing = sum(s.missing for s in scores) / len(scores)
             agreement = sum(s.agreement for s in scores) / len(scores)
             mask_set = report.mask_set.name if report.mask_set else None
+    fused_points = fused_voxel = None
+    for artefact in evidence.artefacts if evidence else ():
+        if artefact.role != "fused_dense_cloud":
+            continue
+        path = Path(artefact.path)
+        meta = (path if path.is_absolute() else job.paths.root / path).with_suffix(".json")
+        try:
+            known = json.loads(meta.read_text())
+            fused_points, fused_voxel = int(known["points"]), float(known["voxel"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     return EngineRun(
+        fused_points=fused_points,
+        fused_voxel=fused_voxel,
         experiment=experiment.id,
         dense_engine=configuration.dense_engine,
         stage=configuration.stage,

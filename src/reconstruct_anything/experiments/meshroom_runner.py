@@ -285,6 +285,12 @@ class MeshroomRunner:
                     f"free space on the hot root is {free:,} bytes, below the "
                     f"{self.policy.free_space_floor:,}-byte floor; free space or prune first"
                 )
+            left = self._leftovers(job)
+            if left:
+                raise RunnerError(
+                    f"cannot start experiment {experiment_id}: {'; '.join(left)}. Stop them "
+                    "first; their folders must not be cleaned or reused under them"
+                )
             # Also retries a cleanup that a contended lock skipped when the last run ended.
             clean_unfinished_nodes(job.paths.cache_dir)
             run_dir = job.paths.experiments_dir / str(experiment_id)
@@ -528,7 +534,8 @@ class MeshroomRunner:
         lock_fd = try_run_lock(job.paths.run_lock_file)
         if lock_fd is not None:
             try:
-                clean_unfinished_nodes(job.paths.cache_dir)
+                if not self._leftovers(job):
+                    clean_unfinished_nodes(job.paths.cache_dir)
             finally:
                 os.close(lock_fd)
         return Reattachment(runs=runs, orphan=None if runs else self.orphan(job))
@@ -722,15 +729,23 @@ class MeshroomRunner:
         else:
             failure, warnings = self._judge(plan, statuses, run_dir, outcome)
             state = "failed" if failure else "succeeded"
-        result = self._result(plan, statuses, run_dir, outcome, warnings)
+        leftovers = self._after_run(run_dir, plan)
+        result = self._result(plan, statuses, run_dir, outcome, (*warnings, *leftovers))
         reason = f"engine exited with {returncode}" if returncode is not None else ""
         progress = self._record(job, experiment, state, result, failure, reason=reason)
-        self._after_run(run_dir, plan)
+        # Skipped while anything may still run over a folder (`_leftovers`); retried later.
         self._cleanup(job)
         return progress
 
-    def _after_run(self, run_dir: Path, plan: RunPlan) -> None:
-        """What a driver leaves behind besides node folders; nothing for Meshroom."""
+    def _leftovers(self, job: Job) -> tuple[str, ...]:
+        """What earlier runs may have left running outside the engine (OpenMVS containers):
+        while there is any, no unfinished folder is deleted. Nothing for Meshroom."""
+        return ()
+
+    def _after_run(self, run_dir: Path, plan: RunPlan) -> tuple[str, ...]:
+        """Stop what a driver leaves behind besides node folders; warnings for whatever may
+        still run (its folders are then not cleaned). Nothing for Meshroom."""
+        return ()
 
     def _record(
         self,
@@ -842,6 +857,7 @@ class MeshroomRunner:
         if lock_fd is None:
             return
         try:
-            clean_unfinished_nodes(job.paths.cache_dir)
+            if not self._leftovers(job):
+                clean_unfinished_nodes(job.paths.cache_dir)
         finally:
             os.close(lock_fd)

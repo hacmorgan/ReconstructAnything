@@ -75,6 +75,7 @@ from .export import ExportError, export_workspace
 MODULE = "reconstruct_anything.engine.openmvs.runner"
 DRIVER_FILE = "openmvs.json"
 CONTAINERS_FILE = "containers.txt"
+GONE_FILE = "containers.gone"
 IMAGE_ENV = "RA_OPENMVS_IMAGE"
 DOCKER_ENV = "RA_DOCKER"
 
@@ -131,6 +132,8 @@ class DriverPlan(BaseModel):
     max_threads: int | None = None
     user: str = ""
     poll_seconds: float = 2.0
+    # Printed to the run's log when the driver starts (an image id the catalogue did not see).
+    warnings: tuple[str, ...] = ()
 
 
 # --- arguments ------------------------------------------------------------------------------
@@ -270,7 +273,7 @@ def make_opaque(mtl: Path) -> None:
         with_d.append(line)
         if line.strip().startswith("newmtl "):
             with_d.append("d 1.000000")
-    mtl.write_text("\n".join(with_d) + "\n")
+    write_atomic(mtl, ("\n".join(with_d) + "\n").encode())
 
 
 # --- the driver -----------------------------------------------------------------------------
@@ -303,6 +306,8 @@ class Driver:
         step: DriverStep | None = None
         start = ""
         started = 0.0
+        for warning in self.plan.warnings:
+            print(f"warning: {warning}", flush=True)
         try:
             if self.plan.meshroom_command:
                 code = self._meshroom()
@@ -325,6 +330,9 @@ class Driver:
                 write_status(folder, "SUCCESS", start=start, elapsed=elapsed, return_code=0)
             return 0
         except Cancelled:
+            # A second stop must not interrupt the clean-up below.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             self._stop_child()
             if step is not None and start:
                 write_status(
@@ -336,6 +344,17 @@ class Driver:
                 )
             print("cancelled", flush=True)
             return 128 + int(signal.SIGTERM)
+        except Exception:
+            text = traceback.format_exc()
+            print(text, flush=True)
+            if step is not None and start:
+                folder = Path(step.folder)
+                with contextlib.suppress(OSError), (folder / "log").open("a") as log:
+                    log.write(f"driver error:\n{text}")
+                write_status(
+                    folder, "ERROR", start=start, elapsed=time.monotonic() - started, return_code=1
+                )
+            return 1
 
     def _meshroom(self) -> int:
         assert self.plan.meshroom_command is not None
@@ -431,14 +450,17 @@ class Driver:
     def _stop_child(self) -> None:
         from ...experiments._procs import proc_stat, stop_engine
 
+        process = self.process
         if self.container is not None:
             kill_containers([self.container], docker=self.plan.docker)
-        process = self.process
-        if process is not None and process.poll() is None:
-            if self.container is None:
-                stat = proc_stat(process.pid)
-                if stat is not None:
-                    stop_engine(process.pid, stat.start_ticks)
+            # The container may not exist yet: stop the CLI too (docker forwards the signal).
+            if process is not None and process.poll() is None:
+                process.terminate()
+        elif process is not None and process.poll() is None:
+            stat = proc_stat(process.pid)
+            if stat is not None:
+                stop_engine(process.pid, stat.start_ticks)
+        if process is not None:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(timeout=60)
 
@@ -463,30 +485,41 @@ def container_name(job: str, experiment: int, node: str) -> str:
     return "".join(c if c.isalnum() or c in "-_." else "-" for c in raw)
 
 
+def container_running(name: str, *, docker: str = "docker") -> bool | None:
+    """Whether a container runs: None when docker cannot tell (not installed, daemon down,
+    timeout), False when it is gone (exited, removed, never created)."""
+    try:
+        done = subprocess.run(
+            [docker, "inspect", "-f", "{{.State.Running}}", name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return done.stdout.strip() == "true"
+    return False if "no such" in done.stderr.lower() else None
+
+
 def kill_containers(names: Sequence[str], *, docker: str = "docker") -> list[str]:
-    """Kill the named containers that are still running; the names killed.
+    """Kill the named containers that may still run; the names that may still run after.
 
     Only names this project generated (from `containers.txt`) are ever passed, so nothing
-    another session started is touched.
+    another session started is touched. A container docker cannot account for counts as
+    running: a folder under it must not be deleted.
     """
-    killed = []
+    left = []
     for name in names:
         if not name.startswith("ra-openmvs-"):
             continue
-        try:
-            running = subprocess.run(
-                [docker, "inspect", "-f", "{{.State.Running}}", name],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError):
+        if container_running(name, docker=docker) is False:
             continue
-        if running.returncode == 0 and running.stdout.strip() == "true":
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run([docker, "kill", name], capture_output=True, timeout=60)
-                killed.append(name)
-    return killed
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([docker, "kill", name], capture_output=True, timeout=60)
+        if container_running(name, docker=docker) is not False:
+            left.append(name)
+    return left
 
 
 def listed_containers(run_dir: Path) -> list[str]:
@@ -509,8 +542,8 @@ def stop_driver(run_dir: Path, pid: int, start_ticks: int, *, timeout: float = 1
         send_signal(pid, start_ticks, signal.SIGKILL)
         wait_gone(pid, start_ticks, 10)
     plan = _driver_plan(run_dir)
-    kill_containers(listed_containers(run_dir), docker=plan.docker if plan else "docker")
-    return exited
+    left = kill_containers(listed_containers(run_dir), docker=plan.docker if plan else "docker")
+    return exited and not left
 
 
 def _driver_plan(run_dir: Path) -> DriverPlan | None:
@@ -527,27 +560,42 @@ class OpenMVSImageError(RuntimeError):
     """The local OpenMVS image is missing or is not the build the catalogue was read from."""
 
 
-Inspect = Callable[[str, str], Mapping[str, str] | None]
+class ImageFacts(BaseModel):
+    model_config = _MODEL_CONFIG
+
+    id: str
+    labels: dict[str, str]
 
 
-def docker_labels(docker: str, image: str) -> Mapping[str, str] | None:
-    """The image's labels, or None if there is no such image."""
+Inspect = Callable[[str, str], ImageFacts | None]
+
+
+def docker_image(docker: str, image: str) -> ImageFacts | None:
+    """The local image's id and labels; None when there is no such image. OpenMVSImageError
+    when docker cannot answer (not installed, daemon down, no permission on its socket)."""
     try:
         done = subprocess.run(
-            [docker, "image", "inspect", "-f", "{{json .Config.Labels}}", image],
+            [docker, "image", "inspect", "-f", "{{json .Id}} {{json .Config.Labels}}", image],
             capture_output=True,
             text=True,
             timeout=60,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except FileNotFoundError:
+        raise OpenMVSImageError(f"docker is not installed here (no {docker!r} binary)") from None
+    except (OSError, subprocess.SubprocessError) as err:
+        raise OpenMVSImageError(f"docker image inspect {image} did not run: {err}") from None
     if done.returncode != 0:
-        return None
+        stderr = done.stderr.strip()
+        if "no such image" in stderr.lower() or "no such object" in stderr.lower():
+            return None
+        raise OpenMVSImageError(f"docker cannot inspect {image}: {stderr or done.returncode}")
     try:
-        labels = json.loads(done.stdout)
-    except ValueError:
-        return None
-    return labels or {}
+        image_id, labels = done.stdout.strip().split(" ", 1)
+        return ImageFacts(id=json.loads(image_id), labels=json.loads(labels) or {})
+    except ValueError as err:
+        raise OpenMVSImageError(
+            f"docker image inspect {image} said {done.stdout!r}: {err}"
+        ) from None
 
 
 def check_image(
@@ -555,21 +603,28 @@ def check_image(
     image: str,
     *,
     docker: str = "docker",
-    inspect: Inspect = docker_labels,
-) -> None:
-    labels = inspect(docker, image)
-    if labels is None:
+    inspect: Inspect = docker_image,
+) -> tuple[str, ...]:
+    """Refuse an image that is not the catalogue's build; the warnings to record otherwise."""
+    facts = inspect(docker, image)
+    if facts is None:
         raise OpenMVSImageError(
             f"no local Docker image {image}; build it from docker/openmvs/Dockerfile "
             f"(OpenMVS {catalogue.build.tag}, cuda={catalogue.build.cuda})"
         )
-    found = labels.get("org.reconstruct-anything.openmvs", "")
+    found = facts.labels.get("org.reconstruct-anything.openmvs", "")
     if found != catalogue.build.label:
         raise OpenMVSImageError(
             f"image {image} is OpenMVS build '{found or 'unlabelled'}', but the configuration "
             f"was validated against '{catalogue.build.label}' (catalogue {catalogue.version}); "
             "rebuild the image or re-dump the catalogue"
         )
+    if facts.id != catalogue.build.image_id:
+        return (
+            f"image {image} is {facts.id[:19]}, not the {catalogue.build.image_id[:19]} the "
+            "catalogue was dumped from: same build label, so a rebuild of the same sources",
+        )
+    return ()
 
 
 class OpenMVSRunner(MeshroomRunner):
@@ -585,7 +640,7 @@ class OpenMVSRunner(MeshroomRunner):
         image: str | None = None,
         docker: str | None = None,
         max_threads: int | None = None,
-        inspect: Inspect = docker_labels,
+        inspect: Inspect = docker_image,
         **kwargs: object,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -615,7 +670,7 @@ class OpenMVSRunner(MeshroomRunner):
         assert catalogue is not None
         image = self.image or catalogue.build.image
         try:
-            check_image(catalogue, image, docker=self.docker, inspect=self.inspect)
+            warnings = check_image(catalogue, image, docker=self.docker, inspect=self.inspect)
         except OpenMVSImageError as err:
             raise RunnerError(str(err)) from None
         plan = driver_plan(
@@ -630,13 +685,43 @@ class OpenMVSRunner(MeshroomRunner):
             cache_dir=str(job.paths.cache_dir),
             gpus=catalogue.build.cuda,
             max_threads=self.max_threads,
-        )
+        ).model_copy(update={"warnings": warnings})
         write_model(run_dir / DRIVER_FILE, plan)
         return (sys.executable, "-m", MODULE, str(run_dir)), "openmvs"
 
-    def _after_run(self, run_dir: Path, plan: RunPlan) -> None:
-        if plan.driver == "openmvs":
-            kill_containers(listed_containers(run_dir), docker=self.docker)
+    def _after_run(self, run_dir: Path, plan: RunPlan) -> tuple[str, ...]:
+        if plan.driver != "openmvs":
+            return ()
+        left = self._stop_listed(run_dir)
+        if not left:
+            return ()
+        return (
+            f"OpenMVS container(s) {', '.join(left)} may still be running; their folders were "
+            "kept and are cleaned once they are gone",
+        )
+
+    def _leftovers(self, job: Job) -> tuple[str, ...]:
+        left = []
+        for listing in sorted(job.paths.experiments_dir.glob(f"*/{CONTAINERS_FILE}")):
+            left += self._stop_listed(listing.parent)
+        if not left:
+            return ()
+        return (f"OpenMVS container(s) {', '.join(left)} may still be running",)
+
+    def _stop_listed(self, run_dir: Path) -> list[str]:
+        """Kill a run's listed containers that may still run; those that still may. A run whose
+        containers were all seen gone is remembered (`containers.gone`) and not asked again."""
+        names = listed_containers(run_dir)
+        gone = run_dir / GONE_FILE
+        try:
+            if gone.read_text().split() == names:
+                return []
+        except OSError:
+            pass
+        left = kill_containers(names, docker=self.docker)
+        if not left:
+            write_atomic(gone, "".join(f"{n}\n" for n in names).encode())
+        return left
 
 
 def driver_plan(

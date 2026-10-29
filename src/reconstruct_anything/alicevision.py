@@ -427,7 +427,11 @@ def _records_before_lists(
     count: int,
     path: Path,
 ) -> np.ndarray:
-    """The scalar prefix of `count` variable-length vertex records (scalars, then lists)."""
+    """The scalar prefix of `count` variable-length vertex records (scalars, then lists).
+
+    Each record's offset depends on every list length before it, so the walk is sequential; it
+    stays in Python (about 0.2 s per million records), which is small beside reading the file.
+    """
     if any(c != 1 for c, _ in list_sizes):
         raise OutputFormatError(f"{path}: only one-byte list counts are supported")
     prefix = dtype.itemsize

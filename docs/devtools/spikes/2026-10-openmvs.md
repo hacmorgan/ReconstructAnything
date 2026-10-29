@@ -118,4 +118,13 @@ Build gotchas, all handled in the Dockerfile:
   ran out of memory at view 23 with the desktop holding 3.4 GiB (CloudCompare 2.2 GiB). Wiring
   it in needs an OpenMVS VRAM requirement in the Cost Model's admission, measured with a free
   GPU; until then the CUDA catalogue exists but the service always configures the CPU build.
+  `cuda-device` is a resource option, left out of node fingerprints like `max-threads`; with
+  the CUDA build that is wrong when it moves Densify between GPU and CPU (`-2`), whose defaults
+  and results differ: fingerprint it (or the device class) when the CUDA build is wired in.
+- `fuse_run` and `fused_artefact` get their production callers in Tasks 27/28 (the agent asks
+  for the fused cloud and records it in evidence); `EngineComparison` already reports a fused
+  cloud recorded in a run's evidence (points, voxel).
+- Fused clouds live in `<run>/evaluation/`, which pruning never touches (run dirs are kept);
+  they can be regenerated from the depth maps, so pruning should delete them with the run's
+  depth maps (deferred: Task 26's prune counts cache folders only).
 - The Object Frame could bound OpenMVS too (its scene ROI), not only Meshroom's Meshing.

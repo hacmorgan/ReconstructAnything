@@ -9,6 +9,10 @@ the run plan lists every folder for pruning. The `engine` test runs the real ima
 
 import json
 import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -23,21 +27,35 @@ from reconstruct_anything.engine.openmvs.catalogue import load_openmvs_catalogue
 from reconstruct_anything.engine.openmvs.runner import (
     CONTAINERS_FILE,
     DRIVER_FILE,
+    Driver,
+    DriverPlan,
     DriverStep,
+    OpenMVSImageError,
     OpenMVSRunner,
+    check_image,
+    docker_image,
     kill_containers,
     link_inputs,
     make_opaque,
     option_value,
+    stop_driver,
     tool_arguments,
 )
 from reconstruct_anything.engine.stages import OPENMVS_PIPELINE, Stage
 from reconstruct_anything.evaluation.metrics import run_metrics
 from reconstruct_anything.evaluation.outputs import locate_outputs, read_run_mesh, run_folders
 from reconstruct_anything.experiments import ExperimentState, get_experiment, start_experiment
+from reconstruct_anything.experiments._procs import proc_stat, run_is_live, send_signal
 from reconstruct_anything.experiments.cost_model import CostModel, load_cost_seed
 from reconstruct_anything.experiments.runner import RunnerError
-from reconstruct_anything.experiments.supervisor import PLAN_FILE, RunPlan
+from reconstruct_anything.experiments.supervisor import (
+    ENGINE_FILE,
+    PLAN_FILE,
+    SUPERVISOR_FILE,
+    EngineInfo,
+    ProcessInfo,
+    RunPlan,
+)
 from reconstruct_anything.job import Job
 from reconstruct_anything.render.cameras import load_cameras
 from reconstruct_anything.storage import StoragePolicy
@@ -430,3 +448,266 @@ def test_only_this_projects_containers_are_killed(tmp_path: Path, docker_state) 
     docker = fake_docker(tmp_path / "d")
     assert kill_containers(["someone-elses", "ra-openmvs-never-ran"], docker=str(docker)) == []
     assert not (docker_state / "killed.txt").exists()
+
+
+# --- containers that outlive the CLI --------------------------------------------------------
+
+
+@pytest.fixture
+def dockerd(tmp_path: Path, docker_state: Path):
+    """fake_docker's daemon, started here (outside any runner process tree) as dockerd is."""
+    docker_state.mkdir(parents=True, exist_ok=True)
+    (docker_state / "daemon").mkdir()
+    env = {**os.environ, "FAKE_DOCKER_SECONDS_DensifyPointCloud": "60"}
+    daemon = subprocess.Popen(
+        [sys.executable, str(Path(TESTS) / "fake_docker.py"), "daemon"], env=env
+    )
+    yield docker_state
+    for pid_file in docker_state.glob("ra-openmvs-*"):
+        if pid_file.suffix:
+            continue
+        pid = int(pid_file.read_text())
+        stat = proc_stat(pid)
+        if stat is not None and stat.state not in "ZX":
+            send_signal(pid, stat.start_ticks, signal.SIGKILL)
+    daemon.kill()
+    daemon.wait()
+
+
+def running(state: Path, name: str) -> bool:
+    stat = proc_stat(int((state / name).read_text()))
+    return stat is not None and stat.state not in "ZX"
+
+
+def wait_until(condition, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def test_a_driver_ignoring_sigterm_is_killed_and_its_container_after(
+    tmp_path: Path, dockerd: Path
+) -> None:
+    docker = fake_docker(tmp_path / "d")
+    name = "ra-openmvs-job-1-densifypointcloud_1-abc123"
+    work = tmp_path / "work"
+    work.mkdir()
+    cli = subprocess.Popen(
+        [
+            str(docker),
+            "run",
+            "--rm",
+            "--init",
+            "--name",
+            name,
+            "-w",
+            str(work),
+            "image",
+            "DensifyPointCloud",
+            "-i",
+            "scene.mvs",
+            "-o",
+            "scene_dense.mvs",
+        ]
+    )
+    wait_until(lambda: (dockerd / name).exists())
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / CONTAINERS_FILE).write_text(name + "\n")
+    (run_dir / DRIVER_FILE).write_text(
+        DriverPlan(
+            job="job",
+            experiment=1,
+            steps=(),
+            docker=str(docker),
+            image="i",
+            cache_dir=str(tmp_path),
+        ).model_dump_json()
+    )
+    driver = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        ]
+    )
+    time.sleep(0.3)
+    stat = proc_stat(driver.pid)
+
+    exited = stop_driver(run_dir, driver.pid, stat.start_ticks, timeout=1.0)
+
+    assert not exited  # it ignored SIGTERM and needed SIGKILL
+    driver.wait(timeout=5)
+    assert driver.returncode == -signal.SIGKILL
+    assert not running(dockerd, name)
+    assert (dockerd / "killed.txt").read_text().split() == [name]
+    cli.wait(timeout=10)
+
+
+def _start_slow(job, library, images, make_runner, dockerd):
+    runner = make_runner()
+    experiment_id = queue(job, library, images, make_runner.policy)
+    runner.start(job, experiment_id, reason="test")
+    wait_until(lambda: runner.status(job, experiment_id).current_node == "DensifyPointCloud_1")
+
+    def densify_names() -> list[str]:
+        return [c["name"] for c in calls(dockerd) if "DensifyPointCloud" in c["argv"]]
+
+    wait_until(lambda: densify_names() and (dockerd / densify_names()[0]).exists())
+    (name,) = densify_names()
+    return runner, experiment_id, name
+
+
+def _kill_supervisor_and_driver(job: Job, experiment_id: int) -> None:
+    folder = run_dir(job, experiment_id)
+    supervisor = ProcessInfo.model_validate_json((folder / SUPERVISOR_FILE).read_text())
+    engine = EngineInfo.model_validate_json((folder / ENGINE_FILE).read_text())
+    for pid, ticks in ((supervisor.pid, supervisor.start_ticks), (engine.pid, engine.start_ticks)):
+        send_signal(pid, ticks, signal.SIGKILL)
+    wait_until(lambda: not run_is_live(job.paths.run_lock_file))
+
+
+def test_reattach_kills_an_orphaned_container_before_cleaning(
+    job, library, images, make_runner, dockerd
+) -> None:
+    runner, experiment_id, name = _start_slow(job, library, images, make_runner, dockerd)
+    densify = run_folders(run_dir(job, experiment_id))["DensifyPointCloud_1"]
+    _kill_supervisor_and_driver(job, experiment_id)
+    assert running(dockerd, name)
+
+    reattached = runner.reattach(job)
+
+    (progress,) = reattached.runs
+    assert progress.state == S.FAILED
+    assert not running(dockerd, name)
+    assert not densify.exists()
+    assert progress.result.warnings == ()
+
+
+def test_a_container_that_survives_its_kill_keeps_its_folder(
+    job, library, images, make_runner, dockerd, monkeypatch
+) -> None:
+    runner, experiment_id, name = _start_slow(job, library, images, make_runner, dockerd)
+    densify = run_folders(run_dir(job, experiment_id))["DensifyPointCloud_1"]
+    _kill_supervisor_and_driver(job, experiment_id)
+    monkeypatch.setenv("FAKE_DOCKER_KILL_FAILS", "1")
+
+    (progress,) = runner.reattach(job).runs
+
+    assert running(dockerd, name)
+    assert densify.exists()  # never deleted under a live container
+    assert any(name in w and "may still be running" in w for w in progress.result.warnings)
+    runner.reattach(job)
+    assert densify.exists()
+    other = queue(job, library, images, make_runner.policy, overrides={"RefineMesh.scales": 1})
+    with pytest.raises(RunnerError, match="may still be running"):
+        runner.start(job, other, reason="test")
+    monkeypatch.delenv("FAKE_DOCKER_KILL_FAILS")
+    assert kill_containers([name], docker=runner.docker) == []
+    runner.reattach(job)  # the next pass under the run lock cleans it
+    assert not densify.exists()
+
+
+# --- docker's answers -----------------------------------------------------------------------
+
+
+def test_docker_problems_are_told_apart(tmp_path: Path, monkeypatch, docker_state) -> None:
+    docker = str(fake_docker(tmp_path / "d"))
+    with pytest.raises(OpenMVSImageError, match="not installed"):
+        docker_image(str(tmp_path / "no-docker"), "image")
+    monkeypatch.setenv("FAKE_DOCKER_DAEMON_DOWN", "1")
+    with pytest.raises(OpenMVSImageError, match="Cannot connect to the Docker daemon"):
+        docker_image(docker, "image")
+    monkeypatch.delenv("FAKE_DOCKER_DAEMON_DOWN")
+    monkeypatch.setenv("FAKE_DOCKER_NO_IMAGE", "1")
+    assert docker_image(docker, "image") is None
+    monkeypatch.delenv("FAKE_DOCKER_NO_IMAGE")
+    facts = docker_image(docker, "image")
+    assert facts.id == "sha256:fake"
+    assert facts.labels["org.reconstruct-anything.openmvs"] == CATALOGUE.build.label
+
+
+def test_another_image_id_of_the_same_build_is_a_warning(
+    job, library, images, make_runner, monkeypatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_IMAGE_ID", "sha256:" + "1" * 64)
+    runner = make_runner()
+    experiment_id = queue(job, library, images, make_runner.policy)
+    runner.start(job, experiment_id, reason="test")
+    assert runner.wait(job, experiment_id, timeout=60).state == S.SUCCEEDED
+    driver = json.loads((run_dir(job, experiment_id) / DRIVER_FILE).read_text())
+    assert "not the sha256:" in driver["warnings"][0]
+    assert "warning: image" in (run_dir(job, experiment_id) / "compute.log").read_text()
+    monkeypatch.setenv("FAKE_DOCKER_IMAGE_ID", CATALOGUE.build.image_id)
+    assert check_image(CATALOGUE, CATALOGUE.build.image, docker=runner.docker) == ()
+
+
+# --- the driver in-process ------------------------------------------------------------------
+
+
+@pytest.fixture
+def keep_signals():
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    yield
+    for s, handler in saved.items():
+        signal.signal(s, handler)
+
+
+def test_an_unexpected_driver_error_marks_the_node_error(tmp_path: Path, keep_signals) -> None:
+    cache = tmp_path / "cache"
+    export = cache / "OpenMVSExport" / "a"
+    export.mkdir(parents=True)
+    (export / "images").mkdir()
+    (export / "scene.mvs").write_text("x")
+    densify = cache / "DensifyPointCloud" / "b"
+    plan = DriverPlan(
+        job="job",
+        experiment=1,
+        steps=(step("DensifyPointCloud", densify, export),),
+        image="i",
+        cache_dir=str(cache),
+    )
+
+    def broken_popen(*args, **kwargs):
+        raise RuntimeError("docker exploded")
+
+    run = tmp_path / "run"
+    run.mkdir()
+    assert Driver(run, plan, popen=broken_popen).run() == 1
+
+    status = json.loads((densify / "status").read_text())
+    assert status["status"] == "ERROR"
+    assert "RuntimeError: docker exploded" in (densify / "log").read_text()
+
+
+class FakeCli:
+    def __init__(self) -> None:
+        self.terminated = False
+
+    def poll(self):
+        return 0 if self.terminated else None
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def test_a_cancel_before_the_container_exists_stops_the_cli(tmp_path: Path, docker_state) -> None:
+    plan = DriverPlan(
+        job="job",
+        experiment=1,
+        steps=(),
+        image="i",
+        cache_dir=str(tmp_path),
+        docker=str(fake_docker(tmp_path / "d")),
+    )
+    driver = Driver(tmp_path, plan)
+    driver.container = "ra-openmvs-job-1-x-not-created-yet"
+    driver.process = FakeCli()
+
+    driver._stop_child()
+
+    assert driver.process.terminated

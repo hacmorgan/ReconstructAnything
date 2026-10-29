@@ -111,7 +111,9 @@ ledger of experiments, recorded approvals, and the final **Report**.
   used for caching and for detecting repeated attempts.
 - **Dense Engine** — S3/S4 run on Meshroom (default) or OpenMVS, both from Meshroom's SfM and
   undistorted images. OpenMVS options come from its own catalogue, read from the pinned build. The
-  fused dense cloud from Meshroom's depth maps is an output of either path (added 2026-10-29).
+  fused dense cloud from Meshroom's depth maps is an output of Meshroom dense runs only (the
+  OpenMVS path makes no Meshroom depth maps); it compares with either engine's results on the
+  same solve (added 2026-10-29).
 
 ### 3.4 Experimentation
 

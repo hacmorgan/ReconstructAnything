@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -7,12 +8,13 @@ from lineage import library, make_job
 from reconstruct_anything.capture.curation import load_working_copies, working_copy_path
 from reconstruct_anything.engine.pipeline_config import Override, configure_pipeline
 from reconstruct_anything.engine.stages import Stage
+from reconstruct_anything.evaluation.dense_cloud import FusedOutput, fused_artefact
 from reconstruct_anything.evaluation.engine_comparison import (
     ENGINE_COMPARISONS,
     compare_engines,
     record_engine_comparison,
 )
-from reconstruct_anything.evaluation.evidence import EvidenceError
+from reconstruct_anything.evaluation.evidence import EvidenceError, collect_evidence
 from reconstruct_anything.experiments import (
     Bound,
     CostEstimate,
@@ -134,6 +136,13 @@ def test_engines_on_one_solve_compare_time_and_quality(job: Job, tmp_path: Path)
         metrics={"mesh_components": 3.0, "dense_points": 6000.0},
     )
 
+    cloud = job.paths.experiments_dir / str(meshroom) / "evaluation" / "fused_dense_cloud-x.ply"
+    cloud.parent.mkdir(parents=True)
+    cloud.write_bytes(b"ply")
+    cloud.with_suffix(".json").write_text(json.dumps({"points": 12345, "voxel": 0.003}))
+    fused = fused_artefact(job, FusedOutput(cloud, 12345, 0.003, 3, reused=False))
+    collect_evidence(job, meshroom, metrics=None, artefacts=[fused], reason="fused cloud")
+
     comparison = record_engine_comparison(job, meshroom, openmvs, reason="pick per object")
 
     a, b = comparison.runs
@@ -146,6 +155,9 @@ def test_engines_on_one_solve_compare_time_and_quality(job: Job, tmp_path: Path)
         ("dense_points", 9000.0, 6000.0),
     }
     assert comparison.notes == ()
+    assert (a.fused_points, a.fused_voxel) == (12345, 0.003)
+    assert a.artefacts == ("fused_dense_cloud:meshroom",)
+    assert b.fused_points is None
     assert ENGINE_COMPARISONS.load(job, comparison.version) == comparison
     assert job.ledger.entries()[-1].action == "evidence.engines-compared"
 

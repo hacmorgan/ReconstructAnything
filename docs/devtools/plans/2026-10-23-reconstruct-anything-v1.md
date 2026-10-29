@@ -697,15 +697,17 @@ agent can choose (or compare) engines per object.
   coloured PLY)
 - Modify: `engine/stages.py`, `pipeline_config.py`, `fingerprint.py`, `cost_model.py`,
   `evaluation/outputs.py` (dense-engine choice, OpenMVS outputs, frames)
-- Test: `tests/engine/test_openmvs_export.py`, `tests/engine/test_openmvs_runner.py`,
-  `tests/evaluation/test_dense_cloud.py`
+- Test: `tests/engine/test_openmvs_export.py`, `tests/engine/test_openmvs_config.py`,
+  `tests/experiments/test_openmvs_runner.py` (beside the runner fakes),
+  `tests/evaluation/test_dense_cloud.py`, `tests/evaluation/test_engine_comparison.py`; engine
+  test `tests/integration/test_openmvs_sample.py`
 
 **Steps**: spike → TDD per module (failing test → implement → verify) → engine test on enzo →
 commit
 
-**Verify**: `uv run pytest tests/engine/test_openmvs_export.py tests/engine/test_openmvs_runner.py
-tests/evaluation/test_dense_cloud.py -x`; on enzo, `RA_ENGINE_TESTS=1` engine test on the mini6
-sample
+**Verify**: `uv run pytest tests/engine/test_openmvs_export.py tests/engine/test_openmvs_config.py
+tests/experiments/test_openmvs_runner.py tests/evaluation/test_dense_cloud.py -x`; on enzo,
+`RA_ENGINE_TESTS=1 uv run pytest tests/integration/test_openmvs_sample.py` on the mini6 sample
 
 **Acceptance Criteria**:
 - [ ] A Pipeline Configuration chooses the dense engine (`meshroom` default, `openmvs`); OpenMVS
