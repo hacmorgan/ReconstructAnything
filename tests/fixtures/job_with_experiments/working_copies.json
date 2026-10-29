@@ -1,0 +1,34 @@
+{
+  "copies": {
+    "IMG_0.jpg": {
+      "image": "IMG_0.jpg",
+      "source_sha256": "a9866c9da6ea96f4ee2836d1e15409e85c3488b49aaac6edb6ed5615c82a9123",
+      "working_sha256": "a9866c9da6ea96f4ee2836d1e15409e85c3488b49aaac6edb6ed5615c82a9123",
+      "method": "copy",
+      "bytes_removed": 0,
+      "size_bytes": 645,
+      "mtime_ns": 1793239159297867589,
+      "note": null
+    },
+    "IMG_1.jpg": {
+      "image": "IMG_1.jpg",
+      "source_sha256": "b6766bfb56b67589faf43105feed3b790aae383f75c68f847d3ff8a6efc602cd",
+      "working_sha256": "b6766bfb56b67589faf43105feed3b790aae383f75c68f847d3ff8a6efc602cd",
+      "method": "copy",
+      "bytes_removed": 0,
+      "size_bytes": 644,
+      "mtime_ns": 1793239159297971354,
+      "note": null
+    },
+    "IMG_2.jpg": {
+      "image": "IMG_2.jpg",
+      "source_sha256": "6ade0486470483289ddb955b28dafe131af8a858108d41bf54b1e82cc8869ceb",
+      "working_sha256": "6ade0486470483289ddb955b28dafe131af8a858108d41bf54b1e82cc8869ceb",
+      "method": "copy",
+      "bytes_removed": 0,
+      "size_bytes": 644,
+      "mtime_ns": 1793239159298038469,
+      "note": null
+    }
+  }
+}

@@ -46,6 +46,7 @@ from ..experiments.experiment import (
     list_experiments,
 )
 from ..job import Actor, DocumentStore, Job
+from ..storage.retention import retention
 from .metrics import ExperimentMetrics, MetricDeltas, metric_deltas
 from .object_frame import OBJECT_FRAMES, SfmIdentity
 from .outputs import RunOutputs
@@ -456,10 +457,22 @@ def load_evidence(job: Job, version: int) -> Evidence:
 
 
 def check_references(job: Job, evidence: Evidence) -> tuple[str, ...]:
-    """What the bundle references that is missing or changed since it was recorded."""
+    """What the bundle references that is missing or changed since it was recorded.
+
+    A file that is missing because pruning or archiving deleted its folder is reported as such
+    (with how to get it back), not as lost.
+    """
     refs: list[tuple[str, FileRef]] = [(a.key, a) for a in evidence.artefacts]
     refs += [(s.item, s.image) for s in evidence.sampled()]
-    return tuple(f"{label}: {p}" for label, ref in refs if (p := ref.problem(job)) is not None)
+    state = retention(job)
+    problems = []
+    for label, ref in refs:
+        problem = ref.problem(job)
+        if problem is None:
+            continue
+        note = None if ref.resolve(job).exists() else state.removed_note(ref.path)
+        problems.append(f"{label}: {ref.path} was {note}" if note else f"{label}: {problem}")
+    return tuple(problems)
 
 
 # --- recording ------------------------------------------------------------------------------

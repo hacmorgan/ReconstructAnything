@@ -158,6 +158,17 @@ class JobPaths:
         return self.root / "evidence"
 
     @property
+    def trash_dir(self) -> Path:
+        """Folders being deleted are renamed here first, so no half-deleted folder is ever left
+        at a path the engine reads. Outside `cache_dir`, whose every subfolder is a node type."""
+        return self.root / ".trash"
+
+    @property
+    def archives_dir(self) -> Path:
+        """Each archive's manifest, kept with the job as well as beside the archive."""
+        return self.root / "archives"
+
+    @property
     def experiment_records_dir(self) -> Path:
         # Not under experiments_dir: a record store sweeps its folder's temp files, and a run
         # in flight may own temp files under experiments/<id>/.
@@ -261,6 +272,23 @@ class Job:
         record = JobRecord.model_validate_json(text)
         if record.id != job_id:
             raise ValueError(f"{paths.job_file} holds job {record.id!r}, not {job_id!r}")
+        return cls._opened(record, paths, clock)
+
+    @classmethod
+    def open_dir(cls, root: Path, clock: Clock = utc_now) -> Self:
+        """Open the job in directory `root`, whatever the directory is called.
+
+        For a job directory given by path (the command line, a copied fixture); `open` is the
+        way to reopen a job under its jobs root.
+        """
+        paths = JobPaths(root.resolve())
+        record = JobRecord.model_validate_json(paths.job_file.read_text(encoding="utf-8"))
+        if not _JOB_ID.fullmatch(record.id):
+            raise ValueError(f"{paths.job_file} holds no valid job id: {record.id!r}")
+        return cls._opened(record, paths, clock)
+
+    @classmethod
+    def _opened(cls, record: JobRecord, paths: JobPaths, clock: Clock) -> Self:
         job = cls(record, paths, clock)
         entries = job.ledger.entries()
         if len(entries) < record.ledger_seq:

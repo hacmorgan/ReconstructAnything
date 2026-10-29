@@ -1,0 +1,73 @@
+import shutil
+from pathlib import Path
+
+import pytest
+from pruning_job import COMMITTED
+
+from reconstruct_anything.cli import main
+from reconstruct_anything.job import Job
+from reconstruct_anything.storage.retention import retention
+
+
+@pytest.fixture
+def job_dir(tmp_path: Path) -> Path:
+    # A copy: the committed fixture must stay as it is.
+    return Path(shutil.copytree(COMMITTED, tmp_path / "job_with_experiments"))
+
+
+def _files(root: Path) -> list[Path]:
+    return sorted(root.rglob("*"))
+
+
+def test_the_dry_run_lists_items_and_sizes_and_deletes_nothing(
+    job_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = _files(job_dir)
+
+    assert main(["prune", "--dry-run", "--job", str(job_dir)]) == 0
+
+    out = capsys.readouterr().out
+    assert "experiments to prune to evidence-only: 3" in out
+    assert "cache folders to delete: 2 (16.4 KB)" in out
+    assert "cache/DepthMap/" in out and "(for 2, 4)" in out
+    assert "nothing deleted" in out
+    assert _files(job_dir) == before
+    assert main(["prune", "--job", str(job_dir)]) == 0  # a dry run by default
+    assert _files(job_dir) == before
+
+
+def test_apply_prunes_and_ledgers_as_the_user(
+    job_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["prune", "--apply", "--job", str(job_dir), "--reason", "disk is full"]) == 0
+    assert "freed 16.4 KB" in capsys.readouterr().out
+    job = Job.open_dir(job_dir)
+    assert retention(job).pruned == (3,)
+    entry = job.ledger.entries()[-1]
+    assert (entry.actor, entry.reason, entry.details["auto"]) == ("user", "disk is full", False)
+
+
+def test_pin_unpin_and_refusals_exit_non_zero(
+    job_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["pin", "--job", str(job_dir), "2", "--reason", "keep"]) == 0
+    assert main(["prune", "--job", str(job_dir), "--experiment", "2"]) == 2
+    assert "pinned" in capsys.readouterr().err
+    assert main(["unpin", "--job", str(job_dir), "2", "--reason", "done"]) == 0
+    assert main(["archive", "--job", str(job_dir), "--reason", "cold"]) == 2
+    assert "has not ended" in capsys.readouterr().err
+
+
+def test_a_job_is_found_by_id_under_the_configured_hot_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hot = tmp_path / "hot"
+    job_id = Job.open_dir(COMMITTED).id
+    shutil.copytree(COMMITTED, hot / "jobs" / job_id)
+    config = tmp_path / "config.toml"
+    config.write_text(f'[storage]\nhot_root = "{hot}"\nfree_space_floor = 0\n')
+
+    assert main(["--config", str(config), "usage", "--job", job_id]) == 0
+    assert f"job {job_id}:" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="no job"):
+        main(["--config", str(config), "usage", "--job", "nothing-here"])

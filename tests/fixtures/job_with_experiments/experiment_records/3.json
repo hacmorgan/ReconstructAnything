@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "id": 3,
+  "created_at": "2026-10-01T09:00:16Z",
+  "parent": 1,
+  "hypothesis": {
+    "change": "S2 {'DepthMap.downscale': 8}",
+    "expectation": "works"
+  },
+  "configuration": {
+    "engine_version": "2025.1.0",
+    "stage": "S2",
+    "recipes": [],
+    "requires": [],
+    "selection": null,
+    "images": [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_0.jpg",
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_1.jpg",
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_2.jpg"
+    ],
+    "mask_set": null,
+    "object_frame": null,
+    "settings": [
+      {
+        "path": "DepthMap.downscale",
+        "value": 8,
+        "source": "override",
+        "reason": "Testing.",
+        "recipes": [],
+        "superseded": [
+          "stage: 4"
+        ]
+      },
+      {
+        "path": "Meshing.maxPoints",
+        "value": 1000000,
+        "source": "stage",
+        "reason": "S2 (preview) runs no finer than 1000000.",
+        "recipes": [],
+        "superseded": []
+      }
+    ],
+    "deferred": [],
+    "deferred_requirements": [],
+    "node_fingerprints": [
+      [
+        "CameraInit_1",
+        "fcffe4e5bc3d039c40c817aa34e6c9c49195534d5636196b4d80b44473e20a7b"
+      ],
+      [
+        "FeatureExtraction_1",
+        "325a6d22ee28f42f0a341f96facc9d2fd6a560ba31af456fed08bbd1b202c970"
+      ],
+      [
+        "ImageMatching_1",
+        "1387fe8486bec3113531eeba722e6a78102cd5ce7c72fe48d6a94065b3482cd9"
+      ],
+      [
+        "FeatureMatching_1",
+        "3440abf196a778399bc0255bd8ecfc83cfa5430a0892bc4fd87c0aaf948d1152"
+      ],
+      [
+        "StructureFromMotion_1",
+        "b95f165ac6e5ca99f957c22271429e371c67cbbf85d021280486a91af2459573"
+      ],
+      [
+        "ConvertSfMFormat_1",
+        "ea25d8e8299c2f0b67a199e1e8586995c1d0918bb6191883a4a41ad490d59322"
+      ],
+      [
+        "ConvertSfMFormat_2",
+        "f90c6f51b594af5e562b7b97b37c5c76fdeb9dbff731335c86924974e566ce94"
+      ],
+      [
+        "PrepareDenseScene_1",
+        "df846da23e49c3198b091432d665e5b3435dfd43a8029b416d11010a8c63ffde"
+      ],
+      [
+        "DepthMap_1",
+        "a8c5b67e2f28c76bc197b321aa919fc787f994305b3015989141292f169b9650"
+      ],
+      [
+        "DepthMapFilter_1",
+        "cfd8a61dbc57154824f3a99aea388eb0928da52d9d8459f6bd800a6d3e89462a"
+      ],
+      [
+        "Meshing_1",
+        "86b503b6eda75ac0034bd00642a7824ce31876b1a96b49b3fd34056bea64624a"
+      ],
+      [
+        "MeshFiltering_1",
+        "9e5a41ea544d013f6f1e740d375d0f6ef57df6f18a4955e30f3b41a629cd52a8"
+      ]
+    ],
+    "fingerprint": "a2847254f306fcdcbf383750d4e96297f3c6018ee624b74be847f6ec107d1c3f",
+    "fingerprint_scheme": 1
+  },
+  "image_sha256": [
+    [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_0.jpg",
+      "a9866c9da6ea96f4ee2836d1e15409e85c3488b49aaac6edb6ed5615c82a9123"
+    ],
+    [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_1.jpg",
+      "b6766bfb56b67589faf43105feed3b790aae383f75c68f847d3ff8a6efc602cd"
+    ],
+    [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_2.jpg",
+      "6ade0486470483289ddb955b28dafe131af8a858108d41bf54b1e82cc8869ceb"
+    ]
+  ],
+  "estimate": null
+}

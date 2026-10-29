@@ -266,12 +266,13 @@
     {
       "id": 26,
       "subject": "Task 26: Pruning and archiving",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal**: retention classes, safe pruning with reference counting, auto-prune at Job end, archive\nto the NTFS disk, and a CLI.\n\n**Files**:\n- Create: `src/reconstruct_anything/storage/prune.py`, `storage/archive.py`, `src/reconstruct_anything/cli.py`\n- Modify: `pyproject.toml` (console script `reconstruct-anything`)\n- Test: `tests/storage/test_prune.py`, `tests/storage/test_archive.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/storage -x && uv run reconstruct-anything prune --dry-run --job tests/fixtures/job_with_experiments`\n\n**Acceptance Criteria**:\n- [ ] Ending a Job prunes failed and superseded experiments to evidence-only; best and pinned are kept (spec test 12)\n- [ ] No cache entry used by a kept, queued or running experiment is deleted\n- [ ] Pruned experiments are marked pruned and re-run from their record\n- [ ] Dry run lists items and sizes; deletion outside auto-prune happens only on request\n- [ ] Archiving is deferred when the archive root is unavailable\n\n**Dependencies**: Tasks 9, 16",
       "blockedBy": [
         9,
         16
-      ]
+      ],
+      "notes": "storage/retention.py (ledger-folded: job.ended{best,outcome}, experiment.pinned/unpinned, storage.pruned/archived/archive-deferred/restored; Retention.class_of kept/evidence-only/active; rerun_from_record re-proposes the record's configuration, refused if working copies changed; start needs rerun_reason) + storage/prune.py + storage/archive.py + cli.py (console script reconstruct-anything: usage/prune/pin/unpin/archive/restore; prune dry run by default, --apply deletes). Ref counting over cache/<type>/<uid>: an experiment's folders come from experiments/<id>/run.json (RunPlan.nodes, made relative to its cache_dir); a folder is deleted only when every experiment using it is pruned or being pruned; queued experiments need resolve_queued (service prepare) or the prune is refused; a protecting experiment with an unreadable plan refuses all deletion. Selection: failed+cancelled runs; after job end also superseded (all other runs but best/pinned). end_job refuses with runs in flight, ledgers the end, auto-prunes (refusal reported in EndedJob, finished by a later prune). Prune holds job lock + run lock throughout; refused while an experiment is RUNNING, the run lock is held (live/orphan), or the GPU lock is held exclusively (segmenter); the dry run probes the same locks without creating files. Write-ahead: ledger then rename into <job>/.trash then rmtree; next prune finishes leftovers. Records, run dirs, evidence, images and mask sets are never pruned. evidence.check_references reports deleted artefacts as 'was pruned/archived ...' via Retention.removed_note. Archive: ended job only; kept experiments' hot folders -> one uncompressed PAX tar <archive_root>/<job>/outputs-<ts>.tar (NTFS-friendly) + manifest (size+sha256 per file) beside it and in <job>/archives/ (sha in ledger); written as .partial, read back and verified, renamed, ledgered, then hot copy deleted. Deferred (ledgered, nothing written) when archive_status is unavailable (real ismount check) or archive disk too full. restore_job verifies each member into a staging dir then moves folders back (existing ones left). Job.open_dir opens a job by directory (CLI, fixture); JobPaths.trash_dir/archives_dir. Fixture: tests/fixtures/pruning_job.py (uids = node fingerprints) regenerates tests/fixtures/job_with_experiments. Follow-ups: wire resolve_queued to ExperimentService.prepare and expose usage/prune/pin as MCP tools (Task 27); end_job from the report flow (Task 29); refuse starts after job end; auto-archive cold jobs (age policy) and retry deferred archives; OpenMVS outputs (Task 32) must write a run plan-like reference list for their cache folders so pruning counts them."
     },
     {
       "id": 27,
@@ -376,5 +377,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-10-29T12:41:24.322296+11:00"
+  "lastUpdated": "2026-10-29T13:04:54.167016+11:00"
 }

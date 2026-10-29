@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 from lineage import cube, make_job, metrics, propose, sample
+from pruning_job import build_scenario
 from pydantic import ValidationError
 from splat import SplatRenderer
 from synthetic_scene import SyntheticScene, synthetic_scene
@@ -44,6 +45,7 @@ from reconstruct_anything.evaluation.reprojection import (
 )
 from reconstruct_anything.evaluation.views import ViewFrame, ViewSheet, render_view_sheet
 from reconstruct_anything.job import Job
+from reconstruct_anything.storage.prune import prune, run_plan_folders
 
 
 @pytest.fixture(scope="module")
@@ -264,6 +266,24 @@ def test_artefacts_are_referenced_by_path_and_digest_per_engine_and_target(
         Evidence.model_validate(
             evidence.model_dump() | {"artefacts": [a.model_dump() for a in (*found, found[0])]}
         )
+
+
+def test_artefacts_deleted_by_pruning_are_reported_as_pruned(tmp_path: Path) -> None:
+    job = build_scenario(tmp_path)
+    (own,) = (
+        f
+        for f in run_plan_folders(job, 3) - run_plan_folders(job, 2)
+        if f.startswith("cache/DepthMapFilter/")
+    )
+    artefact = Artefact.of(job, "dense_cloud", job.paths.root / own / "output.bin")
+    evidence = collect_evidence(job, 3, metrics=None, artefacts=(artefact,), reason="numbers")
+    assert check_references(job, evidence) == ()
+
+    prune(job, experiments=[3], reason="free space")
+
+    (problem,) = check_references(job, evidence)
+    assert problem.startswith(f"dense_cloud:meshroom: {own}/output.bin was pruned")
+    assert "re-run" in problem
 
 
 def test_a_sheet_must_name_the_object_frame_it_was_framed_on(job: Job, frame: ObjectFrame) -> None:

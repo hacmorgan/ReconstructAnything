@@ -99,6 +99,15 @@ def test_open_unknown_job_fails(jobs_root: Path) -> None:
         Job.open(jobs_root, "20260101-000000-nope")
 
 
+def test_a_job_opens_from_its_directory_under_any_name(job: Job, tmp_path: Path) -> None:
+    copy = Path(shutil.copytree(job.paths.root, tmp_path / "elsewhere" / "a-copy"))
+    opened = Job.open_dir(copy)
+    assert opened.record == job.record and opened.paths.root == copy.resolve()
+    (copy / "job.json").write_text(job.record.model_copy(update={"id": "bad"}).model_dump_json())
+    with pytest.raises(ValueError, match="no valid job id"):
+        Job.open_dir(copy)
+
+
 def test_record_usage_updates_budget_and_ledger(job: Job) -> None:
     job.record_usage(iterations=2, wall_clock=timedelta(minutes=30), tokens=1000, images=40)
     job.record_usage(iterations=1)

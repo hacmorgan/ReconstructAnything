@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "id": 5,
+  "created_at": "2026-10-01T09:00:28Z",
+  "parent": null,
+  "hypothesis": {
+    "change": "S1 {'FeatureExtraction.maxNbFeatures': 5000}",
+    "expectation": "works"
+  },
+  "configuration": {
+    "engine_version": "2025.1.0",
+    "stage": "S1",
+    "recipes": [],
+    "requires": [],
+    "selection": null,
+    "images": [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_0.jpg",
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_1.jpg",
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_2.jpg"
+    ],
+    "mask_set": null,
+    "object_frame": null,
+    "settings": [
+      {
+        "path": "FeatureExtraction.maxNbFeatures",
+        "value": 5000,
+        "source": "override",
+        "reason": "Testing.",
+        "recipes": [],
+        "superseded": []
+      }
+    ],
+    "deferred": [],
+    "deferred_requirements": [],
+    "node_fingerprints": [
+      [
+        "CameraInit_1",
+        "fcffe4e5bc3d039c40c817aa34e6c9c49195534d5636196b4d80b44473e20a7b"
+      ],
+      [
+        "FeatureExtraction_1",
+        "46de2994473fe7a912f2e1261c2ee67c595d4d5bd804733f69a3f83ea96d821f"
+      ],
+      [
+        "ImageMatching_1",
+        "6144ea3a15ea9a21b7c37b0fd1ae3e2953903f42a9a0e23626e1734076968461"
+      ],
+      [
+        "FeatureMatching_1",
+        "8f5ab6bc9e2b2a49a1451b136df36be4047f4dfc4c18a4500e42342c9ae8e968"
+      ],
+      [
+        "StructureFromMotion_1",
+        "20b2e0d67f2c792f2c020af3bc4caa5e377ec498abba68aa94d0ba98ca138d3d"
+      ],
+      [
+        "ConvertSfMFormat_1",
+        "935f39e4b7daebf9d31476004f945cea401a81f94e000316953e0d01bce5bc28"
+      ],
+      [
+        "ConvertSfMFormat_2",
+        "490895f9ac3c901058a49a4500ff274576f1c92e367d681abe989c7d868a5140"
+      ]
+    ],
+    "fingerprint": "20fe1032a2592d40225221d2b0c966c796e444a2295f8c24a113b5b4b1722f0c",
+    "fingerprint_scheme": 1
+  },
+  "image_sha256": [
+    [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_0.jpg",
+      "a9866c9da6ea96f4ee2836d1e15409e85c3488b49aaac6edb6ed5615c82a9123"
+    ],
+    [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_1.jpg",
+      "b6766bfb56b67589faf43105feed3b790aae383f75c68f847d3ff8a6efc602cd"
+    ],
+    [
+      "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/images/IMG_2.jpg",
+      "6ade0486470483289ddb955b28dafe131af8a858108d41bf54b1e82cc8869ceb"
+    ]
+  ],
+  "estimate": null
+}

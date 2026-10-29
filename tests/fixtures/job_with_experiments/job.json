@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "id": "20261001-090001-pruning",
+  "created_at": "2026-10-01T09:00:01Z",
+  "prompt": "Reconstruct the object",
+  "data_path": "/tmp/tmpjrpoj7x6/capture",
+  "goals": [],
+  "budget": {
+    "limits": {
+      "max_iterations": null,
+      "max_wall_clock": null,
+      "max_gpu_hours": null,
+      "token_budget": null,
+      "image_budget": null
+    },
+    "usage": {
+      "iterations": 5,
+      "wall_clock": 300.0,
+      "gpu_hours": 0.05,
+      "tokens": 0,
+      "images": 0
+    }
+  },
+  "ask_threshold_hours": null,
+  "plateau_length": 3,
+  "approvals": [],
+  "ledger_seq": 29
+}

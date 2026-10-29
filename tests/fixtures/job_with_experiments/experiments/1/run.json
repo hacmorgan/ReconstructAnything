@@ -1,0 +1,55 @@
+{
+  "experiment": 1,
+  "stage": "S1",
+  "command": [
+    "meshroom_compute",
+    "engine.mg"
+  ],
+  "cache_dir": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache",
+  "nodes": [
+    {
+      "name": "CameraInit_1",
+      "node_type": "CameraInit",
+      "folder": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache/CameraInit/fcffe4e5bc3d039c40c817aa"
+    },
+    {
+      "name": "FeatureExtraction_1",
+      "node_type": "FeatureExtraction",
+      "folder": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache/FeatureExtraction/325a6d22ee28f42f0a341f96"
+    },
+    {
+      "name": "ImageMatching_1",
+      "node_type": "ImageMatching",
+      "folder": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache/ImageMatching/1387fe8486bec3113531eeba"
+    },
+    {
+      "name": "FeatureMatching_1",
+      "node_type": "FeatureMatching",
+      "folder": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache/FeatureMatching/3440abf196a778399bc0255b"
+    },
+    {
+      "name": "StructureFromMotion_1",
+      "node_type": "StructureFromMotion",
+      "folder": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache/StructureFromMotion/b95f165ac6e5ca99f957c222"
+    },
+    {
+      "name": "ConvertSfMFormat_1",
+      "node_type": "ConvertSfMFormat",
+      "folder": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache/ConvertSfMFormat/ea25d8e8299c2f0b67a199e1"
+    },
+    {
+      "name": "ConvertSfMFormat_2",
+      "node_type": "ConvertSfMFormat",
+      "folder": "/tmp/tmpjrpoj7x6/jobs/20261001-090001-pruning/cache/ConvertSfMFormat/f90c6f51b594af5e562b7b97"
+    }
+  ],
+  "to_execute": [],
+  "cached_starts": [],
+  "hot_root": "/tmp/tmpjrpoj7x6/jobs",
+  "floor_bytes": 0,
+  "poll_seconds": 1.0,
+  "env": [],
+  "free_space_probe": null,
+  "gpu_used_before_bytes": null,
+  "gpu_free_before_bytes": null
+}

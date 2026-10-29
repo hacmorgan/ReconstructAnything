@@ -13,6 +13,9 @@ dependencies = [
     "trimesh>=5",
 ]
 
+[project.scripts]
+reconstruct-anything = "reconstruct_anything.cli:main"
+
 [project.optional-dependencies]
 # Mask refinement (capture/segmenter.py). Torch 2.5.1 is the build Meshroom 2025.1.0 bundles,
 # whose CUDA 12.1 wheels still carry sm_52 kernels for enzo's GTX 980.
