@@ -39,6 +39,9 @@ import numpy as np
 
 from ..alicevision import PointCloud, SfmData, SfmIntrinsic, SfmPose, read_sfm_json
 from ..engine.openmvs.export import ExportError, linear_to_srgb8, read_exr_channels
+from .._files import write_atomic
+from ..engine.stages import NODES
+from ..experiments.node_status import SUCCESS, node_status
 from ..job import Job
 from .evidence import Artefact
 from .outputs import OutputFormatError, run_folders
@@ -111,6 +114,7 @@ class FusedCloud:
     views: int
     voxel: float
     min_views: int
+    view_ids: tuple[str, ...] = ()
 
     def cloud(self) -> PointCloud:
         return PointCloud(self.points, self.colors)
@@ -226,6 +230,7 @@ def fuse_depth_maps(
         views=len(views),
         voxel=voxel,
         min_views=min_views,
+        view_ids=tuple(v.view_id for v in views),
     )
 
 
@@ -285,46 +290,59 @@ def fused_cloud_path(
 def fuse_run(
     run_dir: Path, *, voxel: float | None = None, min_views: int = DEFAULT_MIN_VIEWS
 ) -> FusedOutput:
-    """The fused cloud of the run in `run_dir`, made once; FusionError if it has no depth maps.
+    """The fused cloud of the run in `run_dir`, made once; FusionError if it cannot be made.
 
-    The node folders are the run's own (its plan), so a write-once cache folder's identity is
-    the cloud's identity.
+    The node folders are the run's own (its plan) and must be SUCCESS: a cancelled or failed
+    DepthMapFilter leaves a partial set of maps, and a cloud of those must never be kept. A cloud
+    is reused only while the views that have depth maps are the ones it was fused from.
     """
     folders = run_folders(run_dir)
-    missing = [n for n in (DEPTH_NODE, IMAGES_NODE, SFM_NODE) if n not in folders]
-    if missing:
+    problems = []
+    for node in (DEPTH_NODE, IMAGES_NODE, SFM_NODE):
+        if node not in folders:
+            problems.append(f"no {node}")
+            continue
+        state = node_status(node, NODES[node].type, folders[node]).state
+        if state != SUCCESS:
+            problems.append(f"{node} is {state}")
+    if problems:
         raise FusionError(
-            f"the run in {run_dir} has no {', '.join(missing)}; fusing needs a Meshroom dense run"
+            f"cannot fuse the run in {run_dir}: {'; '.join(problems)} (fusing needs a finished "
+            "Meshroom dense run)"
         )
+    try:
+        sfm = read_sfm_json(folders[SFM_NODE] / "sfm.json")
+    except OutputFormatError as err:
+        raise FusionError(str(err)) from None
+    present = tuple(v.view_id for v in _depth_views(sfm, folders[DEPTH_NODE]))
     path = fused_cloud_path(run_dir, folders, voxel, min_views)
     meta = path.with_suffix(".json")
     if path.is_file() and meta.is_file():
         try:
             known = json.loads(meta.read_text())
-            return FusedOutput(
-                path, int(known["points"]), float(known["voxel"]), min_views, reused=True
-            )
+            if tuple(known["view_ids"]) == present:
+                return FusedOutput(
+                    path, int(known["points"]), float(known["voxel"]), min_views, reused=True
+                )
         except (OSError, ValueError, KeyError, TypeError):
             pass  # remade below
-    try:
-        sfm = read_sfm_json(folders[SFM_NODE] / "sfm.json")
-    except OutputFormatError as err:
-        raise FusionError(str(err)) from None
     fused = fuse_depth_maps(
         sfm, folders[DEPTH_NODE], folders[IMAGES_NODE], voxel=voxel, min_views=min_views
     )
     write_ply(path, fused.points, fused.colors)
-    meta.write_text(
+    write_atomic(
+        meta,
         json.dumps(
             {
                 "points": len(fused.points),
                 "samples": fused.samples,
                 "views": fused.views,
+                "view_ids": list(fused.view_ids),
                 "voxel": fused.voxel,
                 "min_views": min_views,
                 "scheme": FUSION_SCHEME,
             }
-        )
+        ).encode(),
     )
     return FusedOutput(path, len(fused.points), fused.voxel, min_views, reused=False)
 

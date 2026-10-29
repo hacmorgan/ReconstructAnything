@@ -84,6 +84,9 @@ def depth_maps(solve: Solve, folder: Path, images: Path | None = None) -> Plane:
 
 
 def test_depth_is_the_distance_along_the_pixel_ray(solve: Solve, tmp_path: Path) -> None:
+    """Self-consistency only: the synthetic maps are written with the convention being read.
+    That AliceVision's DepthMapFilter stores ray distance was checked on the redux run, where it
+    put a view's points a median 5 mm from the sparse points against 58 mm read as camera z."""
     plane = depth_maps(solve, tmp_path / "depth")
     sfm = read_sfm_json(solve.sfm_json)
     view = sfm.registered[0]
@@ -138,7 +141,8 @@ def test_no_depth_maps_is_an_error(solve: Solve, tmp_path: Path) -> None:
         fuse_depth_maps(read_sfm_json(solve.sfm_json), tmp_path / "empty", tmp_path / "empty")
 
 
-def test_a_run_is_fused_once(solve: Solve, tmp_path: Path) -> None:
+def fused_run(solve: Solve, tmp_path: Path, depth_state: str = "SUCCESS") -> tuple[Path, dict]:
+    """A run dir whose plan names finished DepthMapFilter, PrepareDenseScene and convert folders."""
     cache = tmp_path / "cache"
     folders = {
         "DepthMapFilter_1": cache / "DepthMapFilter" / "a",
@@ -148,6 +152,9 @@ def test_a_run_is_fused_once(solve: Solve, tmp_path: Path) -> None:
     depth_maps(solve, folders["DepthMapFilter_1"], folders["PrepareDenseScene_1"])
     folders["ConvertSfMFormat_1"].mkdir(parents=True)
     (folders["ConvertSfMFormat_1"] / "sfm.json").write_bytes(solve.sfm_json.read_bytes())
+    for name, folder in folders.items():
+        state = depth_state if name == "DepthMapFilter_1" else "SUCCESS"
+        (folder / "status").write_text(json.dumps({"status": state}))
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     write_model(
@@ -168,6 +175,11 @@ def test_a_run_is_fused_once(solve: Solve, tmp_path: Path) -> None:
             poll_seconds=1.0,
         ),
     )
+    return run_dir, folders
+
+
+def test_a_run_is_fused_once(solve: Solve, tmp_path: Path) -> None:
+    run_dir, _ = fused_run(solve, tmp_path)
 
     first = fuse_run(run_dir)
     second = fuse_run(run_dir)
@@ -175,8 +187,31 @@ def test_a_run_is_fused_once(solve: Solve, tmp_path: Path) -> None:
     assert not first.reused and second.reused
     assert second.path == first.path and second.voxel == first.voxel
     assert len(read_ply_points(first.path).points) == first.points
-    assert json.loads(first.path.with_suffix(".json").read_text())["min_views"] == 3
+    meta = json.loads(first.path.with_suffix(".json").read_text())
+    assert meta["min_views"] == 3
+    assert meta["view_ids"] == [v.view_id for v in read_sfm_json(solve.sfm_json).registered]
     assert fuse_run(run_dir, min_views=4).path != first.path
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "ERROR", "STOPPED"])
+def test_unfinished_depth_maps_are_never_fused(solve: Solve, tmp_path: Path, state: str) -> None:
+    run_dir, _ = fused_run(solve, tmp_path, depth_state=state)
+    with pytest.raises(FusionError, match=f"DepthMapFilter_1 is {state}"):
+        fuse_run(run_dir)
+    assert not (run_dir / "evaluation").exists()
+
+
+def test_a_cloud_of_other_views_is_not_reused(solve: Solve, tmp_path: Path) -> None:
+    run_dir, folders = fused_run(solve, tmp_path)
+    first = fuse_run(run_dir)
+    view = read_sfm_json(solve.sfm_json).registered[0].view_id
+    (folders["DepthMapFilter_1"] / f"{view}{DEPTH_SUFFIX}").unlink()
+
+    again = fuse_run(run_dir)
+
+    assert not again.reused and again.path == first.path
+    meta = json.loads(again.path.with_suffix(".json").read_text())
+    assert view not in meta["view_ids"]
 
 
 def test_the_fused_cloud_is_an_evidence_artefact(tmp_path: Path) -> None:
