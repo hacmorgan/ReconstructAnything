@@ -70,7 +70,9 @@ Evidence = Annotated[
 class ApprovalAnswer(BaseModel):
     """The dialog's form: flat primitives only, as elicitation requires."""
 
-    approve: bool = Field(title="Approve", description="Tick to approve; leave it to decline.")
+    approve: bool = Field(
+        default=False, title="Approve", description="Tick to approve; leave it to decline."
+    )
     comment: str = Field(default="", title="Comment", description="Anything to tell the agent.")
 
 
@@ -92,20 +94,22 @@ def supports_elicitation(ctx: Context) -> bool:
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
 
 
-def _hours(usage: BudgetUsage) -> str:
-    return f"{usage.gpu_hours:.2f} GPU-h, {usage.wall_clock.total_seconds() / 3600:.2f} h"
-
-
 def _limits(job: Job, projected: BudgetUsage) -> str:
     limits = job.record.budget.limits
-    parts = [f"{projected.iterations} of {limits.max_iterations or 'unlimited'} iterations"]
-    parts.append(f"{projected.gpu_hours:.2f} of {limits.max_gpu_hours or 'unlimited'} GPU-hours")
     clock = limits.max_wall_clock
     hours = projected.wall_clock.total_seconds() / 3600
-    parts.append(
-        f"{hours:.2f} of {clock.total_seconds() / 3600 if clock else 'unlimited'} wall-clock hours"
+    return ", ".join(
+        [
+            f"{projected.iterations} of {_limit(limits.max_iterations)} iterations",
+            f"{projected.gpu_hours:.2f} of {_limit(limits.max_gpu_hours)} GPU-hours",
+            f"{hours:.2f} of {_limit(None if clock is None else clock.total_seconds() / 3600)} "
+            "wall-clock hours",
+        ]
     )
-    return ", ".join(parts)
+
+
+def _limit(value: float | None) -> str:
+    return "unlimited" if value is None else f"{value:g}"
 
 
 def _experiment_question(
@@ -219,13 +223,16 @@ def register(server: MCPServer, services: Services) -> None:
             assert asked.estimate is not None
             requested = request_approval(job, asked.experiment, asked.estimate, reason=reason)
             assert requested.request is not None
-            if not unsupported and requested.request.projected != asked.projected:
+            changed = requested.request.projected != asked.projected
+            # Only an approval is tied to what was shown; any other answer blocks the run, so
+            # it is recorded against the new request, which withdraws the experiment.
+            if not unsupported and changed and _outcome(answer)[0] == "approved":
                 return {
                     "experiment": asked.experiment,
                     "state": requested.state,
                     "recorded": "the request only, not the answer",
                     "why": "the job's usage or the estimate changed while the user was "
-                    "answering, so the answer is not for what will now be approved; call "
+                    "answering, so the approval is not for what would now be started; call "
                     "request_approval again",
                 }
         if unsupported:

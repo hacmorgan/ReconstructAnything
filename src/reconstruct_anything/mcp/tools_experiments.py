@@ -6,9 +6,11 @@ timeout. The server never retries a run, and never starts one on its own.
 
 from __future__ import annotations
 
+import time
 from typing import Annotated, Any
 
-from mcp.server.mcpserver import MCPServer
+import anyio.from_thread
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
@@ -22,17 +24,28 @@ from ..experiments import (
 )
 from ..experiments.experiment import IN_FLIGHT
 from ..experiments.service import Proposal, configured_stages
-from ..job import Job
-from ..storage.retention import rerun_from_record
+from ..job import Job, StaleJobError
+from ..storage.retention import refuse_if_ended, rerun_from_record
+from .approvals import supports_elicitation
 from .services import Services, tool_errors
 from .tools_engine import proposal_summary
 from .tools_job import READ_ONLY, JobId, Reason, progress_summary
 
 MAX_WAIT_SECONDS = 600.0
+WAIT_SLICE_SECONDS = 5.0
 DEFAULT_WAIT_SECONDS = 300.0
 
 ExperimentId = Annotated[int, Field(ge=1, description="The experiment's id.")]
 OptionalReason = Annotated[str | None, Field(min_length=1)]
+
+
+def stop_if_cancelled() -> None:
+    """Raise the cancellation if the client cancelled this call; a sync tool runs in a worker
+    thread the SDK cannot interrupt, so a long wait checks between slices."""
+    try:
+        anyio.from_thread.check_cancelled()
+    except RuntimeError:
+        pass  # not in a worker thread: called directly, nothing to cancel
 
 
 def _hours(seconds: float) -> float:
@@ -167,6 +180,7 @@ def register(server: MCPServer, services: Services) -> None:
         job_id: JobId,
         experiment: ExperimentId,
         reason: Reason,
+        ctx: Context,
         override_reason: Annotated[
             OptionalReason,
             Field(
@@ -196,10 +210,14 @@ def register(server: MCPServer, services: Services) -> None:
         job = services.job(job_id)
         current = get_experiment(job, experiment)
         if current.state == ExperimentState.AWAITING_APPROVAL and not answered(job, current):
+            how = (
+                "ask again with request_approval, which shows the user a dialog"
+                if supports_elicitation(ctx)
+                else "relay the question and record the reply with record_relayed_approval"
+            )
             raise ToolError(
                 f"experiment {experiment} awaits the user's answer to its approval request; "
-                "relay the question and record the answer with record_relayed_approval (or ask "
-                "again with request_approval) before starting it"
+                f"{how} before starting it"
             )
         started = experiments.start(
             job,
@@ -242,8 +260,21 @@ def register(server: MCPServer, services: Services) -> None:
         """Wait until the run ends or the timeout passes, whichever is first, and report its
         progress: nodes done, the current node, a log excerpt, and on its end the result or
         the classified failure with suggested remedies. A run that ended is recorded."""
-        job = services.job(job_id)
-        progress = experiments.wait(job, experiment, timeout_seconds)
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            stop_if_cancelled()
+            # Reopened each slice: another tool's write meanwhile would leave a held handle
+            # stale, and the run's end could not be recorded through it.
+            job = services.job(job_id)
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                progress = experiments.wait(job, experiment, min(WAIT_SLICE_SECONDS, remaining))
+            except StaleJobError:
+                if remaining > 0:
+                    continue
+                progress = experiments.status(services.job(job_id), experiment)
+            if progress.finished or deadline <= time.monotonic():
+                break
         return {
             **progress_summary(progress),
             "finished": progress.finished,
@@ -300,7 +331,11 @@ def register(server: MCPServer, services: Services) -> None:
         reproducibility). Starting it is a repeat, so start_experiment needs a rerun_reason.
         Refused if the job's working copies are no longer the images it was recorded with."""
         job = services.job(job_id)
-        record = rerun_from_record(job, experiment, reason=reason)
+        # The service refuses to start anything once the job has ended, so a re-run proposed
+        # then could never run.
+        refuse_if_ended(job, f"re-run experiment {experiment}")
+        estimated = experiments.estimate(job, get_experiment(job, experiment).record.configuration)
+        record = rerun_from_record(job, experiment, reason=reason, estimate=estimated.estimate)
         configuration = record.configuration
         if record.parent is None:
             changed = configured_stages(configuration)
@@ -310,7 +345,7 @@ def register(server: MCPServer, services: Services) -> None:
             )
         proposal = Proposal(
             record=record,
-            estimate=experiments.estimate(job, configuration),
+            estimate=estimated,
             invalidated_stages=changed,
         )
         summary = proposal_summary(services.job(job_id, read_only=True), proposal, None)

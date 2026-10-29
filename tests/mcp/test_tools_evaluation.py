@@ -1,13 +1,18 @@
+import os
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 from mcp_client import McpClient, images_of, parsed, text_of
 from runs import FakeRunner
+from splat import SplatRenderer
 
 from reconstruct_anything.evaluation.dense_cloud import FusedOutput, FusionError, write_ply
 from reconstruct_anything.evaluation.evidence import latest_evidence
 from reconstruct_anything.experiments import ExperimentState, get_experiment
+from reconstruct_anything.experiments._procs import try_gpu_lock, try_run_lock
 from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, build_server, tools_evaluation
 
@@ -397,8 +402,6 @@ def test_goals_are_set_checked_and_judged_with_citations(
 def test_without_a_renderer_images_are_refused_but_numbers_still_come(
     services: Services, job_id: str, no_fusion
 ) -> None:
-    from dataclasses import replace
-
     client = McpClient(build_server(replace(services, renderer=None)))
     sparse = _ran(client, job_id)
 
@@ -411,3 +414,88 @@ def test_without_a_renderer_images_are_refused_but_numbers_still_come(
     assert get_experiment(Job.open(services.jobs_root, job_id), sparse).state == (
         ExperimentState.SUCCEEDED
     )
+
+
+def test_rendering_waits_for_a_live_run_unless_the_risk_is_accepted(
+    services: Services, client: McpClient, job_id: str, jobs_root: Path, no_fusion
+) -> None:
+    sparse = _ran(client, job_id)
+    held = try_run_lock(_job(jobs_root, job_id).paths.run_lock_file)
+    assert held is not None
+    try:
+        text = client.error("get_evidence", job_id=job_id, experiment=sparse, reason="r", tier=2)
+        assert f"an engine run is live (job {job_id})" in text
+        assert "gpu_while_running=true" in text
+        refused = client.error("propose_object_frame", job_id=job_id, experiment=sparse, reason="r")
+        assert "an engine run is live" in refused
+
+        risked = client.call(
+            "get_evidence",
+            job_id=job_id,
+            experiment=sparse,
+            reason="r",
+            tier=2,
+            gpu_while_running=True,
+        )
+        assert len(images_of(risked)) == 1
+        assert parsed(text_of(risked))["rendered_on"].startswith("gpu (beside the live run")
+
+        software = McpClient(
+            build_server(replace(services, software_renderer=lambda: nullcontext(SplatRenderer())))
+        )
+        drawn = software.call(
+            "render_view", job_id=job_id, experiment=sparse, geometry="points", reason="r"
+        )
+        assert not drawn.is_error, text_of(drawn)
+        assert parsed(text_of(drawn))["rendered_on"].startswith("software")
+    finally:
+        os.close(held)
+
+
+def test_rendering_is_refused_while_a_segmenter_holds_the_gpu(
+    client: McpClient, job_id: str, jobs_root: Path, no_fusion
+) -> None:
+    sparse = _ran(client, job_id)
+    held = try_gpu_lock(_job(jobs_root, job_id).paths.gpu_lock_file, exclusive=True)
+    assert held is not None
+    try:
+        text = client.error("get_evidence", job_id=job_id, experiment=sparse, reason="r", tier=2)
+    finally:
+        os.close(held)
+
+    assert "a segmenter holds the GPU" in text
+    shown = client.call("get_evidence", job_id=job_id, experiment=sparse, reason="r", tier=2)
+    assert parsed(text_of(shown))["rendered_on"] == "gpu"
+
+
+def test_a_missing_fused_cloud_is_made_when_fusion_becomes_possible(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch, fake_scene
+) -> None:
+    def broken(run_dir: Path, **_):
+        raise FusionError("DepthMapFilter_1 is ERROR (test)")
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", broken)
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    first = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r")
+    again = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r")
+    assert again["evidence"] == first["evidence"]
+    assert again["notes"] == ["no fused dense cloud: DepthMapFilter_1 is ERROR (test)"]
+
+    def fuse(run_dir: Path, **_) -> FusedOutput:
+        path = run_dir / "evaluation" / "fused_dense_cloud-test.ply"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        points = fake_scene.points[:200]
+        write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
+        return FusedOutput(path, len(points), 0.01, 3, reused=path.exists())
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+    rendered = client.call(
+        "render_view", job_id=job_id, experiment=preview, views=["top"], reason="r"
+    )
+
+    notes = parsed(text_of(rendered))["evidence_notes"]
+    assert notes[0].startswith(f"collected experiment {preview}'s evidence")
+    assert "fused the run's depth maps into a dense cloud" in notes
+    evidence = latest_evidence(_job(jobs_root, job_id), preview)
+    assert "fused_dense_cloud:meshroom" in {a.key for a in evidence.artefacts}

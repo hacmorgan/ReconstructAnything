@@ -7,6 +7,7 @@ from runs import FakeRunner
 from reconstruct_anything.experiments import ExperimentState, get_experiment
 from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, build_server
+from reconstruct_anything.storage.prune import end_job
 
 HYPOTHESIS = {"change": "baseline", "expectation": "every camera registers"}
 
@@ -64,7 +65,7 @@ def test_start_returns_at_once_and_wait_reports_the_end(
     )
     assert waited["state"] == "succeeded" and waited["finished"] is True
     assert "get_evidence" in waited["next"]
-    assert fake.waits == [5]
+    assert len(fake.waits) == 1 and fake.waits[0] == pytest.approx(5, abs=0.5)
 
 
 def test_wait_has_a_bounded_timeout(client: McpClient, job_id: str) -> None:
@@ -159,6 +160,20 @@ def test_rerun_from_record_proposes_the_same_configuration_again(
     assert new.record.fingerprint == get_experiment(job, first).record.fingerprint
     assert new.record.hypothesis.change.startswith(f"re-run of experiment {first}")
     assert job.ledger.entries()[-1].reason == "its outputs were pruned"
+    # The re-run is estimated afresh: every node of the original is cached now.
+    assert new.record.estimate != get_experiment(job, first).record.estimate
+    assert new.record.estimate.time_seconds.upper == 0
+
+
+def test_no_rerun_after_the_job_ended(client: McpClient, job_id: str, jobs_root: Path) -> None:
+    first = _propose(client, job_id)
+    client.ok("start_experiment", job_id=job_id, experiment=first, reason="r")
+    client.ok("wait_for_experiment", job_id=job_id, experiment=first)
+    end_job(_job(jobs_root, job_id), best=first, outcome="satisfied", reason="done")
+
+    text = client.error("rerun_from_record", job_id=job_id, experiment=first, reason="r")
+
+    assert "ended" in text and "cannot re-run experiment" in text
 
 
 def test_cancel_stops_a_run_and_a_proposal_is_withdrawn_instead(
@@ -221,3 +236,17 @@ def test_tools_work_in_both_protocol_generations(services: Services, job_id: str
     listed = legacy.ok("list_experiments", job_id=job_id)
 
     assert listed == {"job": job_id, "lineage": []}
+
+
+def test_a_write_by_another_tool_during_a_wait_does_not_lose_the_runs_end(
+    client: McpClient, job_id: str, jobs_root: Path, fake: FakeRunner
+) -> None:
+    experiment = _propose(client, job_id)
+    client.ok("start_experiment", job_id=job_id, experiment=experiment, reason="r")
+    fake.interrupted.add(experiment)
+
+    waited = client.ok("wait_for_experiment", job_id=job_id, experiment=experiment)
+
+    assert waited["state"] == "succeeded"
+    assert len(fake.waits) == 2
+    assert get_experiment(_job(jobs_root, job_id), experiment).state == ExperimentState.SUCCEEDED

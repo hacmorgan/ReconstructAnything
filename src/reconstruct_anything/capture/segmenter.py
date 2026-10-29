@@ -120,7 +120,7 @@ class DeviceGrant(BaseModel):
     free_vram_bytes: NonNegativeInt | None = None
 
 
-def _live_engine_jobs(jobs_root: Path) -> list[str]:
+def live_engine_jobs(jobs_root: Path) -> list[str]:
     """Jobs under the root whose run lock a live engine run holds."""
     return sorted(
         d.name
@@ -164,7 +164,7 @@ def segmenter_device(
     with _exclusive_gpu(job) as held:
         problem = None
         free = None
-        live = _live_engine_jobs(job.paths.root.parent) if held else []
+        live = live_engine_jobs(job.paths.root.parent) if held else []
         if not held:
             problem = "an engine run is being started: the segmenter never shares the GPU"
         elif live:

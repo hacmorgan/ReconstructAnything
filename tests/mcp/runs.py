@@ -63,6 +63,8 @@ class FakeRunner:
         # Experiment id -> "succeeded" (default), "failed", or "running" (never ends).
         self.outcomes: dict[int, str] = {}
         self.waits: list[float] = []
+        # Experiments whose next wait sees another tool write to the job first.
+        self.interrupted: set[int] = set()
 
     def folders(self, job: Job, experiment_id: int) -> dict[str, Path]:
         import tempfile
@@ -131,6 +133,9 @@ class FakeRunner:
 
     def wait(self, job: Job, experiment_id: int, timeout: float) -> RunProgress:
         self.waits.append(timeout)
+        if experiment_id in self.interrupted:
+            self.interrupted.discard(experiment_id)
+            Job.open(job.paths.root.parent, job.id).log_event("agent", "note", "meanwhile")
         experiment = get_experiment(job, experiment_id)
         outcome = self.outcomes.get(experiment_id, "succeeded")
         if experiment.state != ExperimentState.RUNNING or outcome == "running":

@@ -590,3 +590,21 @@ def test_unreadable_references_are_reported_not_raised(
 
     (problem,) = check_references(job, evidence)
     assert "unreadable" in problem and "Permission denied" in problem
+
+
+def test_hashes_are_reused_until_the_file_changes(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "mesh.obj"
+    path.write_bytes(b"v 0 0 0\n")
+    hashed: list[Path] = []
+    real = evidence_module._hash_file
+
+    def counting(p: Path) -> str:
+        hashed.append(p)
+        return real(p)
+
+    monkeypatch.setattr(evidence_module, "_hash_file", counting)
+    first = evidence_module._sha256(path)
+    assert evidence_module._sha256(path) == first and len(hashed) == 1
+
+    path.write_bytes(b"v 1 1 1\nv 2 2 2\n")
+    assert evidence_module._sha256(path) != first and len(hashed) == 2

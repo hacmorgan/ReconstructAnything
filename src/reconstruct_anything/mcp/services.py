@@ -70,6 +70,9 @@ class Services:
     segmenter: SegmenterFactory | None = None
     # None when the server cannot render (no images from evaluation tools).
     renderer: RendererFactory | None = None
+    # Draws without the GPU (llvmpipe, a CPU stand-in), used while an engine run is live; None
+    # when the server has none.
+    software_renderer: RendererFactory | None = None
 
     @property
     def jobs_root(self) -> Path:

@@ -78,6 +78,7 @@ def test_an_approval_in_the_dialog_lets_the_run_start(
     (shown,) = user.shown
     assert f"Start experiment {experiment}" in shown and "exceeds the job's gpu_hours" in shown
     assert "the sparse run is over the GPU budget" in shown
+    assert "of 0 GPU-hours" in shown and "unlimited" not in shown.split("GPU-hours")[0]
     assert set(user.schemas[0]["properties"]) == {"approve", "comment"}
     job = _job(jobs_root, job_id)
     entry = job.ledger.entries()[-1]
@@ -139,6 +140,10 @@ def test_without_elicitation_the_agent_relays_the_question_and_the_reply(
     assert asked["state"] == "awaiting-approval"
     pending = client.error("start_experiment", job_id=job_id, experiment=experiment, reason="r")
     assert "awaits the user's answer" in pending and "record_relayed_approval" in pending
+    eliciting = _client(services, User()).error(
+        "start_experiment", job_id=job_id, experiment=experiment, reason="r"
+    )
+    assert "request_approval" in eliciting and "record_relayed_approval" not in eliciting
 
     blank = client.error(
         "record_relayed_approval",
@@ -183,6 +188,16 @@ def test_a_relayed_answer_is_refused_when_the_client_can_show_the_dialog(
     )
 
     assert "supports elicitation" in text and "request_approval" in text
+    _client(services, None).ok("request_approval", job_id=job_id, experiment=experiment, reason="r")
+    awaiting = client.error(
+        "record_relayed_approval",
+        job_id=job_id,
+        experiment=experiment,
+        decision="approved",
+        user_answer="yes",
+        reason="r",
+    )
+    assert "supports elicitation" in awaiting
     assert _job(jobs_root, job_id).record.approvals == ()
 
 
@@ -312,3 +327,52 @@ def test_the_dialog_and_its_question_are_not_tool_arguments(client: McpClient) -
         properties = set(tools[name].input_schema["properties"])
         assert {"job_id", "reason", "experiment", "question", "evidence"} <= properties
         assert not properties & {"asked", "answer", "ctx"}, name
+
+
+def test_a_decline_given_while_the_job_changed_still_blocks_the_run(
+    services: Services, client: McpClient, one_iteration, jobs_root: Path
+) -> None:
+    job_id, experiment = one_iteration
+    user = User(action="decline", before=_queue_another(jobs_root, job_id, client))
+
+    answer = _client(services, user, "legacy").ok(
+        "request_approval", job_id=job_id, experiment=experiment, reason="r"
+    )
+
+    assert answer["decision"] == "declined" and answer["state"] == "withdrawn"
+    job = _job(jobs_root, job_id)
+    assert get_experiment(job, experiment).state == ExperimentState.WITHDRAWN
+    (approval,) = job.record.approvals
+    assert approval.projected == get_experiment(job, experiment).request.projected
+
+
+def test_an_approval_for_one_experiment_does_not_start_another(
+    services: Services, client: McpClient, over_budget, jobs_root: Path
+) -> None:
+    job_id, approved = over_budget
+    other = client.ok(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S1",
+        overrides=[{"path": "FeatureExtraction.maxNbFeatures", "value": 5000, "reason": "r"}],
+        reason="r",
+        **HYPOTHESIS,
+    )["experiment"]
+    _client(services, User()).ok("request_approval", job_id=job_id, experiment=approved, reason="r")
+
+    text = client.error("start_experiment", job_id=job_id, experiment=other, reason="r")
+
+    assert "[budget]" in text
+    assert get_experiment(_job(jobs_root, job_id), other).state == ExperimentState.PROPOSED
+
+
+def test_an_untouched_form_counts_as_a_decline(
+    services: Services, over_budget, jobs_root: Path
+) -> None:
+    job_id, experiment = over_budget
+
+    answer = _client(services, User(content={})).ok(
+        "request_approval", job_id=job_id, experiment=experiment, reason="r"
+    )
+
+    assert answer["decision"] == "declined" and answer["state"] == "withdrawn"

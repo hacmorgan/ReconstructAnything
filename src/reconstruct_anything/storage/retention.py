@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, PositiveInt
 from ..engine.pipeline_config import PipelineConfiguration
 from ..experiments.experiment import (
     IN_FLIGHT,
+    CostEstimate,
     Experiment,
     ExperimentRecord,
     ExperimentState,
@@ -187,7 +188,12 @@ def unpin_experiment(job: Job, experiment_id: int, *, actor: Actor = "user", rea
 
 
 def rerun_from_record(
-    job: Job, experiment_id: int, *, actor: Actor = "agent", reason: str
+    job: Job,
+    experiment_id: int,
+    *,
+    actor: Actor = "agent",
+    reason: str,
+    estimate: CostEstimate | None = None,
 ) -> ExperimentRecord:
     """Propose a new experiment with the recorded configuration of `experiment_id`.
 
@@ -195,6 +201,8 @@ def rerun_from_record(
     fingerprint and engine cache folders, so running it remakes the outputs (any node still
     cached is reused). Starting it is a repeat, so the start needs a rerun reason (`rules.py`).
     Refused if the working copies are no longer the images the record was made with.
+    `estimate` is the re-run's own (its nodes may be cached now); without it the original's
+    is kept.
     """
     original = get_experiment(job, experiment_id)
     if original.state in IN_FLIGHT:
@@ -219,7 +227,7 @@ def rerun_from_record(
             expectation=record.hypothesis.expectation,
         ),
         parent=record.parent,
-        estimate=record.estimate,
+        estimate=record.estimate if estimate is None else estimate,
         actor=actor,
         reason=reason,
     )

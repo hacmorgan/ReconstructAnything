@@ -15,6 +15,7 @@ measured against changes, or on request.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from pydantic import Field
 
 from ..alicevision import Mesh, PointCloud, read_ply_points, read_sfm_json
 from ..capture.sampling import DEFAULT_MAX_SIDE
+from ..capture.segmenter import live_engine_jobs
 from ..evaluation.dense_cloud import DEPTH_NODE, FusionError, fuse_run, fused_artefact
 from ..evaluation.engine_comparison import record_engine_comparison
 from ..evaluation.evidence import (
@@ -79,6 +81,7 @@ from ..evaluation.views import (
     render_view_sheet,
 )
 from ..experiments import Evaluation, Experiment, ExperimentState, get_experiment
+from ..experiments._procs import try_gpu_lock
 from ..experiments.experiment import HypothesisHeld, record_evaluation
 from ..job import Job
 from ..render.cameras import cameras_from_sfm
@@ -96,6 +99,14 @@ FrameVersion = Annotated[
 Geometry = Literal["mesh", "points", "both"]
 PointsSource = Literal["auto", "fused", "dense", "sparse"]
 WORST_SHOWN = 3
+GpuWhileRunning = Annotated[
+    bool,
+    Field(
+        description="Render on the GPU even while an engine run is live (it can run the run out "
+        "of GPU memory); without it such a call is refused unless the server can render in "
+        "software."
+    ),
+]
 
 
 @dataclass(frozen=True)
@@ -307,6 +318,15 @@ def load_points(
     )
 
 
+def fusable(located: Located) -> bool:
+    """A Meshroom dense run that did not fail: its filtered depth maps can be fused."""
+    return (
+        located.outputs.engine == "meshroom"
+        and DEPTH_NODE in located.folders
+        and located.experiment.failure is None
+    )
+
+
 def load_mesh(located: Located) -> tuple[Mesh, str]:
     mesh = read_run_mesh(located.outputs)
     if mesh is None:
@@ -330,11 +350,44 @@ def register(server: MCPServer, services: Services) -> None:
     install = services.experiments.install
 
     @contextmanager
-    def renderer() -> Iterator[SceneRenderer]:
+    def renderer(job: Job, gpu_while_running: bool) -> Iterator[tuple[SceneRenderer, str]]:
+        """A renderer for one call, and where it draws.
+
+        While any engine run on this machine is live, rendering in software when the server
+        has a software renderer; otherwise refused unless the agent accepts the risk (a render
+        beside a running DepthMap can run it out of GPU memory on a small card). The GPU lock
+        is held shared while drawing on the GPU, so a segmenter never overlaps it.
+        """
         if services.renderer is None:
             raise ToolError("this server has no renderer, so it cannot draw images")
-        with services.renderer() as made:
-            yield made
+        live = live_engine_jobs(services.jobs_root)
+        if live and services.software_renderer is not None:
+            with services.software_renderer() as made:
+                yield made, f"software (an engine run is live: job {', '.join(live)})"
+            return
+        if live and not gpu_while_running:
+            raise ToolError(
+                f"an engine run is live (job {', '.join(live)}); rendering on the GPU beside it "
+                "can run the run out of GPU memory. Wait for it (wait_for_experiment), or call "
+                "again with gpu_while_running=true to accept that risk"
+            )
+        fd = try_gpu_lock(job.paths.gpu_lock_file, exclusive=False)
+        if fd is None:
+            raise ToolError(
+                "a segmenter holds the GPU (a mask set being refined); call again once the "
+                "mask set is made"
+            )
+        try:
+            with services.renderer() as made:
+                yield (
+                    made,
+                    "gpu"
+                    + (
+                        f" (beside the live run of job {', '.join(live)}, as asked)" if live else ""
+                    ),
+                )
+        finally:
+            os.close(fd)
 
     def collect(
         job: Job, located: Located, reason: str, *, fuse: bool
@@ -343,8 +396,7 @@ def register(server: MCPServer, services: Services) -> None:
         frame = frame_of(job, located, None)
         metrics = evaluate_experiment(job, located.id, region=frame, install=install)
         artefacts = list(artefacts_from_outputs(job, located.outputs))
-        meshroom_dense = located.outputs.engine == "meshroom" and DEPTH_NODE in located.folders
-        if fuse and meshroom_dense and located.experiment.failure is None:
+        if fuse and fusable(located):
             try:
                 artefacts.append(fused_artefact(job, fuse_run(located.run_dir)))
             except FusionError as err:
@@ -358,11 +410,15 @@ def register(server: MCPServer, services: Services) -> None:
             artefacts=artefacts,
             reason=reason,
         )
+        notes.insert(0, f"collected experiment {located.id}'s evidence (v{evidence.version})")
         return evidence, notes
 
     def current_evidence(
         job: Job, located: Located, reason: str, *, refresh: bool = False, fuse: bool = True
     ) -> tuple[Evidence, list[str]]:
+        """The experiment's bundle, collected first when there is none, it was measured
+        against another frame or solve, or it lacks the fused cloud a fusion can now make.
+        The notes say what was collected or why there is no fused cloud."""
         latest = latest_evidence(job, located.id)
         frame = frame_of(job, located, None)
         stale = latest is None or (
@@ -372,6 +428,13 @@ def register(server: MCPServer, services: Services) -> None:
         if refresh or stale:
             return collect(job, located, reason, fuse=fuse)
         assert latest is not None
+        if fuse and fusable(located) and _fused(latest) is None:
+            try:
+                fuse_run(located.run_dir)
+            except FusionError as err:
+                return latest, [f"no fused dense cloud: {err}"]
+            evidence, notes = collect(job, located, reason, fuse=True)
+            return evidence, [*notes, "fused the run's depth maps into a dense cloud"]
         return latest, []
 
     # --- object frames ---
@@ -386,6 +449,7 @@ def register(server: MCPServer, services: Services) -> None:
             FrameParams | None,
             Field(description="Derivation settings; default ones unless re-deriving."),
         ] = None,
+        gpu_while_running: GpuWhileRunning = False,
     ) -> list[Any]:
         """Derive an Object Frame (an oriented box around the object, with the floor and
         neighbouring objects) from an experiment's sparse reconstruction, record it and show
@@ -395,7 +459,7 @@ def register(server: MCPServer, services: Services) -> None:
         located = locate(job, experiment)
         sfm_json = located.sfm_json()
         sfm = read_sfm_json(sfm_json)
-        with renderer() as drawing:
+        with renderer(job, gpu_while_running) as (drawing, rendered_on):
             proposal = propose_object_frame(
                 job,
                 drawing,
@@ -406,7 +470,10 @@ def register(server: MCPServer, services: Services) -> None:
                 params=params,
                 reason=reason,
             )
-        return image_result(proposal.sheet, {"object_frame": frame_summary(job, proposal.frame)})
+        return image_result(
+            proposal.sheet,
+            {"object_frame": frame_summary(job, proposal.frame), "rendered_on": rendered_on},
+        )
 
     @server.tool(name="adjust_object_frame", structured_output=False)
     @tool_errors
@@ -431,6 +498,7 @@ def register(server: MCPServer, services: Services) -> None:
             ),
         ] = None,
         show: Annotated[bool, Field(description="Show the adjusted sheet (one image).")] = True,
+        gpu_while_running: GpuWhileRunning = False,
     ) -> list[Any] | dict[str, Any]:
         """Record a new frame version with the adjustments applied, in the object's own terms
         (faces as seen from the front), and show it."""
@@ -443,7 +511,7 @@ def register(server: MCPServer, services: Services) -> None:
         if not show:
             return details
         sfm = read_sfm_json(solve_sfm_json(job, frame, experiment))
-        with renderer() as drawing:
+        with renderer(job, gpu_while_running) as (drawing, rendered_on):
             sheet = object_frame_sheet(
                 job,
                 drawing,
@@ -451,7 +519,7 @@ def register(server: MCPServer, services: Services) -> None:
                 PointCloud(sfm.landmarks, sfm.landmark_colors),
                 reason=f"object frame {frame.version} after adjusting: {reason}",
             )
-        return image_result(sheet, details)
+        return image_result(sheet, {**details, "rendered_on": rendered_on})
 
     @server.tool(name="accept_object_frame", structured_output=False)
     @tool_errors
@@ -512,6 +580,7 @@ def register(server: MCPServer, services: Services) -> None:
             bool, Field(description="Tier 2: render the sheet again even if already shown.")
         ] = False,
         max_side: MaxSide = DEFAULT_MAX_SIDE,
+        gpu_while_running: GpuWhileRunning = False,
     ) -> list[Any] | dict[str, Any]:
         """An experiment's evidence, numbers first: stage metrics and their deltas from the
         parent, reprojection scores, artefacts (mesh, dense and fused clouds) and the failure,
@@ -542,7 +611,7 @@ def register(server: MCPServer, services: Services) -> None:
         if located.outputs.mesh is None or dense:
             points, key = load_points(job, located, evidence, "auto")
             sources.append(key)
-        with renderer() as drawing:
+        with renderer(job, gpu_while_running) as (drawing, rendered_on):
             sheet = render_view_sheet(
                 job,
                 drawing,
@@ -556,7 +625,8 @@ def register(server: MCPServer, services: Services) -> None:
         evidence = attach_views(
             job, experiment, sheet, frame_version=version, sources=sources, reason=reason
         )
-        return image_result(sheet.sample, {**evidence_summary(job, evidence, tier), "notes": notes})
+        summary = evidence_summary(job, evidence, tier)
+        return image_result(sheet.sample, {**summary, "notes": notes, "rendered_on": rendered_on})
 
     @server.tool(name="record_evaluation", structured_output=False)
     @tool_errors
@@ -612,6 +682,7 @@ def register(server: MCPServer, services: Services) -> None:
             ),
         ] = True,
         max_side: MaxSide = DEFAULT_MAX_SIDE,
+        gpu_while_running: GpuWhileRunning = False,
     ) -> list[Any] | dict[str, Any]:
         """Render the experiment's mesh from every solved camera and compare it with the
         photos: with a mask set, per-camera silhouette agreement and "present in photo,
@@ -624,8 +695,8 @@ def register(server: MCPServer, services: Services) -> None:
         role = "textured_mesh" if textured else "mesh"
         if mesh is None:
             raise ToolError(f"experiment {experiment} has no {role.replace('_', ' ')}")
-        current_evidence(job, located, reason)
-        with renderer() as drawing:
+        _, evidence_notes = current_evidence(job, located, reason)
+        with renderer(job, gpu_while_running) as (drawing, rendered_on):
             report = reproject(
                 job,
                 drawing,
@@ -647,6 +718,8 @@ def register(server: MCPServer, services: Services) -> None:
             "reprojection": evidence.reprojections[-1].id,
             **_scores(report),
             "picks": [{"view": p.view_id, "why": p.reason} for p in report.picks],
+            "rendered_on": rendered_on,
+            "evidence_notes": evidence_notes,
         }
         if report.sample is None:
             return details
@@ -678,6 +751,7 @@ def register(server: MCPServer, services: Services) -> None:
         ] = "auto",
         frame_version: FrameVersion = None,
         max_side: MaxSide = DEFAULT_MAX_SIDE,
+        gpu_while_running: GpuWhileRunning = False,
     ) -> list[Any]:
         """A targeted render (tier 3): chosen views of the mesh and/or a point cloud, framed
         on the object frame (or the job's fallback frame), as one image added to the
@@ -702,7 +776,7 @@ def register(server: MCPServer, services: Services) -> None:
                 "columns": min(DEFAULT_VIEW_SET.columns, len(chosen)),
             }
         )
-        evidence, _ = current_evidence(job, located, reason)
+        evidence, evidence_notes = current_evidence(job, located, reason)
         mesh = cloud = None
         sources = []
         if geometry in ("mesh", "both"):
@@ -711,7 +785,7 @@ def register(server: MCPServer, services: Services) -> None:
         if geometry in ("points", "both"):
             cloud, key = load_points(job, located, evidence, points)
             sources.append(key)
-        with renderer() as drawing:
+        with renderer(job, gpu_while_running) as (drawing, rendered_on):
             sheet = render_view_sheet(
                 job,
                 drawing,
@@ -742,6 +816,8 @@ def register(server: MCPServer, services: Services) -> None:
                 "sources": sources,
                 "frame": where,
                 "empty_views": [f"{t.kind}:{t.view}" for t in sheet.tiles if not t.coverage],
+                "rendered_on": rendered_on,
+                "evidence_notes": evidence_notes,
             },
         )
 

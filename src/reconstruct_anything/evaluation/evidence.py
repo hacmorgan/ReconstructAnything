@@ -72,7 +72,26 @@ class EvidenceError(ValueError):
 # --- references -----------------------------------------------------------------------------
 
 
+# Hashes by (path, device, inode, size, mtime): `check_references` runs on every read of a
+# bundle, and meshes and clouds run to hundreds of MB. A rewrite that kept all five (same size,
+# mtime restored) would go unnoticed.
+_HASHES: dict[tuple[str, int, int, int, int], str] = {}
+_HASHES_KEPT = 4096
+
+
 def _sha256(path: Path) -> str:
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    known = _HASHES.get(key)
+    if known is None:
+        known = _hash_file(path)
+        if len(_HASHES) >= _HASHES_KEPT:
+            _HASHES.clear()
+        _HASHES[key] = known
+    return known
+
+
+def _hash_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as f:
         while chunk := f.read(_HASH_CHUNK):
