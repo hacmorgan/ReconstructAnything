@@ -39,14 +39,13 @@ cameras. Missing regions are red, model outside the mask amber, agreement cyan.
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, model_validator
 
 from ..alicevision import Mesh, read_sfm_json
-from ..capture.masking import MASK_SETS, MaskSet, Target, read_mask, target_regions
 from ..capture.sampling import (
     DEFAULT_MAX_SIDE,
     DEFAULT_QUALITY,
@@ -63,8 +62,13 @@ from .object_frame import (
     FrameGeometry,
     ObjectFrameError,
     SfmIdentity,
+    Target,
     converge,
 )
+
+if TYPE_CHECKING:
+    # Imported where used: masking imports the object frame, whose package imports this.
+    from ..capture.masking import MaskSet
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
@@ -113,7 +117,7 @@ class MaskSetRef(BaseModel):
     targets: tuple[Target, ...]
 
     @classmethod
-    def of(cls, mask_set: MaskSet) -> Self:
+    def of(cls, mask_set: "MaskSet") -> Self:
         return cls(
             version=mask_set.version,
             name=mask_set.name,
@@ -240,6 +244,8 @@ def target_clips(
 ) -> TargetClips:
     """Clip boxes for the targets: their mask boxes, grown on the sides and top, cut at the floor
     band's top, and cut back from other objects they are apart from (module docstring)."""
+    from ..capture.masking import target_regions
+
     regions, _ = target_regions(frame, points, targets)
     axes = np.array(frame.axes)
     floor_top = float(np.array(frame.floor.point) @ axes[2]) + frame.floor.band
@@ -606,6 +612,8 @@ def reproject(
 
     record: MaskSet | None = None
     if mask_set is not None:
+        from ..capture.masking import MASK_SETS
+
         record = MASK_SETS.load(job, mask_set)
         if frame_version is not None and frame_version != record.frame_version:
             raise ReprojectionError(
@@ -672,7 +680,9 @@ def reproject(
     return report.model_copy(update={"sample": result})
 
 
-def _mask_reader(job: Job, mask_set: MaskSet) -> MaskReader:
+def _mask_reader(job: Job, mask_set: "MaskSet") -> MaskReader:
+    from ..capture.masking import read_mask
+
     known = {v.view_id for v in mask_set.views}
 
     def read(camera: Camera) -> np.ndarray | None:

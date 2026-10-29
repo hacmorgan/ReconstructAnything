@@ -34,7 +34,6 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt, model_validator
 
-from ..capture.masking import Target
 from ..capture.sampling import DEFAULT_MAX_SIDE, DEFAULT_QUALITY, SampleResult, deliver_sample
 from ..engine.stages import Stage
 from ..experiments.experiment import (
@@ -45,10 +44,10 @@ from ..experiments.experiment import (
     get_experiment,
     list_experiments,
 )
-from ..job import Actor, DocumentStore, Job
+from ..job import Actor, DocumentStore, Job, NotRecordedError
 from ..storage.retention import retention
 from .metrics import ExperimentMetrics, MetricDeltas, metric_deltas
-from .object_frame import OBJECT_FRAMES, SfmIdentity
+from .object_frame import OBJECT_FRAMES, SfmIdentity, Target
 from .outputs import RunOutputs
 from .reprojection import MaskSetRef, Reprojection
 from .views import FrameSource, RenderKind, ViewFrame, ViewSheet, ViewTile
@@ -409,7 +408,7 @@ def _by_id[R: RenderRecord | ReprojectionRecord](
         if record.id == item:
             return record
     known = ", ".join(r.id for r in records) or "none"
-    raise KeyError(
+    raise NotRecordedError(
         f"evidence {evidence.version} (experiment {evidence.experiment}) has no {kind} "
         f"{item!r}; it has: {known}"
     )
@@ -451,7 +450,7 @@ def get_evidence(job: Job, experiment: int, *, tier: Tier = 1) -> Evidence:
     """An experiment's bundle at `tier` (numbers only by default)."""
     evidence = latest_evidence(job, experiment)
     if evidence is None:
-        raise KeyError(f"experiment {experiment} has no evidence yet; collect it first")
+        raise NotRecordedError(f"experiment {experiment} has no evidence yet; collect it first")
     return evidence.at_tier(tier)
 
 

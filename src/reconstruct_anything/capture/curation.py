@@ -26,7 +26,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .._files import sweep_temp_files, write_atomic
-from ..job import NAME_PATTERN, DocumentStore, Job
+from ..job import NAME_PATTERN, Actor, DocumentStore, Job
 from .image_set import ImageFacts, ImageSet, jpeg_end
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
@@ -161,7 +161,9 @@ def verify_working_copies(job: Job, *, rehash: bool = False) -> tuple[str, ...]:
     return tuple(sorted(c.image for c in copies if working_copy_changed(job, c, rehash=rehash)))
 
 
-def prepare_working_copies(job: Job, image_set: ImageSet) -> WorkingCopies:
+def prepare_working_copies(
+    job: Job, image_set: ImageSet, *, actor: Actor = "server", reason: str = ""
+) -> WorkingCopies:
     """Make a working copy of every image in the set that lacks a sound one; idempotent.
 
     JPEGs with data after the primary image (motion-photo video, HDR gain map) keep only the
@@ -199,7 +201,7 @@ def prepare_working_copies(job: Job, image_set: ImageSet) -> WorkingCopies:
         if not made:
             return manifest
 
-        job.log_event("server", "working_copies.prepared", details=_summary(made.values()))
+        job.log_event(actor, "working_copies.prepared", reason, details=_summary(made.values()))
         updated = WorkingCopies(copies={**manifest.copies, **made})
         write_atomic(job.paths.working_copies_file, updated.model_dump_json(indent=2).encode())
         return updated

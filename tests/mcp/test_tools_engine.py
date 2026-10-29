@@ -1,9 +1,22 @@
 from pathlib import Path
 
+import pytest
 from mcp_client import McpClient
+from pruning_job import queue
+from synthetic_scene import synthetic_scene
 
+from reconstruct_anything.evaluation.object_frame import (
+    CameraRays,
+    ObjectFrame,
+    SfmIdentity,
+    accept_object_frame,
+    derive_object_frame,
+    record_object_frame,
+)
+from reconstruct_anything.evaluation.outputs import SFM_JSON_NODE
 from reconstruct_anything.experiments import ExperimentState, get_experiment
 from reconstruct_anything.job import Job
+from reconstruct_anything.mcp import Services
 
 HYPOTHESIS = {"change": "baseline", "expectation": "every camera registers"}
 
@@ -81,7 +94,7 @@ def test_propose_records_and_estimates_but_never_runs(
 
 
 def test_a_child_lists_the_stages_it_reruns_and_a_repeat_is_flagged(
-    client: McpClient, job_id: str
+    client: McpClient, job_id: str, jobs_root: Path
 ) -> None:
     client.ok("propose_experiment", job_id=job_id, stage="S1", reason="r", **HYPOTHESIS)
 
@@ -100,8 +113,13 @@ def test_a_child_lists_the_stages_it_reruns_and_a_repeat_is_flagged(
     assert child["parent"] == 1 and child["invalidated_stages"] == ["S2"]
     assert "DepthMapFilter.minNumOfConsistentCams" in child["changes"]
 
+    unrun = client.ok("propose_experiment", job_id=job_id, stage="S1", reason="r", **HYPOTHESIS)
+    assert unrun["notes"] == []  # experiment 1 never ran, so this is not yet a repeat
+
+    queue(Job.open(jobs_root, job_id), 1)
     again = client.ok("propose_experiment", job_id=job_id, stage="S1", reason="r", **HYPOTHESIS)
     assert any("same configuration as experiment(s) 1" in n for n in again["notes"])
+    assert str(unrun["experiment"]) not in " ".join(again["notes"])
 
 
 def test_an_invalid_configuration_is_refused_with_alternatives_and_nothing_recorded(
@@ -146,3 +164,116 @@ def test_an_estimate_beyond_the_hard_limits_says_an_approval_is_needed(
     notes = " ".join(proposed["notes"])
     assert "exceeds the remaining gpu_hours" in notes and "recorded approval" in notes
     assert "suggestion: the upper estimate" in notes
+
+
+def test_the_budget_note_counts_runs_already_queued(
+    client: McpClient, make_job, jobs_root: Path
+) -> None:
+    job_id = make_job(max_iterations=1)
+    first = client.ok("propose_experiment", job_id=job_id, stage="S1", reason="r", **HYPOTHESIS)
+    assert first["notes"] == []
+    queue(Job.open(jobs_root, job_id), 1)
+
+    second = client.ok(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S1",
+        overrides=[{"path": "FeatureExtraction.maxNbFeatures", "value": 5000, "reason": "r"}],
+        reason="r",
+        **HYPOTHESIS,
+    )
+
+    assert any("exceeds the remaining iterations" in n for n in second["notes"])
+
+
+# --- object frames and mask sets ------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def scene():
+    return synthetic_scene(cameras=6)
+
+
+def _frame(job: Job, scene, node: str, *, accept: bool) -> ObjectFrame:
+    frame = record_object_frame(
+        job,
+        derive_object_frame(scene.points, CameraRays.from_cameras(scene.cameras)),
+        sfm=SfmIdentity(node=node, sha256="0" * 64),
+        derived_from="experiment 1's sparse reconstruction",
+        actor="agent",
+        reason="test",
+    )
+    if accept:
+        accept_object_frame(job, frame.version, reason="test")
+    return frame
+
+
+def _sfm_node(services: Services, job: Job, experiment: int) -> str:
+    configuration = get_experiment(job, experiment).record.configuration
+    folder = services.experiments.node_folders(job, configuration)[SFM_JSON_NODE]
+    return f"{folder.parent.name}/{folder.name}"
+
+
+def test_an_object_frame_reaches_the_configuration_and_an_unaccepted_one_is_noted(
+    client: McpClient, services: Services, job_id: str, jobs_root: Path, scene
+) -> None:
+    client.ok("propose_experiment", job_id=job_id, stage="S1", reason="r", **HYPOTHESIS)
+    job = Job.open(jobs_root, job_id)
+    node = _sfm_node(services, job, 1)
+    accepted = _frame(job, scene, node, accept=True)
+    other = _frame(job, scene, node, accept=False)
+
+    bounded = client.ok(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S2",
+        parent=1,
+        object_frame=accepted.version,
+        reason="keep the floor out of the mesh",
+        **HYPOTHESIS,
+    )
+    noted = client.ok(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S2",
+        parent=1,
+        object_frame=other.version,
+        reason="r",
+        **HYPOTHESIS,
+    )
+
+    job = Job.open(jobs_root, job_id)
+    configuration = get_experiment(job, bounded["experiment"]).record.configuration
+    assert configuration.object_frame is not None
+    assert configuration.object_frame.frame == accepted.name
+    assert bounded["object_frame"] == accepted.name
+    assert not any("not the accepted frame" in n for n in bounded["notes"])
+    assert any(
+        f"object frame {other.version} is not the accepted frame (accepted: {accepted.version})"
+        in n
+        for n in noted["notes"]
+    )
+
+
+def test_an_object_frame_from_another_solve_is_refused(
+    client: McpClient, services: Services, job_id: str, jobs_root: Path, scene
+) -> None:
+    client.ok("propose_experiment", job_id=job_id, stage="S1", reason="r", **HYPOTHESIS)
+    job = Job.open(jobs_root, job_id)
+    frame = _frame(job, scene, f"{SFM_JSON_NODE.split('_')[0]}/{'d' * 24}", accept=True)
+    before = len(Job.open(jobs_root, job_id).ledger.entries())
+
+    text = client.error(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S2",
+        parent=1,
+        object_frame=frame.version,
+        reason="r",
+        **HYPOTHESIS,
+    )
+
+    assert "experiment 1's sparse reconstruction" in text
+    assert _sfm_node(services, job, 1) in text
+    assert "Derive a frame from this solve" in text and "parent's SfM" in text
+    assert len(Job.open(jobs_root, job_id).ledger.entries()) == before

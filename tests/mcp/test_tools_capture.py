@@ -19,8 +19,9 @@ from reconstruct_anything.evaluation.object_frame import (
     derive_object_frame,
     record_object_frame,
 )
+from reconstruct_anything.experiments import get_experiment
 from reconstruct_anything.job import Job
-from reconstruct_anything.mcp import Services, build_server
+from reconstruct_anything.mcp import Services, build_server, tools_capture
 
 SFM_NODE = "ConvertSfMFormat"
 
@@ -227,6 +228,43 @@ def test_create_mask_set_projects_the_frame_and_shows_a_spot_check(
     assert ("mask_set.created", "agent", "keep the background out of the dense stage") in actions
     assert actions[-1][0] == "usage.recorded"
 
+    proposed = client.ok(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S2",
+        mask_set=1,
+        change="mask the background",
+        expectation="no floor in the dense cloud",
+        reason="use the masks",
+    )
+    configuration = get_experiment(
+        _job(jobs_root, job_id), proposed["experiment"]
+    ).record.configuration
+    assert configuration.mask_set is not None
+    assert (configuration.mask_set.name, configuration.mask_set.digest) == (
+        "coarse",
+        mask_set["digest"],
+    )
+    assert proposed["mask_set"] == "coarse"
+
+
+def test_a_failed_spot_check_still_reports_the_recorded_mask_set(
+    client: McpClient, job_id: str, jobs_root: Path, scene, tmp_path: Path, monkeypatch
+) -> None:
+    job = _job(jobs_root, job_id)
+    _frame(job, scene, _solve_in_cache(job, scene, tmp_path))
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tools_capture, "mask_set_spot_check", broken)
+    result = client.call("create_mask_set", job_id=job_id, name="coarse", reason="r")
+
+    assert not result.is_error and images_of(result) == []
+    details = parsed(text_of(result))
+    assert details["mask_set"]["version"] == 1
+    assert "disk full" in details["spot_check"]
+
 
 def test_refined_masks_use_the_servers_segmenter_or_say_there_is_none(
     client: McpClient, services: Services, job_id: str, jobs_root: Path, scene, tmp_path: Path
@@ -270,3 +308,18 @@ def test_refined_masks_use_the_servers_segmenter_or_say_there_is_none(
     assert asked == ["cpu"]
     assert refined["mask_set"]["method"] == "refined"
     assert refined["mask_set"]["segmenter"]["model"] == "whole"
+
+
+def test_inspect_capture_ledgers_what_it_remakes_with_its_reason(
+    client: McpClient, job_id: str, jobs_root: Path
+) -> None:
+    job = _job(jobs_root, job_id)
+    (job.paths.images_dir / "IMG_2.jpg").unlink()
+
+    client.ok("inspect_capture", job_id=job_id, reason="a working copy went missing")
+
+    assert _actions(_job(jobs_root, job_id))[-1] == (
+        "working_copies.prepared",
+        "agent",
+        "a working copy went missing",
+    )

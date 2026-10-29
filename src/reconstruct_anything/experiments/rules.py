@@ -204,6 +204,15 @@ def _preview_rule(
 # --- the check ------------------------------------------------------------------------------
 
 
+def budget_overrun(
+    job: Job, experiments: tuple[Experiment, ...], experiment: Experiment, spend: BudgetUsage
+) -> tuple[str, ...]:
+    """The hard limits that `spend` on top of the runs already queued or running would breach;
+    starting past any of them needs a recorded approval."""
+    in_flight = committed_starts(experiments, excluding=experiment.id)
+    return tuple(job.record.budget.would_exceed(add_usage(*(s.spend for s in in_flight), spend)))
+
+
 def _check(
     job: Job,
     experiments: tuple[Experiment, ...],
@@ -224,7 +233,7 @@ def _check(
     spend = estimate.spend()
     committed = add_usage(*(s.spend for s in in_flight))
     projected = projected_usage(job, experiments, experiment, spend)
-    over = tuple(job.record.budget.would_exceed(add_usage(committed, spend)))
+    over = budget_overrun(job, experiments, experiment, spend)
     approval = covering_approval(job, experiment, projected) if over else None
     if over and approval is None:
         refusals.append(

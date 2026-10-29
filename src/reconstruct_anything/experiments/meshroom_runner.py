@@ -208,6 +208,9 @@ def _vram_requirement(status: NodeStatus) -> int | None:
         return None
 
 
+CACHE_CLEANED = "cache.cleaned"
+
+
 class MeshroomRunner:
     """Runs experiments with the local `meshroom_compute`; see the module docstring."""
 
@@ -534,10 +537,19 @@ class MeshroomRunner:
         lock_fd = try_run_lock(job.paths.run_lock_file)
         if lock_fd is not None:
             try:
-                if not self._leftovers(job):
-                    clean_unfinished_nodes(job.paths.cache_dir)
+                removed = (
+                    [] if self._leftovers(job) else clean_unfinished_nodes(job.paths.cache_dir)
+                )
             finally:
                 os.close(lock_fd)
+            if removed:
+                with job.locked():
+                    job.log_event(
+                        "server",
+                        CACHE_CLEANED,
+                        "unfinished node folders left by earlier runs",
+                        {"folders": [f.relative_to(job.paths.root).as_posix() for f in removed]},
+                    )
         return Reattachment(runs=runs, orphan=None if runs else self.orphan(job))
 
     def orphan(self, job: Job) -> OrphanRun | None:

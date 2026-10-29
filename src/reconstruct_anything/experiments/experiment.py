@@ -51,7 +51,16 @@ from pydantic import (
 from ..capture.curation import load_working_copies, working_copy_changed, working_copy_path
 from ..engine.pipeline_config import PipelineConfiguration
 from ..engine.stages import Stage
-from ..job import Actor, Approval, Budget, BudgetUsage, DocumentStore, Job, LedgerEntry
+from ..job import (
+    Actor,
+    Approval,
+    Budget,
+    BudgetUsage,
+    DocumentStore,
+    Job,
+    LedgerEntry,
+    NotRecordedError,
+)
 from ..job.ledger import LedgerCorruptError
 
 _MODEL_CONFIG = ConfigDict(
@@ -529,7 +538,7 @@ def _fold(job: Job, only: int | None = None) -> dict[int, Experiment]:
     }
     if only is not None and only not in experiments:
         known = ", ".join(str(r.id) for r in listing.documents) or "none"
-        raise KeyError(f"no experiment {only!r}; recorded experiments: {known}")
+        raise NotRecordedError(f"no experiment {only!r}; recorded experiments: {known}")
     for entry in job.ledger.entries():
         if entry.action not in (TRANSITIONED, APPROVAL_REQUESTED, APPROVAL_RECORDED):
             continue
@@ -575,7 +584,7 @@ def find_experiment(experiments: Iterable[Experiment], experiment_id: int) -> Ex
     by_id = {e.id: e for e in experiments}
     if experiment_id not in by_id:
         known = ", ".join(str(i) for i in by_id) or "none"
-        raise KeyError(f"no experiment {experiment_id!r}; recorded experiments: {known}")
+        raise NotRecordedError(f"no experiment {experiment_id!r}; recorded experiments: {known}")
     return by_id[experiment_id]
 
 

@@ -2,8 +2,9 @@ from pathlib import Path
 
 import pytest
 from mcp_client import McpClient
-from pruning_job import build_scenario, queue
+from pruning_job import build_scenario, propose, queue
 
+from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.job import Job
 from reconstruct_anything.storage.prune import plan_prune
 from reconstruct_anything.storage.retention import retention
@@ -80,3 +81,20 @@ def test_pin_and_unpin_are_ledgered_with_the_reason(client: McpClient, job: Job)
     assert "no experiment 9; recorded experiments: 1, 2, 3, 4, 5, 6" in client.error(
         "pin_experiment", job_id=job.id, experiment=9, reason="r"
     )
+
+
+def test_a_queued_copy_of_a_failed_run_keeps_the_folders_it_will_reuse(
+    client: McpClient, job: Job
+) -> None:
+    again = propose(job, Stage.S2, {"DepthMap.downscale": 8}, parent=1)
+    queue(job, again, rerun_reason="try the failed preview again")
+    before = _files(job)
+
+    plan = client.ok("prune", job_id=job.id, reason="free some space")
+    pruned = client.ok("prune", job_id=job.id, apply=True, reason="free some space")
+
+    assert plan["experiments_to_prune"] == [3] and plan["delete"] == []
+    kept = {Path(k["folder"]).parent.name: k["for"] for k in plan["kept_for_others"]}
+    assert again in kept["DepthMap"] and again in kept["DepthMapFilter"]
+    assert pruned["refused"] is None and pruned["freed"] == "0 B"
+    assert all(p.exists() for p in before if "/cache/" in str(p))

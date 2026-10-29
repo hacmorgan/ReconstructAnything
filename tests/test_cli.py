@@ -99,3 +99,18 @@ def test_an_os_error_is_reported_without_a_traceback(
     monkeypatch.setattr(cli, "restore_job", full)
     assert main(["restore", "--job", str(job_dir)]) == 2
     assert "No space left" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_serve_takes_config_before_or_after_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: bool
+) -> None:
+    import reconstruct_anything.mcp as mcp_package
+
+    served = []
+    monkeypatch.setattr(mcp_package, "serve", lambda config, jobs_root: served.append(config) or 0)
+    config = tmp_path / "config.toml"
+    argv = ["--config", str(config), "serve"] if before else ["serve", "--config", str(config)]
+
+    assert main(argv) == 0
+    assert served == [config]

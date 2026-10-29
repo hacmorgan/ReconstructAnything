@@ -10,6 +10,7 @@ from reconstruct_anything.job import (
     BudgetLimits,
     BudgetUsage,
     Job,
+    JobRecord,
     LedgerCorruptError,
     StaleJobError,
 )
@@ -496,3 +497,51 @@ def test_locked_excludes_another_handle(job: Job, jobs_root: Path) -> None:
         job.log_event("server", "inside the lock")  # committing while locked must not block
     thread.join(timeout=5)
     assert entered.is_set()
+
+
+def test_a_read_only_open_replays_in_memory_and_writes_nothing(job: Job, jobs_root: Path) -> None:
+    job.ledger.append("server", "test.noted", details={"changes": {"plateau_length": 5}})
+    before = job.paths.job_file.read_bytes()
+
+    opened = Job.open(jobs_root, job.id, read_only=True)
+
+    assert opened.record.plateau_length == 5 and opened.record.ledger_seq == 2
+    assert job.paths.job_file.read_bytes() == before
+
+
+def test_opening_while_another_handle_commits_never_loses_or_breaks_a_commit(
+    job: Job, jobs_root: Path
+) -> None:
+    errors: list[BaseException] = []
+    done = threading.Event()
+
+    def commit() -> None:
+        try:
+            for n in range(40):
+                with job.locked():
+                    job.log_event("server", "test.noted", details={"n": n})
+        except BaseException as err:
+            errors.append(err)
+        finally:
+            done.set()
+
+    def reopen() -> None:
+        try:
+            while not done.is_set():
+                Job.open(jobs_root, job.id)
+        except BaseException as err:
+            errors.append(err)
+
+    threads = [
+        threading.Thread(target=commit),
+        *(threading.Thread(target=reopen) for _ in range(3)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert errors == []
+    on_disk = JobRecord.model_validate_json(job.paths.job_file.read_text())
+    assert on_disk.ledger_seq == len(job.ledger.entries()) == 41
+    assert not list(job.paths.root.glob("*.tmp"))

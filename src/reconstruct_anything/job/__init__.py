@@ -1,5 +1,5 @@
 from .budget import Budget, BudgetLimits, BudgetLine, BudgetUsage
-from .documents import NAME_PATTERN, DocumentListing, DocumentStore
+from .documents import NAME_PATTERN, DocumentListing, DocumentStore, NotRecordedError
 from .job import Approval, Job, JobPaths, JobRecord
 from .ledger import (
     Actor,
@@ -27,5 +27,6 @@ __all__ = [
     "Ledger",
     "LedgerCorruptError",
     "LedgerEntry",
+    "NotRecordedError",
     "StaleJobError",
 ]

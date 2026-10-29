@@ -4,6 +4,7 @@ from pathlib import Path
 from mcp_client import McpClient, text_of
 from pruning_job import launch, propose, queue
 
+from reconstruct_anything.engine.meshroom_api import MeshroomError
 from reconstruct_anything.experiments import get_experiment
 from reconstruct_anything.experiments.service import DEFAULT_LIMITS
 from reconstruct_anything.job import Job
@@ -84,8 +85,17 @@ def test_create_job_prepares_the_capture_and_ledgers_the_agents_reason(
         "agent",
         "the user asked for a model of the box",
     )
-    selection = next(e for e in entries if e.action == "selection.created")
-    assert selection.reason == "the user asked for a model of the box"
+    produced = [(e.action, e.actor, e.reason) for e in entries]
+    assert [a for a, _, _ in produced] == [
+        "job.created",
+        "inspection.recorded",
+        "working_copies.prepared",
+        "selection.created",
+    ]
+    assert {(actor, why) for _, actor, why in produced} == {
+        ("agent", "the user asked for a model of the box")
+    }
+    assert created["earlier_jobs_over_this_folder"] == []
     assert job.record.goals == ("the lid is present",)
 
 
@@ -171,3 +181,82 @@ def test_open_job_records_the_end_of_a_run_that_finished_while_no_server_watched
     assert run["experiment"] == experiment and run["state"] != "running"
     assert opened["experiments"]["in_flight"] == []
     assert get_experiment(Job.open(jobs_root, job_id), experiment).state == run["state"]
+
+
+def test_images_must_be_an_absolute_path_and_earlier_jobs_are_named(
+    client: McpClient, make_job, capture: Path
+) -> None:
+    text = client.error("create_job", images="capture", prompt="p", reason="r")
+    assert "absolute path" in text and str(Path.cwd() / "capture") in text
+
+    first = make_job(name="first")
+    again = client.ok("create_job", images=str(capture), prompt="p", reason="r")
+    assert again["earlier_jobs_over_this_folder"] == [first]
+
+
+def test_read_only_calls_never_rewrite_job_json(client: McpClient, job_id: str, jobs_root: Path):
+    job = Job.open(jobs_root, job_id)
+    # Ahead of job.json, as a crash between a ledger append and its save leaves it.
+    job.ledger.append("server", "test.noted", details={"changes": {}})
+    before = job.paths.job_file.read_bytes()
+
+    client.ok("get_job_status", job_id=job_id)
+    client.ok("disk_usage", job_id=job_id)
+    client.ok("prune", job_id=job_id, reason="dry run")
+    client.read(f"jobs://{job_id}/ledger")
+    client.read(f"jobs://{job_id}/report")
+
+    assert job.paths.job_file.read_bytes() == before
+    Job.open(jobs_root, job_id)  # a writing open repairs it
+    assert job.paths.job_file.read_bytes() != before
+
+
+def test_open_job_ledgers_the_unfinished_node_folders_it_removes(
+    client: McpClient, job_id: str, jobs_root: Path
+) -> None:
+    job = Job.open(jobs_root, job_id)
+    client.ok("open_job", job_id=job_id)
+    assert job.ledger.entries()[-1].action != "cache.cleaned"  # nothing to clean, no entry
+
+    stale = job.paths.cache_dir / "DepthMap" / ("e" * 24)
+    stale.mkdir(parents=True)
+    (stale / "status").write_text(json.dumps({"status": "ERROR"}))
+
+    client.ok("open_job", job_id=job_id)
+
+    last = job.ledger.entries()[-1]
+    assert (last.action, last.actor) == ("cache.cleaned", "server")
+    assert last.details["folders"] == [f"cache/DepthMap/{'e' * 24}"]
+    assert not stale.exists()
+
+
+def test_domain_failures_are_explained_and_other_failures_are_not_leaked(
+    client: McpClient, services: Services, job_id: str, monkeypatch
+) -> None:
+    def engine_missing(*args, **kwargs):
+        raise MeshroomError("meshroom_compute is not installed at /opt/meshroom")
+
+    monkeypatch.setattr(services.experiments, "prepare", engine_missing)
+    text = client.error(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S1",
+        change="c",
+        expectation="e",
+        reason="r",
+    )
+    assert "meshroom_compute is not installed" in text
+
+    def bug(*args, **kwargs):
+        return {}["missing"]
+
+    monkeypatch.setattr(services.experiments, "prepare", bug)
+    text = client.error(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S1",
+        change="c",
+        expectation="e",
+        reason="r",
+    )
+    assert text == "Error executing tool propose_experiment"

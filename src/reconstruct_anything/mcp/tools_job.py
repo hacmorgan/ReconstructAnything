@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -18,10 +19,10 @@ from ..capture import latest_inspection, latest_scene_assessment, list_selection
 from ..capture.masking import MASK_SETS
 from ..experiments import ExperimentState, list_experiments
 from ..experiments.runner import RunProgress
-from ..experiments.service import DEFAULT_LIMITS, CaptureState
+from ..experiments.service import DEFAULT_LIMITS, CaptureState, job_records
 from ..job import BudgetLimits, Job
 from ..storage.retention import retention
-from .services import Services, job_records, tool_errors
+from .services import Services, tool_errors
 
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 RECENT_ENTRIES = 8
@@ -134,7 +135,9 @@ def register(server: MCPServer, services: Services) -> None:
     @server.tool(structured_output=False)
     @tool_errors
     def create_job(
-        images: Annotated[str, Field(description="The folder of photos to reconstruct.")],
+        images: Annotated[
+            str, Field(description="The absolute path of the folder of photos to reconstruct.")
+        ],
         prompt: Annotated[str, Field(min_length=1, description="The user's request, verbatim.")],
         reason: Reason,
         name: Annotated[str | None, Field(description="Short name for the job id.")] = None,
@@ -158,6 +161,13 @@ def register(server: MCPServer, services: Services) -> None:
         """Create a job over a folder of photos and prepare its capture: inspect it, make
         working copies and record the 'all' selection. Hard limits (iterations, wall clock,
         GPU hours) are enforced by the server; the token and image budgets are advisory."""
+        folder = Path(images).expanduser()
+        if not folder.is_absolute():
+            raise ToolError(
+                f"images must be an absolute path (the server runs in {Path.cwd()}, so "
+                f"{images!r} would mean {Path.cwd() / folder}); give the folder's full path"
+            )
+        earlier = [r.id for r in job_records(services.jobs_root, folder)]
         limits = BudgetLimits(
             max_iterations=max_iterations,
             max_wall_clock=(
@@ -168,7 +178,7 @@ def register(server: MCPServer, services: Services) -> None:
             image_budget=image_budget,
         )
         job, capture = services.experiments.create_job_with_capture(
-            Path(images).expanduser(),
+            folder,
             prompt=prompt,
             limits=limits,
             name=name,
@@ -183,6 +193,7 @@ def register(server: MCPServer, services: Services) -> None:
             "directory": str(job.paths.root),
             "budget": budget_lines(job),
             "capture": capture_summary(capture),
+            "earlier_jobs_over_this_folder": earlier,
         }
 
     @server.tool(structured_output=False, annotations=READ_ONLY)
@@ -193,7 +204,7 @@ def register(server: MCPServer, services: Services) -> None:
         ] = None,
     ) -> dict[str, Any]:
         """The jobs under the server's jobs root, oldest first."""
-        wanted = None if data_path is None else str(Path(data_path).expanduser().resolve())
+        folder = None if data_path is None else Path(data_path).expanduser()
         return {
             "jobs_root": str(services.jobs_root),
             "jobs": [
@@ -203,8 +214,7 @@ def register(server: MCPServer, services: Services) -> None:
                     "prompt": r.prompt,
                     "data_path": r.data_path,
                 }
-                for r in job_records(services.jobs_root)
-                if wanted is None or r.data_path == wanted
+                for r in job_records(services.jobs_root, folder)
             ],
         }
 
@@ -213,7 +223,7 @@ def register(server: MCPServer, services: Services) -> None:
     def open_job(job_id: JobId) -> dict[str, Any]:
         """Resume a job: reattach to any run still in flight (a run that ended meanwhile is
         recorded now) and report the job's status. Use at the start of a session."""
-        services.job(job_id)
+        services.job(job_id, read_only=True)
         _, reattachment = services.experiments.open_job(job_id)
         job = services.job(job_id)  # reattaching may have recorded runs' ends
         return {
@@ -227,4 +237,4 @@ def register(server: MCPServer, services: Services) -> None:
     def get_job_status(job_id: JobId) -> dict[str, Any]:
         """Budget used and remaining, experiments by state, the best experiment once the job
         has ended, pins and prunes, the capture's records, and the latest ledger entries."""
-        return job_status(services.job(job_id))
+        return job_status(services.job(job_id, read_only=True))

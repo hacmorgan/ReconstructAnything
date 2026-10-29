@@ -15,6 +15,8 @@ from ...render.cameras import Camera, Mat3, Vec3, as_vec3
 
 MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
+# What a mask, clip or goal is about: the frame's object, or one of its neighbours by id.
+Target = Literal["object"] | PositiveInt
 Face = Literal["front", "back", "left", "right", "top", "bottom"]
 # Face -> (frame axis, side).
 FACES: dict[Face, tuple[int, int]] = {

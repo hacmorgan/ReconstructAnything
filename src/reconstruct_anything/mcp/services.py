@@ -8,6 +8,7 @@ command line pinning an experiment) is never overwritten by a stale handle.
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,26 +20,41 @@ from pydantic import ValidationError
 
 from ..capture import SampleResult, SourceChangedError, WorkingCopyChangedError
 from ..capture.segmenter import DevicePolicy, SegmenterChoice, SegmenterError
+from ..engine.meshroom_api import MeshroomError
+from ..engine.openmvs.runner import OpenMVSImageError
+from ..evaluation.outputs import ConversionError
+from ..experiments.cost_model import SeedLookupError, VramProbeError
+from ..experiments.rules import StartRefusedError
 from ..experiments.runner import RunnerError
-from ..experiments.service import ExperimentService
-from ..job import Job, JobRecord, JobStateError, StaleJobError
+from ..experiments.service import ExperimentService, job_records
+from ..job import Job, JobStateError, NotRecordedError, StaleJobError
 from ..storage import StoragePolicy
+from ..storage.archive import ArchiveError
 from ..storage.prune import PruneRefusedError
+
+logger = logging.getLogger(__name__)
 
 SegmenterFactory = Callable[[DevicePolicy], SegmenterChoice]
 
-# Failures an agent can act on; anything else is a crash, which the SDK reports only by name.
-_ANTICIPATED = (
-    ValueError,
-    LookupError,
+# The domain's own failures, which say what was wrong and what to do instead. Anything else is
+# a crash, which the SDK reports to the agent only by the tool's name.
+_DOMAIN_ERRORS = (
     JobStateError,
+    NotRecordedError,
+    SeedLookupError,
     PruneRefusedError,
     RunnerError,
+    StartRefusedError,
     SegmenterError,
     SourceChangedError,
     WorkingCopyChangedError,
-    OSError,
+    MeshroomError,
+    ConversionError,
+    OpenMVSImageError,
+    ArchiveError,
+    VramProbeError,
 )
+_PACKAGE = __name__.split(".", 1)[0] + "."
 _LISTED_JOBS = 10
 
 
@@ -53,33 +69,20 @@ class Services:
     def jobs_root(self) -> Path:
         return self.experiments.jobs_root
 
-    def job(self, job_id: str) -> Job:
-        """The job, opened afresh; a ToolError naming the known jobs if there is none."""
+    def job(self, job_id: str, *, read_only: bool = False) -> Job:
+        """The job, opened afresh; a ToolError naming the known jobs if there is none.
+
+        `read_only` for calls that change nothing: job.json is then never written.
+        """
         if not (self.jobs_root / job_id / "job.json").is_file():
-            known = job_ids(self.jobs_root)
+            known = [r.id for r in job_records(self.jobs_root)]
             listed = ", ".join(known[-_LISTED_JOBS:]) or "none"
             more = f" (newest {_LISTED_JOBS} of {len(known)})" if len(known) > _LISTED_JOBS else ""
             raise ToolError(
                 f"no job {job_id!r} under {self.jobs_root}; jobs{more}: {listed}. "
                 "Use list_jobs to find one, or create_job"
             )
-        return Job.open(self.jobs_root, job_id)
-
-
-def job_ids(jobs_root: Path) -> list[str]:
-    """Job ids under `jobs_root`, oldest first (ids start with their creation time)."""
-    return sorted(p.parent.name for p in jobs_root.expanduser().glob("*/job.json"))
-
-
-def job_records(jobs_root: Path) -> list[JobRecord]:
-    records = []
-    for job_id in job_ids(jobs_root):
-        try:
-            text = (jobs_root / job_id / "job.json").read_text(encoding="utf-8")
-            records.append(JobRecord.model_validate_json(text))
-        except (OSError, ValueError):
-            continue
-    return records
+        return Job.open(self.jobs_root, job_id, read_only=read_only)
 
 
 def validation_text(err: ValidationError) -> str:
@@ -91,9 +94,24 @@ def validation_text(err: ValidationError) -> str:
     return "; ".join(parts)
 
 
+def _raised_by_domain(err: BaseException) -> bool:
+    """Whether the innermost frame that raised `err` is this package's own code."""
+    tb = err.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    return str(tb.tb_frame.f_globals.get("__name__", "")).startswith(_PACKAGE)
+
+
 def tool_errors[F: Callable[..., Any]](fn: F) -> F:
-    """Report the domain's anticipated failures to the agent as tool errors, in their own words
-    (which name what was wrong and the valid alternatives), never as a stack trace."""
+    """Report the domain's failures to the agent as tool errors, in their own words (which name
+    what was wrong and the valid alternatives), never as a stack trace; each is also logged with
+    its traceback on the server's stderr.
+
+    A bare ValueError counts as the domain's only when this package raised it: refusing input
+    with ValueError is the domain's convention, but one from a library (numpy, int()) is a bug.
+    """
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -102,16 +120,20 @@ def tool_errors[F: Callable[..., Any]](fn: F) -> F:
         except ToolError:
             raise
         except ValidationError as err:
-            raise ToolError(validation_text(err)) from None
+            text = validation_text(err)
         except StaleJobError as err:
-            raise ToolError(
+            text = (
                 f"{err}: another change to the job was recorded while this call ran; call the "
                 "tool again"
-            ) from None
-        except KeyError as err:
-            raise ToolError(str(err.args[0]) if err.args else "unknown key") from None
-        except _ANTICIPATED as err:
-            raise ToolError(str(err)) from None
+            )
+        except _DOMAIN_ERRORS as err:
+            text = str(err)
+        except ValueError as err:
+            if not _raised_by_domain(err):
+                raise
+            text = str(err)
+        logger.warning("tool %s refused: %s", fn.__name__, text, exc_info=True)
+        raise ToolError(text)
 
     return wrapper  # type: ignore[return-value]
 

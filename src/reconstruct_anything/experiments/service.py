@@ -56,6 +56,8 @@ from ..engine.pipeline_config import (
 )
 from ..engine.recipes import RecipeLibrary, load_recipe_library
 from ..engine.stages import DenseEngine, Stage, stage_of
+from ..evaluation.object_frame import ObjectFrame, meshing_bounds
+from ..evaluation.outputs import SFM_JSON_NODE
 from ..job import Actor, BudgetLimits, Job, JobRecord
 from ..storage import StoragePolicy
 from ..storage.retention import refuse_if_ended
@@ -127,18 +129,24 @@ class Started(BaseModel):
     progress: RunProgress
 
 
-def find_jobs(jobs_root: Path, data_path: Path) -> tuple[str, ...]:
-    """Ids of the jobs under `jobs_root` over the capture at `data_path`, oldest first."""
-    wanted = str(data_path.resolve())
+def job_records(jobs_root: Path, data_path: Path | None = None) -> tuple[JobRecord, ...]:
+    """The readable jobs under `jobs_root`, oldest first; with `data_path`, only those over the
+    capture there."""
+    wanted = None if data_path is None else str(data_path.resolve())
     found = []
     for job_file in sorted(jobs_root.expanduser().glob("*/job.json")):
         try:
             record = JobRecord.model_validate_json(job_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if record.data_path == wanted:
-            found.append(record.id)
+        if wanted is None or record.data_path == wanted:
+            found.append(record)
     return tuple(found)
+
+
+def find_jobs(jobs_root: Path, data_path: Path) -> tuple[str, ...]:
+    """Ids of the jobs under `jobs_root` over the capture at `data_path`, oldest first."""
+    return tuple(r.id for r in job_records(jobs_root, data_path))
 
 
 def megapixels(facts: Sequence[ImageFacts]) -> float:
@@ -233,7 +241,11 @@ class ExperimentService:
         images, say) removes the new job, so no empty job is left to be found later."""
         job = self.create_job(images, prompt=prompt, **job_options)
         try:
-            return job, self.prepare_capture(job, reason=job_options.get("reason") or "every image")
+            return job, self.prepare_capture(
+                job,
+                actor=job_options.get("actor", "server"),
+                reason=job_options.get("reason") or "every image",
+            )
         except BaseException:
             shutil.rmtree(job.paths.root, ignore_errors=True)
             raise
@@ -245,7 +257,9 @@ class ExperimentService:
 
     # --- capture ---
 
-    def prepare_capture(self, job: Job, *, reason: str = "every image") -> CaptureState:
+    def prepare_capture(
+        self, job: Job, *, reason: str = "every image", actor: Actor = "server"
+    ) -> CaptureState:
         """Inspect the capture, make working copies and record the `all` selection; idempotent.
 
         A new inspection is recorded only when the images differ from the last one's.
@@ -261,8 +275,10 @@ class ExperimentService:
             )
         inspection = latest_inspection(job)
         if inspection is None or inspection.report.image_set != image_set:
-            inspection = record_inspection(job, inspect_capture(image_set))
-        prepare_working_copies(job, image_set)
+            inspection = record_inspection(
+                job, inspect_capture(image_set), actor=actor, reason=reason
+            )
+        prepare_working_copies(job, image_set, actor=actor, reason=reason)
         if selection is None:
             selection = create_selection(job, image_set, name=ALL_IMAGES, reason=reason)
         return CaptureState(image_set=image_set, inspection=inspection, selection=selection)
@@ -356,13 +372,16 @@ class ExperimentService:
         selection: str = ALL_IMAGES,
         dense_engine: DenseEngine = "meshroom",
         mask_set: MaskSetInput | None = None,
-        object_frame: ObjectFrameBounds | None = None,
+        object_frame: ObjectFrame | None = None,
     ) -> Proposal:
         """Validate, estimate and record an experiment. Never runs anything (spec 6).
 
+        An Object Frame bounds meshing only in the solve it was derived from (frames are in
+        their solve's arbitrary frame), so it is refused for a configuration whose SfM differs.
         Refused (JobEndedError) once the Job has ended: its kept outputs may be archived.
         """
         refuse_if_ended(job, "propose an experiment")
+        bounds = None if object_frame is None else meshing_bounds(object_frame)
         configuration = self.configure(
             job,
             stage,
@@ -371,8 +390,10 @@ class ExperimentService:
             selection=selection,
             dense_engine=dense_engine,
             mask_set=mask_set,
-            object_frame=object_frame,
+            object_frame=bounds,
         )
+        if object_frame is not None:
+            self._check_frame_solve(job, configuration, object_frame)
         estimated = self.estimate(job, configuration)
         composed = self.library.compose(list(recipes))
 
@@ -385,7 +406,7 @@ class ExperimentService:
                 overrides=overrides,
                 dense_engine=dense_engine,
                 mask_set=mask_set,
-                object_frame=object_frame,
+                object_frame=bounds,
             )
             if again.fingerprint != configuration.fingerprint:
                 raise PipelineConfigError(
@@ -408,6 +429,23 @@ class ExperimentService:
             before = get_experiment(job, parent).record.configuration
             changed = invalidated_stages(before, configuration)
         return Proposal(record=record, estimate=estimated, invalidated_stages=changed)
+
+    def _check_frame_solve(
+        self, job: Job, configuration: PipelineConfiguration, frame: ObjectFrame
+    ) -> None:
+        folders = self.node_folders(job, configuration)
+        keys = {f"{f.parent.name}/{f.name}" for f in folders.values()}
+        if frame.sfm.node in keys:
+            return
+        solve = [
+            f"{f.parent.name}/{f.name}" for n, f in folders.items() if n == SFM_JSON_NODE
+        ] or sorted(keys)
+        raise PipelineConfigError(
+            f"object frame {frame.version} was derived from {frame.derived_from} (SfM output "
+            f"{frame.sfm.node or 'outside the job cache'}), not from this configuration's solve "
+            f"({', '.join(solve)}); its axes mean nothing here. Derive a frame from this solve, "
+            "or keep the parent's SfM settings so its solve is reused"
+        )
 
     def start(
         self,

@@ -169,7 +169,7 @@ def pin_experiment(job: Job, experiment_id: int, *, actor: Actor = "user", reaso
         if experiment_id in state.pruned and not outputs_intact(job, experiment):
             raise ValueError(
                 f"experiment {experiment_id} was pruned to evidence-only and its outputs are "
-                "gone; re-run it from its record (rerun_from_record) and pin the re-run"
+                "gone; propose it again from its record, run it, and pin the re-run"
             )
         if experiment_id in state.pinned:
             raise ValueError(f"experiment {experiment_id} is already pinned")

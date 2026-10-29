@@ -13,11 +13,13 @@ from ..capture.masking import MASK_SETS
 from ..engine.catalogue import Catalogue, CatalogueError, load_catalogue
 from ..engine.fingerprint import plain_value
 from ..engine.openmvs.catalogue import OpenMVSCatalogue, OpenMVSOption, load_openmvs_catalogue
-from ..engine.pipeline_config import MaskSetInput, ObjectFrameBounds, Override
+from ..engine.pipeline_config import MaskSetInput, Override
 from ..engine.recipes import Recipe, RecipeLibrary
 from ..engine.stages import NODES, DenseEngine, Stage
-from ..evaluation.object_frame import OBJECT_FRAMES, meshing_bounds
+from ..evaluation.object_frame import OBJECT_FRAMES, ObjectFrame, accepted_object_frame
 from ..experiments import Hypothesis, list_experiments
+from ..experiments.experiment import IN_FLIGHT, find_experiment
+from ..experiments.rules import budget_overrun
 from ..experiments.service import ALL_IMAGES, Proposal
 from ..job import Job
 from .services import Services, known, tool_errors
@@ -149,27 +151,38 @@ def _mask_set(job: Job, version: int | None) -> MaskSetInput | None:
     return MASK_SETS.load(job, version).engine_input(job)
 
 
-def _object_frame(job: Job, version: int | None) -> ObjectFrameBounds | None:
+def _object_frame(job: Job, version: int | None) -> ObjectFrame | None:
     if version is None:
         return None
     recorded = OBJECT_FRAMES.recorded(job)
     if version not in recorded:
         raise ToolError(f"no object frame {version}; {known('object frames', recorded)}")
-    return meshing_bounds(OBJECT_FRAMES.load(job, version))
+    return OBJECT_FRAMES.load(job, version)
 
 
-def proposal_summary(job: Job, proposal: Proposal) -> dict[str, Any]:
+def proposal_summary(job: Job, proposal: Proposal, frame: ObjectFrame | None) -> dict[str, Any]:
     record = proposal.record
     configuration = record.configuration
     estimate = proposal.estimate.estimate
     hours = estimate.time_seconds.upper / 3600
     notes = []
-    exceeded = job.record.budget.would_exceed(estimate.spend())
+    experiments = list_experiments(job)
+    exceeded = budget_overrun(
+        job, experiments, find_experiment(experiments, record.id), estimate.spend()
+    )
     if exceeded:
         notes.append(
-            f"at its upper estimate this run exceeds the remaining {', '.join(exceeded)}: "
-            "starting it needs a recorded approval from the user"
+            f"at its upper estimate, with the runs already queued or running, this run exceeds "
+            f"the remaining {', '.join(exceeded)}: starting it needs a recorded approval from "
+            "the user"
         )
+    if frame is not None:
+        accepted = accepted_object_frame(job)
+        if accepted is None or accepted.version != frame.version:
+            notes.append(
+                f"object frame {frame.version} is not the accepted frame (accepted: "
+                f"{accepted.version if accepted else 'none'}); check it is the box you mean"
+            )
     threshold = job.record.ask_threshold_hours
     if threshold is not None and hours > threshold:
         notes.append(
@@ -178,8 +191,10 @@ def proposal_summary(job: Job, proposal: Proposal) -> dict[str, Any]:
         )
     same = [
         e.id
-        for e in list_experiments(job)
-        if e.id != record.id and e.record.fingerprint == record.fingerprint
+        for e in experiments
+        if e.id != record.id
+        and e.record.fingerprint == record.fingerprint
+        and (e.ran or e.state in IN_FLIGHT)
     ]
     if same:
         notes.append(
@@ -317,6 +332,7 @@ def register(server: MCPServer, services: Services) -> None:
         experiment with its hypothesis, list the stages it re-runs and estimate its cost.
         Never runs anything."""
         job = services.job(job_id)
+        frame = _object_frame(job, object_frame)
         proposal = services.experiments.propose(
             job,
             stage,
@@ -328,6 +344,6 @@ def register(server: MCPServer, services: Services) -> None:
             selection=selection,
             dense_engine=dense_engine,
             mask_set=_mask_set(job, mask_set),
-            object_frame=_object_frame(job, object_frame),
+            object_frame=frame,
         )
-        return proposal_summary(services.job(job_id), proposal)
+        return proposal_summary(services.job(job_id, read_only=True), proposal, frame)

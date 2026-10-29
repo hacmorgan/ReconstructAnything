@@ -29,6 +29,7 @@ from .model import (
     ObjectFrameError,
     ReachFloor,
     SfmIdentity,
+    Target,
 )
 from .sheet import SHEET_VIEW_SET, context_frame, object_frame_sheet, point_roles
 from .store import (
@@ -65,6 +66,7 @@ __all__ = [
     "ObjectFrameProposal",
     "ReachFloor",
     "SfmIdentity",
+    "Target",
     "accept_object_frame",
     "accepted_frame_for",
     "accepted_object_frame",

@@ -1,7 +1,7 @@
 """`reconstruct-anything`: the MCP server, and the storage commands a user can run without the
 agent (spec 3.6).
 
-    reconstruct-anything serve   [--jobs-root DIR]
+    reconstruct-anything serve   [--config FILE] [--jobs-root DIR]
     reconstruct-anything usage   --job JOB
     reconstruct-anything prune   --job JOB [--experiment N ...] [--dry-run | --apply]
     reconstruct-anything pin     --job JOB N --reason TEXT
@@ -116,6 +116,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", help="run the MCP server over stdio")
     serve.add_argument("--jobs-root", type=Path, help="default: the storage policy's")
+    # Also accepted after `serve`, where an MCP client's command line tends to put it.
+    serve.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="config file")
 
     def command(name: str, handler, help_text: str) -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=help_text)

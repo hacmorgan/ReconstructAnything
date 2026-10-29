@@ -80,7 +80,7 @@ def _register_resources(server: MCPServer, services: Services) -> None:
 
     def job(job_id: str) -> Job:
         try:
-            return services.job(job_id)
+            return services.job(job_id, read_only=True)
         except ToolError as err:
             raise ResourceNotFoundError(str(err)) from None
 

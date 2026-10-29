@@ -26,9 +26,9 @@ from typing import Annotated, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
-from ..capture.masking import Target
 from ..job import NAME_PATTERN, Actor, DocumentStore, Job
 from .evidence import Evidence, ReprojectionRecord, latest_evidence, load_evidence
+from .object_frame import Target
 from .reprojection import MaskSetRef
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")

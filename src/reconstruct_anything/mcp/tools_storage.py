@@ -51,7 +51,7 @@ def register(server: MCPServer, services: Services) -> None:
         """Disk used by the job (engine cache, and run files per experiment), each
         experiment's retention class, and free space on the hot disk against the floor runs
         must leave."""
-        job = services.job(job_id)
+        job = services.job(job_id, read_only=True)
         usage = job_usage(job.paths)
         held = retention(job)
         run_files = {u.id: u.bytes for u in usage.experiments}
@@ -103,7 +103,7 @@ def register(server: MCPServer, services: Services) -> None:
         """Prune experiments to evidence-only: their records, metrics and renders stay, and
         engine cache folders no kept, queued or running experiment uses are deleted. A dry
         run by default, listing what would go and its size; deletes only with apply=true."""
-        job = services.job(job_id)
+        job = services.job(job_id, read_only=not apply)
         if not apply:
             plan = plan_prune(job, experiments=experiments, resolve_queued=resolve_queued)
             return {

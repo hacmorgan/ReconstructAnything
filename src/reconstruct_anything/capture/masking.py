@@ -55,7 +55,13 @@ from ..engine.pipeline_config import (
     mask_set_folder,
     mask_set_input,
 )
-from ..evaluation.object_frame import OBJECT_FRAMES, FrameGeometry, ObjectFrame, SfmIdentity
+from ..evaluation.object_frame import (
+    OBJECT_FRAMES,
+    FrameGeometry,
+    ObjectFrame,
+    SfmIdentity,
+    Target,
+)
 from ..evaluation.object_frame.sheet import FIRST_NEIGHBOUR, OBJECT, SUPPORT, point_roles
 from ..job import NAME_PATTERN, DocumentStore, Job
 from ..job.ledger import Actor
@@ -76,7 +82,6 @@ _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="al
 # PrepareDenseScene.maskExtension's default, which the pipeline leaves as it is.
 MASK_EXTENSION = "png"
 
-Target = Literal["object"] | PositiveInt
 Method = Literal["projection", "refined"]
 # A segmenter prompt's box: the projected frame box, or the box around the target's visible
 # points (tighter when the frame is padded or seen at a slant, but it loses parts the sparse

@@ -28,7 +28,7 @@ from ..evaluation.outputs import locate_outputs, run_folders
 from ..experiments import get_experiment
 from ..job import Job
 from ..traits import SCENE_TRAITS
-from .services import Services, image_result, known, tool_errors
+from .services import Services, image_result, known, logger, tool_errors
 from .tools_job import JobId, Reason
 
 SFM_FILE = "sfm.json"
@@ -69,7 +69,10 @@ def _sfm_json(job: Job, frame: ObjectFrame, experiment: int | None) -> Path:
         run = get_experiment(job, experiment).run
         if run is None:
             raise ToolError(f"experiment {experiment} has not run, so it has no SfM output")
-        outputs = locate_outputs(run_folders(Path(run.run_dir)))
+        try:
+            outputs = locate_outputs(run_folders(Path(run.run_dir)))
+        except FileNotFoundError as err:
+            raise ToolError(f"experiment {experiment}'s outputs cannot be found: {err}") from None
         if outputs.sfm_json is None:
             why = "; ".join(reason for _, reason in outputs.unavailable) or "no SfM in its graph"
             raise ToolError(f"experiment {experiment} has no SfM output: {why}")
@@ -110,7 +113,7 @@ def register(server: MCPServer, services: Services) -> None:
         photos changed. Returns the findings and the images worth looking at, with reasons.
         The server reports facts; what the scene contains is the agent's judgement."""
         job = services.job(job_id)
-        capture = services.experiments.prepare_capture(job, reason=reason)
+        capture = services.experiments.prepare_capture(job, reason=reason, actor="agent")
         report = capture.inspection.report
         return {
             "inspection_version": capture.inspection.version,
@@ -255,7 +258,7 @@ def register(server: MCPServer, services: Services) -> None:
         ] = None,
         description: str = "",
         spot_check_views: Annotated[int, Field(ge=1, le=16)] = 4,
-    ) -> list[Any]:
+    ) -> list[Any] | dict[str, Any]:
         """Make a mask set from an object frame, one mask per solved view, and show a
         composited spot check of overlays (one image from the budget). Refined masks are
         always united with the object's own reconstructed points, so thin parts survive."""
@@ -281,16 +284,19 @@ def register(server: MCPServer, services: Services) -> None:
             actor="agent",
             reason=reason,
         )
-        sheet = mask_set_spot_check(
-            job,
-            mask_set.version,
-            count=spot_check_views,
-            reason=f"spot check of mask set {mask_set.version} ({mask_set.name}): {reason}",
-        )
-        return image_result(
-            sheet,
-            {
-                "mask_set": mask_set_summary(mask_set),
-                "use": f"pass mask_set={mask_set.version} to propose_experiment",
-            },
-        )
+        details = {
+            "mask_set": mask_set_summary(mask_set),
+            "use": f"pass mask_set={mask_set.version} to propose_experiment",
+        }
+        try:
+            sheet = mask_set_spot_check(
+                job,
+                mask_set.version,
+                count=spot_check_views,
+                reason=f"spot check of mask set {mask_set.version} ({mask_set.name}): {reason}",
+            )
+        except Exception as err:
+            # The mask set is recorded by now; an error here would hide that it exists.
+            logger.warning("spot check of mask set %s failed", mask_set.version, exc_info=True)
+            return {**details, "spot_check": f"not shown, no image charged: {err}"}
+        return image_result(sheet, details)

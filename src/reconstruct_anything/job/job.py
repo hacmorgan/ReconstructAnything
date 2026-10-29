@@ -1,6 +1,7 @@
 import fcntl
 import os
 import re
+import tempfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -270,7 +271,11 @@ class Job:
         return job
 
     @classmethod
-    def open(cls, jobs_root: Path, job_id: str, clock: Clock = utc_now) -> Self:
+    def open(
+        cls, jobs_root: Path, job_id: str, clock: Clock = utc_now, *, read_only: bool = False
+    ) -> Self:
+        """`read_only` replays a ledger that is ahead of job.json in memory only, as `open_dir`
+        does, for callers that change nothing."""
         if not _JOB_ID.fullmatch(job_id):
             raise ValueError(f"not a job id: {job_id!r}")
         paths = JobPaths(_canonical_root(jobs_root) / job_id)
@@ -278,7 +283,7 @@ class Job:
         record = JobRecord.model_validate_json(text)
         if record.id != job_id:
             raise ValueError(f"{paths.job_file} holds job {record.id!r}, not {job_id!r}")
-        return cls._opened(record, paths, clock)
+        return cls._opened(record, paths, clock, read_only=read_only)
 
     @classmethod
     def open_dir(cls, root: Path, clock: Clock = utc_now, *, read_only: bool = False) -> Self:
@@ -306,11 +311,12 @@ class Job:
                 f"{record.ledger_seq}"
             )
         if len(entries) > record.ledger_seq:
-            replayed = _replay(record, entries)
             if read_only:
-                job._record = replayed
+                job._record = _replay(record, entries)
             else:
-                job._persist(replayed)
+                # Under the lock, so this write never lands after a commit's newer one.
+                with job.locked():
+                    job._persist(_replay(record, job.ledger.entries()))
         return job
 
     @contextmanager
@@ -443,10 +449,15 @@ class Job:
         return entry
 
     def _persist(self, record: JobRecord) -> None:
-        tmp = self.paths.job_file.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            f.write(record.model_dump_json(indent=2))
-            f.flush()
-            os.fsync(f.fileno())
-        tmp.replace(self.paths.job_file)
+        # A temp file of its own: two writers sharing one name could rename each other's.
+        fd, name = tempfile.mkstemp(prefix=".job-", suffix=".tmp", dir=self.paths.root)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(record.model_dump_json(indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(name, self.paths.job_file)
+        except BaseException:
+            Path(name).unlink(missing_ok=True)
+            raise
         self._record = record

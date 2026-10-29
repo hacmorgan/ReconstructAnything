@@ -25,6 +25,14 @@ from .ledger import Actor
 
 Key = str | int
 
+
+class NotRecordedError(KeyError):
+    """No document (or experiment) is recorded under that key; the message lists what is."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else "not recorded"
+
+
 NAME_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 
 
@@ -136,7 +144,10 @@ class DocumentStore[M: BaseModel]:
         self.file(job, key)
         recorded = self.recorded(job)
         if key not in recorded:
-            raise KeyError(f"no recorded {self.kind} {key!r}")
+            listed = ", ".join(str(k) for k in recorded) or "none"
+            raise NotRecordedError(
+                f"no recorded {self.kind} {key!r}; recorded {self.kind}s: {listed}"
+            )
         return self._load(job, key, recorded[key])
 
     def latest(self, job: Job) -> M | None:
