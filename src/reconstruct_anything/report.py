@@ -1,0 +1,368 @@
+"""The Job's report: what was made, how the agent got there, and what to do next (spec 4.4, 6).
+
+The report is Markdown at `JobPaths.report_file`, rendered from the Job's records and the
+agent's own words (`ReportContent`: a summary, capture advice, open issues, notes on
+experiments). Its sections:
+
+1. **Header**: the prompt, the images, when the job ran, how it ended and the best experiment.
+2. **Summary**, in the agent's words.
+3. **Best experiment and its artefacts**: configuration, headline metrics, the engine outputs
+   with their paths and whether they are still there (pruned and archived ones say so).
+4. **Per-object deliverables**: the latest cut, per target: how it was separated (box, line or
+   combined, with the line), each file with its dimensions and top-above-floor height (model
+   units), and its previews.
+5. **Goals**: the user's words, each goal and the best experiment's verdict.
+6. **Lineage**: every experiment as a tree, each hypothesis and whether it held, its headline
+   metrics or failure, its retention, and the agent's note on it.
+7. **Approvals**: each decision with its source (asked in a dialog, or relayed by the agent),
+   the user's answer and the message the user was shown.
+8. **Capture advice** and 9. **Open issues**, in the agent's words.
+10. **Budget** and 11. **Storage**: usage against the limits; pins, prunes and archives.
+
+Writing it is ledgered (`report.written`, with the agent's content and the file's hash), so a
+report can be traced to what it was written from, and rewritten.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Iterable
+from datetime import timedelta
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+
+from ._files import write_atomic
+from .deliverables import DeliverableSet, check_deliverables, latest_deliverables
+from .evaluation.evidence import check_references, latest_evidence
+from .evaluation.goals import current_goals, goal_verdicts
+from .experiments import Experiment, LineageNode, lineage, list_experiments
+from .job import Actor, Job
+from .storage.policy import format_bytes
+from .storage.prune import EndedJob
+from .storage.retention import Retention, retention
+
+_MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
+
+REPORT_WRITTEN = "report.written"
+
+OUTCOMES = {
+    "satisfied": "Satisfied: the goals pass and the evidence was judged sufficient.",
+    "budget-exhausted": "Budget exhausted: the best experiment so far is reported.",
+    "plateau": "Plateau: consecutive experiments brought no meaningful improvement.",
+    "capture-limited": "Capture-limited: the capture itself is the limit; see the capture advice.",
+}
+
+
+class ExperimentNote(BaseModel):
+    model_config = _MODEL_CONFIG
+
+    experiment: PositiveInt
+    note: str = Field(min_length=1)
+
+
+class ReportContent(BaseModel):
+    """What only the agent can say; everything else comes from the Job's records."""
+
+    model_config = _MODEL_CONFIG
+
+    summary: str = Field(min_length=1)
+    capture_advice: tuple[str, ...] = ()
+    open_issues: tuple[str, ...] = ()
+    experiment_notes: tuple[ExperimentNote, ...] = ()
+
+
+def _cell(text: object) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def _number(value: float) -> str:
+    return f"{value:.4g}"
+
+
+def _bullets(items: Iterable[str], empty: str) -> list[str]:
+    rows = [f"- {item}" for item in items]
+    return rows or [empty]
+
+
+def _hours(value: float | int | timedelta | None) -> str:
+    if value is None:
+        return "no limit"
+    if isinstance(value, timedelta):
+        return f"{value.total_seconds() / 3600:.2f} h"
+    return _number(value) if isinstance(value, float) else str(value)
+
+
+# --- sections -------------------------------------------------------------------------------
+
+
+def _header(job: Job, held: Retention, ended: EndedJob | None) -> list[str]:
+    record = job.record
+    lines = [
+        f"# Reconstruction report: {job.id}",
+        "",
+        f"- **Prompt**: {record.prompt}",
+        f"- **Images**: `{record.data_path}`",
+        f"- **Created**: {record.created_at:%Y-%m-%d %H:%M} UTC",
+    ]
+    if held.ended is None:
+        lines.append("- **Status**: not ended; this is a draft")
+    else:
+        lines.append(f"- **Ended**: {held.ended.at:%Y-%m-%d %H:%M} UTC")
+        lines.append(f"- **Outcome**: {OUTCOMES[held.ended.outcome]}")
+    best = held.best
+    lines.append(f"- **Best experiment**: {best if best is not None else 'none named'}")
+    if ended is not None and ended.prune_refused:
+        lines.append(f"- **Auto-prune**: not done ({ended.prune_refused}); run prune later")
+    return lines
+
+
+def _configuration(experiment: Experiment) -> list[str]:
+    configuration = experiment.record.configuration
+    overrides = sum(
+        1
+        for s in (*configuration.settings, *configuration.openmvs_settings)
+        if s.source == "override"
+    )
+    recipes = ", ".join(f"{r.id} v{r.version}" for r in configuration.recipes) or "none"
+    hypothesis = experiment.record.hypothesis
+    return [
+        f"- Stage {configuration.stage}, dense engine {configuration.dense_engine}, recipes "
+        f"{recipes}, {overrides} one-off override(s)",
+        f"- Hypothesis: {hypothesis.change}; expected {hypothesis.expectation}",
+        f"- State: {experiment.state}"
+        + (f"; failed: {experiment.failure.message}" if experiment.failure else ""),
+    ]
+
+
+def _best(job: Job, experiments: dict[int, Experiment], held: Retention) -> list[str]:
+    lines = ["## Best experiment and its artefacts", ""]
+    if held.best is None:
+        return [*lines, "No best experiment has been named (the job ends naming one)."]
+    experiment = experiments[held.best]
+    lines += [f"Experiment {held.best} ({held.class_of(held.best)}).", ""]
+    lines += _configuration(experiment)
+    evidence = latest_evidence(job, held.best)
+    if evidence is None:
+        return [*lines, "", "No evidence was collected for it."]
+    headline = evidence.headline()
+    if headline:
+        lines.append(
+            "- Headline metrics: " + ", ".join(f"{k} {_number(v)}" for k, v in headline.items())
+        )
+    problems = dict(_split(check_references(job, evidence)))
+    lines += ["", "| Artefact | Path | Size | Status |", "|---|---|---|---|"]
+    for artefact in evidence.artefacts:
+        status = problems.get(artefact.key, "present")
+        lines.append(
+            f"| {artefact.key} | `{artefact.path}` | {format_bytes(artefact.bytes)} | "
+            f"{_cell(status)} |"
+        )
+    return lines
+
+
+def _split(problems: Iterable[str]) -> Iterable[tuple[str, str]]:
+    for problem in problems:
+        label, _, text = problem.partition(": ")
+        yield label, text
+
+
+def _deliverables(job: Job, recorded: DeliverableSet | None) -> list[str]:
+    lines = ["## Per-object deliverables", ""]
+    if recorded is None:
+        return [*lines, "None were cut."]
+    lines += [
+        f"Cut {recorded.version} in `{recorded.folder}`, against object frame "
+        f"{recorded.frame_version}; the floor was removed up to {_number(recorded.floor_cut)} "
+        "above it. Files are in the SfM frame; lengths are model units (there is no scale). "
+        f"Plan view of every cut: `{recorded.overview.path}`.",
+    ]
+    for problem in check_deliverables(job, recorded):
+        lines.append(f"- Note: {problem}")
+    for deliverable in recorded.deliverables:
+        lines += ["", f"### {deliverable.label}", ""]
+        if deliverable.method == "box":
+            lines.append("Cut with its box: no other target's box overlaps it.")
+        elif deliverable.method == "line":
+            lines.append("Separated from its neighbours by plan-view lines through the gap:")
+        else:
+            lines.append(
+                f"These targets touch, so they are delivered together: "
+                f"{', '.join(map(str, deliverable.targets))}."
+            )
+        for line in deliverable.lines:
+            lines.append(
+                f"- {line.first} | {line.second}: normal ({line.normal[0]:.4f}, "
+                f"{line.normal[1]:.4f}) at {line.angle_deg:.2f} degrees, offset "
+                f"{_number(line.offset)}, through a gap of {_number(line.gap)}"
+            )
+        lines.extend(f"- {note}" for note in deliverable.notes)
+        if not deliverable.files:
+            lines.append("- No files: nothing of any source was inside the cut.")
+            continue
+        lines += [
+            "",
+            "| File | From | Points | Faces | Depth x width x height | Top above floor | "
+            "Previews |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for cut in deliverable.files:
+            depth, width, height = cut.dimensions
+            lines.append(
+                f"| `{cut.path}` | experiment {cut.experiment}, {cut.role} ({cut.engine}) | "
+                f"{cut.points} | {cut.faces if cut.faces is not None else ''} | "
+                f"{_number(depth)} x {_number(width)} x {_number(height)} | "
+                f"{_number(cut.top_above_floor)} | `{cut.plan_preview.path}`, "
+                f"`{cut.side_preview.path}` |"
+            )
+    return lines
+
+
+def _goals(job: Job, best: int | None) -> list[str]:
+    lines = ["## Goals", ""]
+    goals = current_goals(job)
+    if goals is None:
+        return [*lines, "The user stated no goals."]
+    lines.append(f'The user\'s words: "{goals.stated}"')
+    lines.append("")
+    verdicts = goal_verdicts(job, best) if best is not None else {}
+    for goal in goals.goals:
+        verdict = verdicts.get(goal.id)
+        judged = (
+            f"{verdict.verdict} ({verdict.actor}: {verdict.basis})"
+            if verdict
+            else "no verdict recorded on the best experiment"
+        )
+        lines.append(f"- **{goal.id}** ({goal.kind}): {goal.statement}. {judged}")
+    return lines
+
+
+def _lineage(
+    nodes: Iterable[LineageNode],
+    held: Retention,
+    notes: dict[int, str],
+    depth: int = 0,
+) -> list[str]:
+    lines = []
+    for node in nodes:
+        held_text = f"held: {node.hypothesis_held}" if node.hypothesis_held else "not judged"
+        parts = [
+            f"{'  ' * depth}- **Experiment {node.id}** ({node.stage}, {node.state}, "
+            f"{held.class_of(node.id)}): {node.hypothesis.change}; expected "
+            f"{node.hypothesis.expectation}. Hypothesis {held_text}."
+        ]
+        if node.failure_class:
+            parts.append(f"Failure: {node.failure_class}.")
+        if node.metrics:
+            metrics = ", ".join(f"{k} {_number(v)}" for k, v in node.metrics)
+            parts.append(f"Metrics: {metrics}.")
+        if node.id in notes:
+            parts.append(f"Note: {notes[node.id]}")
+        lines.append(" ".join(parts))
+        lines += _lineage(node.children, held, notes, depth + 1)
+    return lines
+
+
+def _approvals(job: Job) -> list[str]:
+    lines = ["## Approvals", ""]
+    approvals = job.record.approvals
+    if not approvals:
+        return [*lines, "No approvals were asked for."]
+    for a in approvals:
+        lines.append(
+            f"- **{a.subject}**: {a.decision}, {a.source}, {a.timestamp:%Y-%m-%d %H:%M} UTC. "
+            f'Answer: "{a.user_answer or ""}".'
+        )
+        if a.source == "user (elicited)" and a.evidence:
+            # The dialog's text is stored as the approval's last evidence item.
+            *cited, shown = a.evidence
+            lines.append("  Shown to the user:")
+            lines.extend(f"  > {row}" for row in shown.splitlines())
+        else:
+            cited = list(a.evidence)
+            if a.source == "relayed by agent":
+                lines.append("  Asked in chat by the agent; its wording is not stored.")
+        if cited:
+            lines.append(f"  Evidence cited: {'; '.join(cited)}")
+    return lines
+
+
+def _budget(job: Job) -> list[str]:
+    lines = ["## Budget", "", "| Resource | Used | Limit | Kind |", "|---|---|---|---|"]
+    for line in job.record.budget.summary():
+        lines.append(
+            f"| {line.name} | {_hours(line.used)} | {_hours(line.limit)} | "
+            f"{'hard' if line.hard else 'advisory'} |"
+        )
+    return lines
+
+
+def _storage(held: Retention, ended: EndedJob | None) -> list[str]:
+    lines = ["## Storage", ""]
+    lines.append(f"- Pinned: {', '.join(map(str, held.pinned)) or 'none'}")
+    lines.append(f"- Pruned to evidence-only: {', '.join(map(str, held.pruned)) or 'none'}")
+    if held.archives:
+        lines.append(f"- Archived: {', '.join(held.archives)}")
+    if ended is not None and ended.prune is not None:
+        freed = format_bytes(ended.prune.freed_bytes)
+        lines.append(f"- Auto-prune at the end freed {freed}")
+        lines.extend(f"- Prune problem: {p}" for p in ended.prune.problems)
+    return lines
+
+
+# --- rendering and writing ------------------------------------------------------------------
+
+
+def render_report(job: Job, content: ReportContent, *, ended: EndedJob | None = None) -> str:
+    """The report as Markdown, from the Job as it stands and the agent's content."""
+    held = retention(job)
+    experiments = {e.id: e for e in list_experiments(job)}
+    unknown = sorted({n.experiment for n in content.experiment_notes} - set(experiments))
+    if unknown:
+        raise ValueError(
+            f"notes on experiments {unknown}, which the job does not have; experiments: "
+            f"{', '.join(map(str, experiments)) or 'none'}"
+        )
+    notes = {n.experiment: n.note for n in content.experiment_notes}
+    sections = [
+        _header(job, held, ended),
+        ["## Summary", "", content.summary],
+        _best(job, experiments, held),
+        _deliverables(job, latest_deliverables(job)),
+        _goals(job, held.best),
+        ["## Lineage", "", *(_lineage(lineage(job), held, notes) or ["No experiments."])],
+        _approvals(job),
+        ["## Capture advice", "", *_bullets(content.capture_advice, "None given.")],
+        ["## Open issues", "", *_bullets(content.open_issues, "None.")],
+        _budget(job),
+        _storage(held, ended),
+    ]
+    return "\n\n".join("\n".join(s) for s in sections) + "\n"
+
+
+def write_report(
+    job: Job,
+    content: ReportContent,
+    *,
+    actor: Actor = "agent",
+    reason: str,
+    ended: EndedJob | None = None,
+) -> Path:
+    """Render the report, write it to `report_file` (replacing any earlier one) and ledger it."""
+    with job.locked():
+        job.check_current()
+        text = render_report(job, content, ended=ended)
+        data = text.encode("utf-8")
+        path = job.paths.report_file
+        write_atomic(path, data)
+        job.log_event(
+            actor,
+            REPORT_WRITTEN,
+            reason,
+            {
+                "file": path.relative_to(job.paths.root).as_posix(),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "content": content.model_dump(mode="json"),
+            },
+        )
+    return path

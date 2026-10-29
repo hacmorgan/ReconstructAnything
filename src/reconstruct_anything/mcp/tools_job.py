@@ -17,6 +17,7 @@ from pydantic import Field
 
 from ..capture import latest_inspection, latest_scene_assessment, list_selections
 from ..capture.masking import MASK_SETS
+from ..deliverables import latest_deliverables
 from ..experiments import ExperimentState, list_experiments
 from ..experiments.runner import RunProgress
 from ..experiments.service import DEFAULT_LIMITS, CaptureState, job_records
@@ -81,6 +82,7 @@ def job_status(job: Job) -> dict[str, Any]:
     inspection = latest_inspection(job)
     assessment = latest_scene_assessment(job)
     mask_sets = MASK_SETS.list(job).documents
+    deliverables = latest_deliverables(job)
     record = job.record
     return {
         "job": job.id,
@@ -114,6 +116,7 @@ def job_status(job: Job) -> dict[str, Any]:
         },
         "approvals": len(record.approvals),
         "report": job.paths.report_file.is_file(),
+        "deliverables": None if deliverables is None else deliverables.version,
         "ledger": {
             "entries": len(entries),
             "by_actor": dict(Counter(e.actor for e in entries)),

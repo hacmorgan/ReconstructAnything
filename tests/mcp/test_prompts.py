@@ -1,0 +1,100 @@
+import pytest
+from mcp.types import TextContent
+from mcp_client import McpClient
+
+from reconstruct_anything.mcp.prompts import playbook
+
+SECTIONS = (
+    "## The loop",
+    "## Hypotheses",
+    "## Evidence tiers",
+    "## Budgets",
+    "## Proceed or ask",
+    "## Engines and outputs",
+    "## Stopping",
+    "## Finishing",
+)
+
+
+def _text(client: McpClient, **arguments: str) -> str:
+    (message,) = client.prompt("reconstruct", **arguments).messages
+    assert message.role == "user" and isinstance(message.content, TextContent)
+    return message.content.text
+
+
+def test_the_reconstruct_prompt_is_listed_with_its_arguments(client: McpClient) -> None:
+    (prompt,) = [p for p in client.prompts() if p.name == "reconstruct"]
+    arguments = {a.name: a.required for a in prompt.arguments}
+    assert arguments == {"images": True, "request": True, "goals": False}
+
+
+def test_the_prompt_is_the_playbook_and_the_task(client: McpClient) -> None:
+    text = _text(
+        client, images="/photos/xylophone", request="a model of the xylophone", goals="legs"
+    )
+    assert text.startswith(playbook().rstrip())
+    assert "- Images: `/photos/xylophone`" in text
+    assert "- The user's request: a model of the xylophone" in text
+    assert "- The user's goals, in their words: legs" in text
+    assert "No goals stated" in _text(client, images="/p", request="r")
+
+
+@pytest.mark.parametrize("section", SECTIONS)
+def test_the_playbook_covers(section: str) -> None:
+    assert section in playbook()
+
+
+def test_the_playbook_says_numbers_first_and_how_to_ask() -> None:
+    text = playbook()
+    # Evidence tiers: numbers first (the implemented default), images on request.
+    assert "`get_evidence`, the default tier 1" in text
+    # Spec 4.3: the hard rules, then the advisory ones.
+    for rule in (
+        "Over budget needs approval",
+        "No blind full runs",
+        "low-confidence traits or open doubts",
+        "ask threshold",
+        "capture itself looks like the limit",
+    ):
+        assert rule in text
+    # The dialog, the relayed path and the override reasons.
+    for phrase in (
+        "record_relayed_approval",
+        "word for word",
+        "override_reason",
+        "rerun_reason",
+        "admission_override_reason",
+    ):
+        assert phrase in text
+    # Spec 4.4: every stop reason end_job takes.
+    for outcome in ("satisfied", "budget-exhausted", "plateau", "capture-limited"):
+        assert f"**{outcome}**" in text
+    assert "images_remaining" in text and "token budget" in text
+
+
+def test_every_tool_the_playbook_names_exists(client: McpClient) -> None:
+    import re
+
+    named = set(re.findall(r"`([a-z_]+)(?:\(|`)", playbook()))
+    tools = {t.name for t in client.tools()}
+    not_tools = {
+        "reason",
+        "parent",
+        "change",
+        "expectation",
+        "stated",
+        "evidence",
+        "question",
+        "rerender",
+        "margin",
+        "override_reason",
+        "rerun_reason",
+        "admission_override_reason",
+        "images_used",
+        "images_remaining",
+        "ask_the_user",
+        "approved",
+        "dense_engine",
+        "openmvs",
+    }
+    assert named - not_tools <= tools, sorted(named - not_tools - tools)

@@ -5,6 +5,8 @@ Run over stdio with `reconstruct-anything serve`. Resources:
 - `recipes://library`: every recipe, summarised; `recipes://{recipe_id}`: one in full.
 - `jobs://{job_id}/ledger`: the job's ledger, one JSON entry per line.
 - `jobs://{job_id}/report`: the job's Markdown report, or a note that none is written yet.
+
+Prompt: `reconstruct`, the playbook (`playbook.md`) with the task.
 """
 
 from __future__ import annotations
@@ -25,11 +27,13 @@ from ..render.renderer import Renderer
 from ..storage import StoragePolicy, load_policy
 from . import (
     approvals,
+    prompts,
     tools_capture,
     tools_engine,
     tools_evaluation,
     tools_experiments,
     tools_job,
+    tools_report,
     tools_storage,
 )
 from .services import SegmenterFactory, Services
@@ -42,8 +46,9 @@ is yours. Tools are stateless: pass the job id to each. Every tool that changes 
 budget. Proposing an experiment never runs it; starting one enforces the hard rules and returns \
 at once, then wait with a timeout. Evidence is numbers first (tier 1); images only on request. \
 Approvals are the user's: request_approval asks them in a dialog where the client supports \
-it. Resources: recipes://library, recipes://{recipe_id}, jobs://{job_id}/ledger and \
-jobs://{job_id}/report."""
+it. Cut per-object deliverables before end_job, which prunes and writes the report. The \
+`reconstruct` prompt holds the full playbook. Resources: recipes://library, \
+recipes://{recipe_id}, jobs://{job_id}/ledger and jobs://{job_id}/report."""
 
 
 def sam_segmenter(install: MeshroomInstall) -> SegmenterFactory:
@@ -80,7 +85,9 @@ def build_server(services: Services) -> MCPServer:
         tools_storage,
         tools_experiments,
         tools_evaluation,
+        tools_report,
         approvals,
+        prompts,
     )
     for group in groups:
         group.register(server, services)

@@ -1,0 +1,302 @@
+"""Deliverables and the report: cut the results per object, write the report, end the job.
+
+- `cut_deliverables` cuts the chosen experiments' clouds and meshes to Object Frame targets
+  (`deliverables.py`) and shows one sheet of the cuts (one image from the budget).
+- `write_report` writes the report as the job stands (a draft until the job ends).
+- `end_job` ends the job naming its best experiment and stop reason, auto-prunes failed and
+  superseded experiments, and writes the report. Cut deliverables first: the prune deletes
+  superseded experiments' outputs (cuts already made are copies and stay).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
+
+from ..capture.sampling import DEFAULT_MAX_SIDE, DEFAULT_QUALITY, deliver_sample
+from ..deliverables import (
+    CutParams,
+    DeliverableSet,
+    Source,
+    SourceRole,
+    check_deliverables,
+    deliverables_sheet,
+    prepare_cut,
+    record_cut,
+)
+from ..evaluation.evidence import latest_evidence
+from ..evaluation.object_frame import OBJECT_FRAMES, ObjectFrame, accepted_object_frame
+from ..job import Job
+from ..report import ExperimentNote, ReportContent, write_report
+from ..storage.prune import EndedJob, end_job
+from ..storage.retention import StopReason
+from .services import Services, image_result, known, tool_errors
+from .tools_evaluation import Located, locate
+from .tools_experiments import ExperimentId
+from .tools_job import JobId, Reason
+from .tools_storage import plan_summary
+
+TargetId = Literal["object"] | Annotated[int, Field(ge=1)]
+Summary = Annotated[
+    str, Field(min_length=1, description="What was made and how good it is, for the user.")
+]
+CaptureAdvice = Annotated[
+    tuple[str, ...],
+    Field(description="Specific reshoot advice, one item each; empty if the capture was fine."),
+]
+OpenIssues = Annotated[
+    tuple[str, ...], Field(description="What is still wrong or unknown, one item each.")
+]
+Notes = Annotated[
+    dict[int, str],
+    Field(description="Your note on an experiment, by id, added to its line in the lineage."),
+]
+
+
+def _content(
+    summary: str,
+    capture_advice: tuple[str, ...],
+    open_issues: tuple[str, ...],
+    experiment_notes: dict[int, str],
+) -> ReportContent:
+    return ReportContent(
+        summary=summary,
+        capture_advice=capture_advice,
+        open_issues=open_issues,
+        experiment_notes=tuple(
+            ExperimentNote(experiment=k, note=v) for k, v in sorted(experiment_notes.items())
+        ),
+    )
+
+
+def _frame(job: Job, version: int | None) -> ObjectFrame:
+    if version is None:
+        accepted = accepted_object_frame(job)
+        if accepted is None:
+            raise ToolError("no object frame is accepted; accept one or name frame_version")
+        return accepted
+    recorded = OBJECT_FRAMES.recorded(job)
+    if version not in recorded:
+        raise ToolError(f"no object frame {version}; {known('object frames', recorded)}")
+    return OBJECT_FRAMES.load(job, version)
+
+
+def _sources(job: Job, located: Located, roles: tuple[SourceRole, ...]) -> list[Source]:
+    outputs = located.outputs
+    found: list[Source] = []
+    evidence = latest_evidence(job, located.id)
+    fused = next(
+        (a for a in (evidence.artefacts if evidence else ()) if a.role == "fused_dense_cloud"),
+        None,
+    )
+    candidates: list[tuple[SourceRole, str, Path | None]] = [
+        ("fused_dense_cloud", "meshroom", fused.resolve(job) if fused else None),
+        ("dense_cloud", outputs.engine, outputs.dense_cloud_ply),
+        ("mesh", outputs.engine, outputs.mesh),
+        ("textured_mesh", outputs.engine, outputs.textured_mesh),
+    ]
+    for role, engine, path in candidates:
+        if role in roles and path is not None:
+            found.append(Source(located.id, role, engine, path))
+    return found
+
+
+def deliverables_summary(job: Job, recorded: DeliverableSet) -> dict[str, Any]:
+    return {
+        "version": recorded.version,
+        "folder": recorded.folder,
+        "frame_version": recorded.frame_version,
+        "floor_cut": round(recorded.floor_cut, 5),
+        "overview": recorded.overview.path,
+        "deliverables": [
+            {
+                "label": d.label,
+                "targets": list(d.targets),
+                "method": d.method,
+                "lines": [
+                    {
+                        "between": [line.first, line.second],
+                        "angle_deg": round(line.angle_deg, 2),
+                        "offset": round(line.offset, 5),
+                        "gap": round(line.gap, 5),
+                    }
+                    for line in d.lines
+                ],
+                "files": [
+                    {
+                        "path": f.path,
+                        "from": f"experiment {f.experiment} {f.role} ({f.engine})",
+                        "points": f.points,
+                        "faces": f.faces,
+                        "dimensions_model_units": [round(v, 4) for v in f.dimensions],
+                        "top_above_floor": round(f.top_above_floor, 4),
+                        "previews": [f.plan_preview.path, f.side_preview.path],
+                    }
+                    for f in d.files
+                ],
+                "notes": list(d.notes),
+            }
+            for d in recorded.deliverables
+        ],
+        "notes": list(recorded.notes),
+        "problems": list(check_deliverables(job, recorded)),
+    }
+
+
+def _ended_summary(ended: EndedJob) -> dict[str, Any]:
+    return {
+        "best": ended.best,
+        "auto_prune": None if ended.prune is None else plan_summary(ended.prune.plan),
+        "auto_prune_refused": ended.prune_refused,
+    }
+
+
+def register(server: MCPServer, services: Services) -> None:
+    @server.tool(name="cut_deliverables", structured_output=False)
+    @tool_errors
+    def cut(
+        job_id: JobId,
+        reason: Reason,
+        experiments: Annotated[
+            list[ExperimentId],
+            Field(
+                min_length=1,
+                description="The experiments whose outputs to cut (e.g. the best Meshroom run "
+                "for its fused cloud and the best OpenMVS run for its meshes); all must be of "
+                "the frame's solve.",
+            ),
+        ],
+        targets: Annotated[
+            tuple[TargetId, ...],
+            Field(
+                min_length=1,
+                description="'object' and/or neighbour ids from the object frame; each gets "
+                "its own cut (touching ones a combined cut).",
+            ),
+        ] = ("object",),
+        roles: Annotated[
+            tuple[SourceRole, ...],
+            Field(min_length=1, description="Which outputs to cut, where an experiment has them."),
+        ] = ("fused_dense_cloud", "dense_cloud", "mesh", "textured_mesh"),
+        frame_version: Annotated[
+            int | None, Field(ge=1, description="Default: the accepted object frame.")
+        ] = None,
+        margin: Annotated[
+            float,
+            Field(
+                ge=0,
+                le=0.5,
+                description="Grow every target box by this share of its extent per side "
+                "(when a cut misses parts outside the sparse box).",
+            ),
+        ] = 0.0,
+        show: Annotated[
+            bool, Field(description="Show one sheet of the cuts (one image from the budget).")
+        ] = True,
+        max_side: Annotated[int, Field(ge=256, le=DEFAULT_MAX_SIDE)] = DEFAULT_MAX_SIDE,
+    ) -> list[Any] | dict[str, Any]:
+        """Cut the experiments' dense clouds and meshes to each target, floor removed, in the
+        SfM frame, keeping UVs and materials; written once under the job and never pruned.
+        Targets whose boxes overlap are separated by a plan-view line through the gap
+        between their footprints; touching targets are cut together and say so. Returns
+        each file's dimensions and top-above-floor height (model units) and its previews."""
+        job = services.job(job_id, read_only=True)
+        frame = _frame(job, frame_version)
+        sources: list[Source] = []
+        for experiment in dict.fromkeys(experiments):
+            located = locate(job, experiment)
+            if located.sfm != frame.sfm:
+                raise ToolError(
+                    f"experiment {experiment} is of another solve than object frame "
+                    f"{frame.version} ({frame.derived_from}); cut it with a frame of its own solve"
+                )
+            found = _sources(job, located, roles)
+            if not found:
+                raise ToolError(
+                    f"experiment {experiment} has none of {', '.join(roles)} (a fused cloud "
+                    "comes from get_evidence on a Meshroom dense run)"
+                )
+            sources.extend(found)
+        prepared = prepare_cut(job, frame, sources, targets, CutParams(margin=margin))
+        recorded = record_cut(services.job(job_id), prepared, actor="agent", reason=reason)
+        summary = deliverables_summary(job, recorded)
+        if not show:
+            return summary
+        job = services.job(job_id)
+        sample = deliver_sample(
+            job,
+            deliverables_sheet(job, recorded, max_side=max_side),
+            "deliverables",
+            tuple(d.label for d in recorded.deliverables),
+            DEFAULT_QUALITY,
+            f"deliverables {recorded.version}: {reason}",
+            {"deliverables": recorded.version},
+        )
+        return image_result(sample, summary)
+
+    @server.tool(name="write_report", structured_output=False)
+    @tool_errors
+    def write(
+        job_id: JobId,
+        reason: Reason,
+        summary: Summary,
+        capture_advice: CaptureAdvice = (),
+        open_issues: OpenIssues = (),
+        experiment_notes: Notes | None = None,
+    ) -> dict[str, Any]:
+        """Write the job's report (jobs://{job_id}/report) as the job stands: a draft until
+        the job ends (end_job writes the final one). Replaces any earlier report."""
+        job = services.job(job_id)
+        content = _content(summary, capture_advice, open_issues, experiment_notes or {})
+        path = write_report(job, content, reason=reason)
+        return {"report": str(path), "resource": f"jobs://{job_id}/report"}
+
+    @server.tool(name="end_job", structured_output=False)
+    @tool_errors
+    def end(
+        job_id: JobId,
+        reason: Reason,
+        outcome: Annotated[
+            StopReason,
+            Field(
+                description="satisfied (goals pass, evidence sufficient), budget-exhausted, "
+                "plateau, or capture-limited (give capture_advice)."
+            ),
+        ],
+        best: Annotated[
+            int | None,
+            Field(ge=1, description="The best experiment: its outputs are kept."),
+        ],
+        summary: Summary,
+        capture_advice: CaptureAdvice = (),
+        open_issues: OpenIssues = (),
+        experiment_notes: Notes | None = None,
+    ) -> dict[str, Any]:
+        """End the job: name the best experiment and why the work stopped, auto-prune failed
+        and superseded experiments to evidence-only (the best and pinned ones are kept), and
+        write the final report. Refused while a run is in flight. Cut deliverables first."""
+        content = _content(summary, capture_advice, open_issues, experiment_notes or {})
+        job = services.job(job_id)
+        ended = end_job(
+            job,
+            best=best,
+            outcome=outcome,
+            actor="agent",
+            reason=reason,
+            resolve_queued=services.experiments.resolve_queued,
+        )
+        result: dict[str, Any] = {"ended": True, "outcome": outcome, **_ended_summary(ended)}
+        try:
+            path = write_report(services.job(job_id), content, reason=reason, ended=ended)
+        except Exception as err:  # the end stands; the report can be written again
+            result["report_error"] = (
+                f"{type(err).__name__}: {err}; the job has ended; call write_report to write it"
+            )
+            return result
+        result["report"] = str(path)
+        result["resource"] = f"jobs://{job_id}/report"
+        return result

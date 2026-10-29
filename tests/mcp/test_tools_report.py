@@ -1,0 +1,191 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+from mcp_client import McpClient, images_of, parsed, text_of
+from runs import FakeRunner
+
+from reconstruct_anything.deliverables import latest_deliverables
+from reconstruct_anything.evaluation.dense_cloud import FusedOutput, write_ply
+from reconstruct_anything.job import Job
+from reconstruct_anything.mcp import Services, tools_evaluation
+from reconstruct_anything.storage.retention import retention
+
+HYPOTHESIS = {"change": "baseline", "expectation": "the object is reconstructed"}
+FEATURES = {"path": "FeatureExtraction.maxNbFeatures", "value": 5000, "reason": "r"}
+REPORT = {
+    "summary": "The preview holds the box; nothing better came.",
+    "capture_advice": ["Shoot the far side as well."],
+    "open_issues": ["The underside is missing."],
+}
+
+
+@pytest.fixture
+def services(engine_services: Services) -> Services:
+    return engine_services
+
+
+@pytest.fixture
+def job_id(make_job) -> str:
+    return make_job(image_budget=20)
+
+
+@pytest.fixture
+def fused(monkeypatch, fake_scene):
+    """Meshroom dense runs fuse to the scene's points, each in its colour."""
+
+    def fuse(run_dir: Path, **_) -> FusedOutput:
+        path = run_dir / "evaluation" / "fused_dense_cloud-test.ply"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        points = fake_scene.points
+        write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
+        return FusedOutput(path, len(points), 0.01, 3, reused=False)
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+
+
+def _ran(client: McpClient, job_id: str, stage: str = "S1", **options) -> int:
+    experiment = client.ok(
+        "propose_experiment", job_id=job_id, stage=stage, reason="next", **HYPOTHESIS, **options
+    )["experiment"]
+    client.ok("start_experiment", job_id=job_id, experiment=experiment, reason="r")
+    assert client.ok("wait_for_experiment", job_id=job_id, experiment=experiment)["finished"]
+    return experiment
+
+
+def _framed(client: McpClient, job_id: str) -> tuple[int, int]:
+    """An S1 with an accepted frame, and an S2 preview of it with its evidence collected."""
+    sparse = _ran(client, job_id)
+    client.ok("propose_object_frame", job_id=job_id, experiment=sparse, reason="frame it")
+    client.ok("accept_object_frame", job_id=job_id, version=1, reason="it holds the object")
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    client.ok("get_evidence", job_id=job_id, experiment=preview, reason="numbers")
+    return sparse, preview
+
+
+def test_cutting_deliverables_records_them_and_shows_one_sheet(
+    client: McpClient, job_id: str, jobs_root: Path, fused
+) -> None:
+    _, preview = _framed(client, job_id)
+    used_before = Job.open(jobs_root, job_id).record.budget.usage.images
+
+    result = client.call(
+        "cut_deliverables", job_id=job_id, experiments=[preview], reason="the user wants it"
+    )
+
+    assert not result.is_error, text_of(result)
+    assert len(images_of(result)) == 1
+    details = parsed(text_of(result))
+    assert details["images_used"] == used_before + 1
+    assert details["version"] == 1 and details["folder"] == "deliverables/1"
+    (deliverable,) = details["deliverables"]
+    assert deliverable["label"] == "object" and deliverable["targets"] == ["object"]
+    assert deliverable["method"] == "box"
+    (cloud,) = deliverable["files"]
+    assert cloud["from"] == f"experiment {preview} fused_dense_cloud (meshroom)"
+    assert cloud["points"] > 0 and cloud["top_above_floor"] > 0
+    # The fake run's mesh is a box larger than the frame: none of its faces is inside.
+    assert deliverable["notes"] == [f"mesh-meshroom-e{preview}: no faces inside the cut"]
+    job = Job.open(jobs_root, job_id)
+    recorded = latest_deliverables(job)
+    assert recorded is not None and {s.experiment for s in recorded.sources} == {preview}
+    assert {s.artefact.role for s in recorded.sources} == {"fused_dense_cloud", "mesh"}
+    actions = [e.action for e in job.ledger.entries()[-2:]]
+    assert actions == ["deliverables.recorded", "usage.recorded"]
+
+
+def test_deliverables_need_the_frames_solve_and_outputs(
+    client: McpClient, job_id: str, fused
+) -> None:
+    sparse, preview = _framed(client, job_id)
+    other = _ran(client, job_id, overrides=[FEATURES])
+
+    text = client.error("cut_deliverables", job_id=job_id, experiments=[other], reason="r")
+    assert f"experiment {other} is of another solve than object frame 1" in text
+    text = client.error("cut_deliverables", job_id=job_id, experiments=[sparse], reason="r")
+    assert f"experiment {sparse} has none of" in text
+    text = client.error(
+        "cut_deliverables", job_id=job_id, experiments=[preview], targets=["object", 9], reason="r"
+    )
+    assert "targets [9] are not in object frame 1; its targets: object" in text
+
+
+def test_a_draft_report_is_written_and_readable_as_a_resource(
+    client: McpClient, job_id: str, jobs_root: Path
+) -> None:
+    written = client.ok("write_report", job_id=job_id, reason="show the user", **REPORT)
+
+    assert written["resource"] == f"jobs://{job_id}/report"
+    text = client.read(f"jobs://{job_id}/report")
+    assert text.startswith(f"# Reconstruction report: {job_id}")
+    assert "not ended; this is a draft" in text and REPORT["summary"] in text
+
+
+def test_ending_the_job_prunes_and_writes_the_final_report(
+    client: McpClient, job_id: str, jobs_root: Path, services, fused
+) -> None:
+    sparse, preview = _framed(client, job_id)
+    fake: FakeRunner = services.experiments.runner  # type: ignore[assignment]
+    failed = client.ok(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S2",
+        parent=sparse,
+        reason="r",
+        **HYPOTHESIS,
+        overrides=[{"path": "DepthMap.downscale", "value": 8, "reason": "r"}],
+    )["experiment"]
+    fake.outcomes[failed] = "failed"
+    client.ok("start_experiment", job_id=job_id, experiment=failed, reason="r")
+    client.ok("wait_for_experiment", job_id=job_id, experiment=failed)
+    client.ok("cut_deliverables", job_id=job_id, experiments=[preview], reason="r", show=False)
+
+    ended = client.ok(
+        "end_job",
+        job_id=job_id,
+        reason="the preview is as good as it gets",
+        outcome="capture-limited",
+        best=preview,
+        experiment_notes={str(failed): "ran out of memory at downscale 8"},
+        **REPORT,
+    )
+
+    assert ended["ended"] is True and ended["best"] == preview
+    assert ended["auto_prune_refused"] is None
+    assert failed in ended["auto_prune"]["experiments_to_prune"]
+    job = Job.open(jobs_root, job_id)
+    assert retention(job).best == preview and failed in retention(job).pruned
+    assert [e.action for e in job.ledger.entries()[-3:]] == [
+        "job.ended",
+        "storage.pruned",
+        "report.written",
+    ]
+    report = client.read(f"jobs://{job_id}/report")
+    assert "Capture-limited" in report and f"**Best experiment**: {preview}" in report
+    assert "ran out of memory at downscale 8" in report
+    assert "### object" in report and "Shoot the far side" in report
+    # Cut files are copies: the prune leaves them.
+    recorded = latest_deliverables(job)
+    assert recorded is not None
+    assert all(f.problem(job) is None for d in recorded.deliverables for f in d.files)
+
+    again = client.error(
+        "end_job", job_id=job_id, reason="r", outcome="plateau", best=preview, summary="s"
+    )
+    assert "already ended" in again
+
+
+def test_ending_is_refused_while_a_run_is_in_flight(
+    client: McpClient, job_id: str, services
+) -> None:
+    fake: FakeRunner = services.experiments.runner  # type: ignore[assignment]
+    experiment = client.ok(
+        "propose_experiment", job_id=job_id, stage="S1", reason="r", **HYPOTHESIS
+    )["experiment"]
+    fake.outcomes[experiment] = "running"
+    client.ok("start_experiment", job_id=job_id, experiment=experiment, reason="r")
+
+    text = client.error(
+        "end_job", job_id=job_id, reason="r", outcome="plateau", best=None, summary="s"
+    )
+    assert "queued or running" in text

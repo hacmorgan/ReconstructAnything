@@ -8,6 +8,8 @@ from reconstruct_anything.job import JobPaths
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 _EXPERIMENTS = object()  # bucket marker: the experiments/ directory itself
+# The per-object cuts' folder (`deliverables.DELIVERABLES_DIR`, not imported: it imports this).
+_DELIVERABLES = "deliverables"
 
 
 class ExperimentUsage(BaseModel):
@@ -21,6 +23,7 @@ class JobUsage(BaseModel):
     """Disk used by one job directory.
 
     `cache` is shared between experiments, so it is its own line rather than attributed.
+    `deliverables` are the per-object cuts (`deliverables.py`): copies, never pruned.
     `skipped` counts paths that could not be read; when non-zero the figures are lower bounds.
     """
 
@@ -29,12 +32,13 @@ class JobUsage(BaseModel):
     total: int = Field(ge=0)
     cache: int = Field(ge=0)
     other: int = Field(ge=0)
+    deliverables: int = Field(default=0, ge=0)
     experiments: tuple[ExperimentUsage, ...] = ()
     skipped: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _total_is_sum_of_parts(self) -> Self:
-        parts = self.cache + self.other + sum(e.bytes for e in self.experiments)
+        parts = self.cache + self.other + self.deliverables + sum(e.bytes for e in self.experiments)
         if self.total != parts:
             raise ValueError(f"total {self.total} != sum of parts {parts}")
         return self
@@ -45,7 +49,7 @@ def job_usage(paths: JobPaths) -> JobUsage:
 
     Symlinks are never followed and count as 0. A hard-linked file is counted once.
     """
-    cache = other = skipped = 0
+    cache = other = deliverables = skipped = 0
     experiments: dict[str, int] = {}
     seen: set[tuple[int, int]] = set()
     # (directory, bucket): None = other, "cache", _EXPERIMENTS, or ("exp", id)
@@ -91,13 +95,22 @@ def job_usage(paths: JobPaths) -> JobUsage:
                 size = st.st_blocks * 512
                 if bucket == "cache":
                     cache += size
+                elif bucket == _DELIVERABLES:
+                    deliverables += size
                 elif isinstance(bucket, tuple):
                     experiments[bucket[1]] += size
                 else:
                     other += size
     parts = tuple(ExperimentUsage(id=k, bytes=v) for k, v in sorted(experiments.items()))
-    total = cache + other + sum(experiments.values())
-    return JobUsage(total=total, cache=cache, other=other, experiments=parts, skipped=skipped)
+    total = cache + other + deliverables + sum(experiments.values())
+    return JobUsage(
+        total=total,
+        cache=cache,
+        other=other,
+        deliverables=deliverables,
+        experiments=parts,
+        skipped=skipped,
+    )
 
 
 def _child_bucket(paths: JobPaths, directory: Path, bucket: object, name: str) -> object:
@@ -106,6 +119,8 @@ def _child_bucket(paths: JobPaths, directory: Path, bucket: object, name: str) -
             return "cache"
         if name == paths.experiments_dir.name:
             return _EXPERIMENTS
+        if name == _DELIVERABLES:
+            return _DELIVERABLES
     if bucket is _EXPERIMENTS:
         return ("exp", name)
     return bucket

@@ -61,6 +61,7 @@ def register(server: MCPServer, services: Services) -> None:
             "job": job.id,
             "total": format_bytes(usage.total),
             "engine_cache": format_bytes(usage.cache),
+            "deliverables": format_bytes(usage.deliverables),
             "other": format_bytes(usage.other),
             "unreadable_paths": usage.skipped,
             "experiments": [

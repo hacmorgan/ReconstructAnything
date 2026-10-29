@@ -59,6 +59,12 @@ class McpClient:
         (content,) = contents
         return content.text
 
+    def prompts(self):
+        return self._run(lambda client: client.list_prompts()).prompts
+
+    def prompt(self, name: str, **arguments: str):
+        return self._run(lambda client: client.get_prompt(name, arguments))
+
     def resources(self) -> tuple[list[str], list[str]]:
         async def both(client):
             listed = await client.list_resources()

@@ -1,0 +1,248 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+from two_objects import A_SIZE, B_SIZE, YAW_DEG, two_objects, write_box_meshes
+
+from reconstruct_anything.alicevision import read_obj, read_ply_points
+from reconstruct_anything.deliverables import (
+    DELIVERABLES,
+    CutParams,
+    DeliverableError,
+    Source,
+    check_deliverables,
+    cut_deliverables,
+    deliverables_dir,
+    find_gap,
+    plan_units,
+    target_boxes,
+)
+from reconstruct_anything.evaluation.dense_cloud import write_ply
+from reconstruct_anything.job import Job
+from reconstruct_anything.storage import job_usage
+
+FLOOR_CUT = 0.01
+
+
+@pytest.fixture
+def job(tmp_path: Path) -> Job:
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    return Job.create(tmp_path / "jobs", prompt="Two boxes", data_path=capture)
+
+
+def _cloud(job: Job, scene, name: str = "cloud.ply") -> Path:
+    path = job.paths.root / "experiments" / "3" / "evaluation" / name
+    write_ply(path, scene.points, scene.colors)
+    return path
+
+
+def _cut(job: Job, scene, sources, targets=("object",), **params):
+    return cut_deliverables(
+        job, scene.frame, sources, targets, CutParams(**params), reason="deliver the objects"
+    )
+
+
+def _expected(scene, label: int) -> np.ndarray:
+    return (scene.labels == label) & (scene.points[:, 2] > FLOOR_CUT)
+
+
+def _colours_of(path: Path) -> np.ndarray:
+    return read_ply_points(path).colors
+
+
+# --- the plan-view line ---------------------------------------------------------------------
+
+
+def test_overlapping_boxes_of_separable_footprints_are_split_by_a_line_through_the_gap():
+    scene = two_objects(gap=0.1)
+    boxes = target_boxes(scene.frame, CutParams())
+    assert boxes["object"].plan_overlaps(boxes[1])
+    local = scene.points @ np.array(scene.frame.axes).T
+
+    units, cell = plan_units(scene.frame, local, scene.points[:, 2], CutParams())
+
+    assert [u.label for u in units] == ["object", "neighbour-1"]
+    (line, _), *_ = units[0].lines
+    assert (line.first, line.second) == ("object", "neighbour-1")
+    assert line.angle_deg == pytest.approx(YAW_DEG, abs=0.5)
+    # Through the middle of the gap between A's front face (0.3 along the yaw) and B's back.
+    assert line.offset == pytest.approx(A_SIZE[0] / 2 + 0.05, abs=2 * cell)
+    assert line.gap == pytest.approx(0.1, abs=3 * cell)
+
+
+def test_the_line_is_deterministic():
+    scene = two_objects(gap=0.1)
+    local = scene.points @ np.array(scene.frame.axes).T
+    first = plan_units(scene.frame, local, scene.points[:, 2], CutParams())[0][0].lines[0][0]
+    again = plan_units(scene.frame, local, scene.points[:, 2], CutParams())[0][0].lines[0][0]
+    assert first == again
+
+
+def test_no_gap_without_a_footprint_on_each_side():
+    params = CutParams()
+    some = np.array([[0.0, 0.0]] * 5)
+    assert find_gap(some, np.empty((0, 2)), np.empty((0, 2)), cell=0.01, params=params) is None
+    # B's footprint surrounds A's: no line puts them on opposite sides.
+    ring = np.array([[np.cos(t), np.sin(t)] for t in np.linspace(0, 2 * np.pi, 400)])
+    centre = np.repeat(np.array([[0.0, 0.0]]), 5, axis=0)
+    assert (
+        find_gap(centre, np.repeat(ring, 3, 0), np.empty((0, 2)), cell=0.01, params=params) is None
+    )
+
+
+# --- cutting clouds -------------------------------------------------------------------------
+
+
+def test_close_objects_are_cut_apart_with_the_floor_removed(job: Job):
+    scene = two_objects(gap=0.1)
+    cloud = _cloud(job, scene)
+
+    recorded = _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", cloud)], ("object", 1))
+
+    by_label = {d.label: d for d in recorded.deliverables}
+    assert set(by_label) == {"object", "neighbour-1"}
+    for label, colour, expected in (("object", 1, 220), ("neighbour-1", 2, 40)):
+        deliverable = by_label[label]
+        assert deliverable.method == "line" and len(deliverable.lines) == 1
+        (cut,) = deliverable.files
+        colours = _colours_of(cut.resolve(job))
+        assert len(colours) == _expected(scene, colour).sum()
+        assert set(map(int, colours[:, 0])) == {expected}  # only its own points, no floor
+    a = by_label["object"].files[0]
+    # The yawed box's extent along the frame's axes; heights above the floor.
+    yaw = np.radians(YAW_DEG)
+    depth = A_SIZE[0] * np.cos(yaw) + A_SIZE[1] * np.sin(yaw)
+    assert a.dimensions[0] == pytest.approx(depth, abs=0.03)
+    assert a.top_above_floor == pytest.approx(A_SIZE[2], abs=0.01)
+    assert by_label["neighbour-1"].files[0].top_above_floor == pytest.approx(B_SIZE[2], abs=0.01)
+
+
+def test_apart_objects_are_box_crops(job: Job):
+    scene = two_objects(gap=1.2)
+    boxes = target_boxes(scene.frame, CutParams())
+    assert not boxes["object"].plan_overlaps(boxes[1])
+
+    recorded = _cut(job, scene, [Source(3, "dense_cloud", "openmvs", _cloud(job, scene))])
+
+    (deliverable,) = recorded.deliverables
+    assert (deliverable.label, deliverable.method, deliverable.lines) == ("object", "box", ())
+    assert len(_colours_of(deliverable.files[0].resolve(job))) == _expected(scene, 1).sum()
+
+
+def test_touching_objects_are_delivered_together_and_say_so(job: Job):
+    scene = two_objects(gap=0.0)
+
+    recorded = _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))])
+
+    (deliverable,) = recorded.deliverables
+    assert deliverable.label == "object+neighbour-1"
+    assert deliverable.method == "combined" and deliverable.targets == ("object", 1)
+    assert any("touch" in n for n in deliverable.notes)
+    expected = _expected(scene, 1) | _expected(scene, 2)
+    assert len(_colours_of(deliverable.files[0].resolve(job))) == expected.sum()
+
+
+# --- cutting meshes -------------------------------------------------------------------------
+
+
+def test_a_textured_meshroom_mesh_is_cut_in_the_sfm_frame_with_uvs_and_an_opaque_mtl(job: Job):
+    scene = two_objects(gap=0.1)
+    folder = job.paths.root / "cache" / "Texturing" / ("d" * 40)
+    folder.mkdir(parents=True)
+    Image.new("RGB", (8, 8), (200, 10, 10)).save(folder / "texture_1001.png")
+    Image.new("RGB", (8, 8), (10, 10, 200)).save(folder / "other_texture.png")
+    obj = folder / "texturedMesh.obj"
+    write_box_meshes(obj, scene, lift=0.02, meshroom=True, texture="texture_1001.png")
+    cloud = Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))
+
+    # The cloud's points place the line; the mesh's eight corners alone could not.
+    recorded = _cut(job, scene, [cloud, Source(4, "textured_mesh", "meshroom", obj)])
+
+    deliverable = recorded.deliverables[0]
+    assert deliverable.method == "line"
+    _, cut = deliverable.files
+    assert (cut.role, cut.engine, cut.experiment, cut.faces) == ("textured_mesh", "meshroom", 4, 12)
+    mesh = read_obj(cut.resolve(job), frame="sfm")
+    assert len(mesh.vertices) == 8 and mesh.uvs is not None and mesh.materials == ("red_paint",)
+    # In the SfM frame: A's corners, not Meshroom's flipped ones.
+    assert mesh.vertices[:, 2].min() == pytest.approx(0.02) and mesh.vertices[:, 2].max() > 0.7
+    mtl = cut.resolve(job).parent / "texturedMesh.mtl"
+    text = mtl.read_text()
+    assert "d 1.0" in text and "Tr" not in text and "blue_paint" not in text
+    names = {Path(c.path).name for c in cut.companions}
+    assert names == {"texturedMesh.mtl", "texture_1001.png"}
+    assert cut.top_above_floor == pytest.approx(0.02 + A_SIZE[2], abs=1e-6)
+    for preview in (cut.plan_preview, cut.side_preview):
+        with Image.open(preview.resolve(job)) as image:
+            assert max(image.size) <= CutParams().preview_side
+
+
+def test_mesh_faces_touching_the_floor_are_dropped(job: Job):
+    scene = two_objects(gap=1.2)
+    obj = job.paths.root / "cache" / "RefineMesh" / ("e" * 40) / "refined.obj"
+    obj.parent.mkdir(parents=True)
+    write_box_meshes(obj, scene, lift=0.0, meshroom=False, texture=None)
+
+    recorded = _cut(job, scene, [Source(5, "mesh", "openmvs", obj)])
+
+    (deliverable,) = recorded.deliverables
+    (cut,) = deliverable.files
+    # Every side face has corners on the floor; only the top's two triangles are kept.
+    assert (cut.faces, cut.points) == (2, 4)
+
+
+def test_a_source_with_nothing_inside_the_cut_is_noted(job: Job):
+    scene = two_objects(gap=1.2)
+    obj = job.paths.root / "cache" / "RefineMesh" / ("e" * 40) / "refined.obj"
+    obj.parent.mkdir(parents=True)
+    write_box_meshes(obj, scene, lift=0.0, meshroom=False, texture=None)
+
+    recorded = _cut(job, scene, [Source(5, "mesh", "openmvs", obj)], min_floor_cut=1.0)
+
+    (deliverable,) = recorded.deliverables
+    assert deliverable.files == ()
+    assert deliverable.notes == ("mesh-openmvs-e5: no faces inside the cut",)
+
+
+# --- recording, retention -------------------------------------------------------------------
+
+
+def test_cuts_are_written_once_recorded_and_counted_in_disk_usage(job: Job):
+    scene = two_objects(gap=0.1)
+    source = Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))
+
+    first = _cut(job, scene, [source])
+    second = _cut(job, scene, [source])
+
+    assert (first.version, second.version) == (1, 2)
+    assert first.folder == "deliverables/1" and second.folder == "deliverables/2"
+    assert DELIVERABLES.load(job, 1) == first
+    assert job.ledger.entries()[-1].action == "deliverables.recorded"
+    assert job.ledger.entries()[-1].reason == "deliver the objects"
+    assert not list((deliverables_dir(job.paths) / ".staging").iterdir())
+    assert check_deliverables(job, first) == ()
+    assert job_usage(job.paths).deliverables > 0
+    assert (job.paths.root / first.overview.path).is_file()
+
+
+def test_the_cuts_outlive_their_source(job: Job):
+    scene = two_objects(gap=0.1)
+    cloud = _cloud(job, scene)
+    recorded = _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", cloud)])
+
+    cloud.unlink()
+
+    problems = check_deliverables(job, recorded)
+    assert len(problems) == 1 and problems[0].startswith("source ")
+    assert recorded.deliverables[0].files[0].problem(job) is None
+
+
+def test_unknown_targets_and_missing_sources_are_refused(job: Job):
+    scene = two_objects(gap=0.1)
+    cloud = _cloud(job, scene)
+    with pytest.raises(DeliverableError, match="not in object frame 1; its targets: object, 1"):
+        _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", cloud)], ("object", 7))
+    with pytest.raises(DeliverableError, match="is missing"):
+        _cut(job, scene, [Source(3, "dense_cloud", "openmvs", cloud.with_name("gone.ply"))])

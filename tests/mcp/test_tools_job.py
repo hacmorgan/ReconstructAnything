@@ -38,6 +38,9 @@ MUTATING = {
     "record_goal_verdict",
     "request_approval",
     "record_relayed_approval",
+    "cut_deliverables",
+    "write_report",
+    "end_job",
 }
 READ_ONLY = {
     "list_jobs",
