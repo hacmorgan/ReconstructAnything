@@ -9,9 +9,10 @@ reasons a reader can follow later: what you saw and why it leads to this step.
 
 ## The loop
 
-1. `create_job` over the images (the user's prompt and goals in their words), then
-   `inspect_capture`, a few `sample_images` if the findings need eyes, and
-   `record_scene_assessment` with your confidence in each trait and your open doubts.
+1. `create_job` over the images (the user's prompt and goals in their words); it already
+   inspects the capture and returns the findings (`inspect_capture` reads them again). Then a
+   few `sample_images` if the findings need eyes, and `record_scene_assessment` with your
+   confidence in each trait and your open doubts.
 2. If the user stated goals, `set_goals` (keep their words in `stated`).
 3. S1 (sparse): `list_recipes` / `describe_recipe`, `propose_experiment`, `start_experiment`,
    `wait_for_experiment`, `get_evidence`.
@@ -55,8 +56,9 @@ image costs one from the job's image budget.
   estimate exceeds what remains is refused without a recorded approval.
 - **The image budget** is advisory: every image-returning tool reports `images_used` and
   `images_remaining`. Plan your images; at zero, stop asking for them unless the user agrees.
-- **The token budget** is advisory and not measured by the server: keep calls lean (tier 1
-  first, no repeated images, no re-reading what you already have) and watch `get_job_status`.
+- **The token budget** is advisory and the server does not measure tokens, so it cannot
+  tell you what you have spent: keep calls lean (tier 1 first, no repeated images, no
+  re-reading what you already have).
 
 ## Proceed or ask
 
@@ -123,7 +125,8 @@ Stop when one holds, and say which:
    meshes of either engine, all of the accepted frame's solve. Look at the sheet: each target
    should hold only itself; where targets touch, the cut is combined and says so; tell the user.
    Use `margin` if a cut misses parts outside the sparse box. Cut before ending: ending prunes
-   superseded experiments' outputs.
+   superseded experiments' outputs. Cuts are never pruned on their own; `prune_deliverables`
+   deletes superseded cut sets (all but the latest and any a report lists).
 3. `end_job` with the best experiment, the stop reason, a summary for the user, capture advice
    and open issues, and a note on any experiment worth one. It auto-prunes failed and
    superseded experiments to evidence-only and writes the report (`jobs://{job_id}/report`):

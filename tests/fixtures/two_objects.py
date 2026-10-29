@@ -191,3 +191,36 @@ def write_box_meshes(
             f"map_Kd {texture}\n\n"
             "newmtl blue_paint\nKd 1 1 1\nTr 1.000000\nmap_Kd other_texture.png\n"
         )
+
+
+def contained(spacing: float = 0.01) -> TwoObjects:
+    """A small box B in an empty corner of A's yawed footprint's axis-aligned bounds: B's
+    whole box is inside A's in plan view, yet a line separates their footprints."""
+    scene = two_objects(gap=1.2, spacing=spacing)
+    frame = scene.frame
+    low = np.array(frame.centre) - np.array(frame.half_extents)
+    b_centre = low[:2] + 0.08
+    b = box_surface(np.array([0.06, 0.06, 0.2]), b_centre, spacing / 2)
+    keep = scene.labels != 2
+    points = np.concatenate([scene.points[keep], b])
+    labels = np.concatenate([scene.labels[keep], np.full(len(b), 2)])
+    colors = np.array([FLOOR_GREY, RED, BLUE], dtype=np.uint8)[labels.astype(int)]
+    b_low, b_high = _bounds(b)
+    neighbour = frame.neighbours[0].model_copy(
+        update={
+            "points": len(b),
+            "centre": tuple(b.mean(axis=0)),
+            "low": tuple(b_low),
+            "high": tuple(b_high),
+            "sample": tuple(tuple(p) for p in b[:: max(1, len(b) // 64)]),
+            "inside_share": 1.0,
+        }
+    )
+    return TwoObjects(
+        points,
+        colors,
+        labels,
+        scene.a_centre,
+        b_centre,
+        frame.model_copy(update={"neighbours": (neighbour,)}),
+    )

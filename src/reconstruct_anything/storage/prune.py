@@ -34,6 +34,7 @@ the ledger entry.
 from __future__ import annotations
 
 import fcntl
+import logging
 import os
 import shutil
 import uuid
@@ -51,6 +52,8 @@ from .references import ResolveQueued, experiment_folders, folder_path
 from .retention import JOB_ENDED, PRUNED, Retention, StopReason, check_best, retention
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
+AUTO_PRUNE_REFUSED = "storage.auto-prune-refused"
+logger = logging.getLogger(__name__)
 
 
 class PruneRefusedError(RuntimeError):
@@ -447,5 +450,10 @@ def end_job(
                 auto=True,
             )
         except Exception as err:  # the end stands; a later default prune finishes the job
-            return EndedJob(best=best, prune_refused=f"{type(err).__name__}: {err}")
+            refused = f"{type(err).__name__}: {err}"
+            try:
+                job.log_event("server", AUTO_PRUNE_REFUSED, refused)
+            except Exception:  # a stale or failing ledger; the refusal is still returned
+                logger.warning("could not ledger the refused auto-prune", exc_info=True)
+            return EndedJob(best=best, prune_refused=refused)
     return EndedJob(best=best, prune=result)

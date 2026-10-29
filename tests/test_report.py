@@ -1,4 +1,5 @@
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from reconstruct_anything.report import (
     REPORT_WRITTEN,
     ExperimentNote,
     ReportContent,
+    check_content,
     render_report,
     write_report,
 )
@@ -85,9 +87,9 @@ def test_the_report_has_every_section_from_the_records_and_the_agents_words(job:
         stated="I want the legs",
         reason="the user said so",
     )
-    ended = end_job(job, best=2, outcome="capture-limited", reason="the legs never came")
+    end_job(job, best=2, outcome="capture-limited", reason="the legs never came")
 
-    text = render_report(job, CONTENT, ended=ended)
+    text = render_report(job, CONTENT)
 
     sections = _sections(text)
     assert list(sections) == [
@@ -121,6 +123,7 @@ def test_the_report_has_every_section_from_the_records_and_the_agents_words(job:
     assert "knee height" in sections["Capture advice"]
     assert "resonators" in sections["Open issues"]
     assert "Pruned to evidence-only: 1, 3, 5" in sections["Storage"]
+    assert "Auto-prune at the end: experiments 1, 3, 5 to evidence-only" in sections["Storage"]
     assert "None were cut." in sections["Per-object deliverables"]
 
 
@@ -168,3 +171,42 @@ def test_notes_on_unknown_experiments_are_refused(job: Job):
     )
     with pytest.raises(ValueError, match=r"notes on experiments \[9\]"):
         render_report(job, content)
+
+
+def test_a_refused_auto_prune_is_read_back_from_the_ledger(job: Job):
+    from reconstruct_anything.experiments._procs import try_run_lock
+
+    held = try_run_lock(job.paths.run_lock_file)
+    try:
+        ended = end_job(job, best=2, outcome="plateau", reason="no better")
+    finally:
+        os.close(held)
+    assert ended.prune_refused
+
+    header = render_report(job, CONTENT).split("\n## ")[0]
+    assert "**Auto-prune**: not done (PruneRefusedError: an engine run holds" in header
+
+
+def test_free_text_cannot_make_headings_or_break_list_items(job: Job):
+    content = ReportContent(
+        summary="Fine overall.\n# Not a heading\n> nor a quote",
+        capture_advice=("Shoot the legs\n# again\nfrom below",),
+        open_issues=("#3 is missing",),
+    )
+
+    text = render_report(job, content)
+
+    sections = _sections(text)
+    assert list(sections)[0] == "Summary" and "Not a heading" not in list(sections)
+    assert "\\# Not a heading\n\\> nor a quote" in sections["Summary"]
+    assert "- Shoot the legs # again from below" in sections["Capture advice"]
+    assert "- \\#3 is missing" in sections["Open issues"]
+
+
+def test_check_content_refuses_unknown_experiments(job: Job):
+    content = CONTENT.model_copy(
+        update={"experiment_notes": (ExperimentNote(experiment=9, note="x"),)}
+    )
+    with pytest.raises(ValueError, match=r"notes on experiments \[9\]"):
+        check_content(job, content)
+    check_content(job, CONTENT)

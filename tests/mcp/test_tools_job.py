@@ -41,6 +41,7 @@ MUTATING = {
     "cut_deliverables",
     "write_report",
     "end_job",
+    "prune_deliverables",
 }
 READ_ONLY = {
     "list_jobs",

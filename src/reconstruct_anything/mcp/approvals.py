@@ -46,6 +46,8 @@ from .services import Services, tool_errors
 from .tools_job import JobId, Reason
 
 Decision = Literal["approved", "declined"]
+# The question the agent is to relay, ledgered so the relayed answer is stored with it.
+RELAYED_QUESTION = "approval.question-relayed"
 DECLINED = "declined in the dialog"
 CANCELLED = "cancelled the dialog, or it was dismissed unanswered"
 UNTICKED = "accepted the dialog without ticking approve"
@@ -167,6 +169,14 @@ def _awaiting(job: Job, experiment_id: int) -> Experiment:
     return experiment
 
 
+def _relayed_question(job: Job, subject: str | None) -> str | None:
+    """The latest question request_approval gave the agent to relay on `subject`."""
+    for entry in reversed(job.ledger.entries()):
+        if entry.action == RELAYED_QUESTION and entry.details.get("subject") == subject:
+            return entry.details["message"]
+    return None
+
+
 def _record_general(job: Job, approval: Approval, reason: str) -> None:
     with job.locked():
         job.check_current()
@@ -236,6 +246,18 @@ def register(server: MCPServer, services: Services) -> None:
                     "request_approval again",
                 }
         if unsupported:
+            with job.locked():
+                job.check_current()
+                job.log_event(
+                    "agent",
+                    RELAYED_QUESTION,
+                    reason,
+                    {
+                        "subject": asked.subject,
+                        "experiment": asked.experiment,
+                        "message": asked.message,
+                    },
+                )
             return {
                 "experiment": asked.experiment,
                 "state": None if requested is None else requested.state,
@@ -297,12 +319,17 @@ def register(server: MCPServer, services: Services) -> None:
             )
         _one_subject(experiment, question)
         job = services.job(job_id)
+        subject = f"start experiment {experiment}" if experiment is not None else question
+        asked = _relayed_question(job, subject)
+        if asked is None and question is not None:
+            asked = _general_question(job, question, reason, evidence).message
         approval_kwargs: dict[str, Any] = {
             "decision": decision,
             "source": "relayed by agent",
             "timestamp": job.clock(),
             "user_answer": user_answer,
-            "evidence": evidence,
+            # As for a dialog, the question's text is the last item.
+            "evidence": (*evidence, asked) if asked else evidence,
         }
         if experiment is not None:
             current = get_experiment(job, experiment)

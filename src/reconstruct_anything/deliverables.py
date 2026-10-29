@@ -11,10 +11,13 @@ their boxes. When they do overlap, the cut is a plane along the floor normal, wh
 plan view, through the gap between their footprints:
 
 - Every point of every source that is above the floor and inside either box is placed on a plan
-  grid (`cells_across` cells across the pair's boxes). Cells inside only one target's box are
-  that target's footprint; cells inside both are unclaimed. A cell counts only with at least
+  grid (`cells_across` cells across the pair's boxes). A cell counts only with at least
   `min_cell_points` points and `min_cell_share` of the median occupied cell's: dense clouds
-  have floaters in the gaps.
+  have floaters in the gaps. Counted cells that touch form components, and each component goes
+  whole to the target it is evidently part of: one whose sparse cluster's sample points are in
+  it, or with a real share of its cells inside only that target's box. Components with
+  evidence for both or neither stay unclaimed. So a neighbour whose box sits inside the
+  object's (tucked under an overhang) still has a footprint of its own points.
 - For each line direction (every `angle_step_deg`, then refined around the best), the line must
   have one footprint wholly on each side; among the unclaimed cells between the two footprints
   it goes through the widest empty strip. The direction with the widest strip wins (the lowest
@@ -30,10 +33,14 @@ The same lines apply to every source, so a cloud and a mesh of one target are cu
 (Meshroom's OBJ meshes are flipped back), and recorded as a versioned document. Clouds are
 binary PLY. Meshes are OBJ with only the faces whose three corners are kept, their UVs and
 materials; a textured mesh gets its own folder with an opaque MTL (`d 1.0`: OpenMVS writes
-`Tr 1`, which some viewers read as fully transparent) and the textures its kept materials use.
+`Tr 1`, which some viewers read as fully transparent) and the textures its kept materials use,
+hard-linked where the filesystem allows. A source whose MTL or textures cannot be used is cut
+untextured, with a note.
 Each file has a plan-view and a side-view preview, its dimensions along the frame axes and its
-top's height above the floor, in model units (there is no scale). Pruning never deletes them:
-they are copies, so they outlive the experiments they were cut from.
+top's height above the floor, in model units (there is no scale). Pruning experiments never
+deletes them: they are copies, so they outlive the experiments they were cut from.
+`prune_deliverables` deletes superseded sets (all but the latest and those a report cites),
+and a cut is refused when its upper-bound size would break the disk floor or quota.
 """
 
 from __future__ import annotations
@@ -55,11 +62,13 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 from .alicevision import Mesh, MeshFrame, OutputFormatError, read_obj, read_ply_points
 from .evaluation.dense_cloud import write_ply
 from .evaluation.evidence import Artefact, FileRef
-from .evaluation.object_frame import ObjectFrame, SfmIdentity, Target
-from .evaluation.outputs import read_mtl_textures, read_texture
+from .evaluation.object_frame import ObjectFrame, SfmIdentity, Target, voxel_components
+from .evaluation.outputs import read_texture
 from .job import Actor, DocumentStore, Job, JobPaths
 from .render.cameras import Vec3, as_vec3
+from .storage.policy import StoragePolicy, check_disk, format_bytes
 from .storage.retention import retention
+from .storage.usage import job_usage
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
@@ -200,6 +209,9 @@ def latest_deliverables(job: Job) -> DeliverableSet | None:
 def check_deliverables(job: Job, recorded: DeliverableSet) -> tuple[str, ...]:
     """Cut files that are missing or changed, and sources that went since (pruned or
     archived sources are fine: the cuts are copies)."""
+    pruned = pruned_deliverables(job)
+    if recorded.version in pruned:
+        return (f"deliverables {recorded.version} were {pruned[recorded.version]}",)
     problems = []
     for deliverable in recorded.deliverables:
         for cut in deliverable.files:
@@ -326,18 +338,85 @@ class Gap:
     width: float
 
 
-def _cell_counts(plan: np.ndarray, origin: np.ndarray, cell: float):
-    if not len(plan):
-        return np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.int64)
-    index = np.floor((plan - origin) / cell).astype(np.int64)
-    return np.unique(index, axis=0, return_counts=True)
+# A component is a target's when that target's seeds are in it, or this share of its cells
+# holds points inside only that target's box, and the other target has neither.
+_REGION_SHARE = 0.1
+_TIE = 1e-9
+
+
+def _codes(cells: np.ndarray) -> np.ndarray:
+    return cells[:, 0].astype(np.int64) * (1 << 32) + cells[:, 1].astype(np.int64)
+
+
+def _seed_codes(seeds: np.ndarray | None, origin: np.ndarray, cell: float) -> np.ndarray:
+    """The plan cells of `seeds`, and their eight neighbours (a seed may sit beside the
+    densely seen cells)."""
+    if seeds is None or not len(seeds):
+        return np.empty(0, dtype=np.int64)
+    index = np.floor((seeds - origin) / cell).astype(np.int64)
+    rings = [index + np.array([dx, dy]) for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+    return np.unique(_codes(np.concatenate(rings)))
+
+
+def footprints(
+    plan_a: np.ndarray,
+    plan_b: np.ndarray,
+    plan_shared: np.ndarray,
+    *,
+    cell: float,
+    params: CutParams,
+    seeds_a: np.ndarray | None = None,
+    seeds_b: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Plan cell centres of a's footprint, b's, and the unclaimed cells.
+
+    `plan_a` and `plan_b` are points inside only a's or only b's box, `plan_shared` points
+    inside both. Cells with too few points are dropped; the rest form connected components
+    (touching cells, diagonals included), and each component goes whole to the target it is
+    evidently part of: one whose seeds (its sparse cluster's sample) are in it, or with a
+    real share of its cells inside only that target's box. A component with evidence for
+    both, or for neither, stays unclaimed. So a target whose box sits inside the other's
+    still has a footprint, from its own points.
+    """
+    empty = np.empty((0, 2))
+    points = np.concatenate([p.reshape(-1, 2) for p in (plan_a, plan_b, plan_shared)])
+    if not len(points):
+        return empty, empty, empty
+    kind = np.repeat([0, 1, 2], [len(plan_a), len(plan_b), len(plan_shared)])
+    origin = points.min(axis=0)
+    index = np.floor((points - origin) / cell).astype(np.int64)
+    cells, inverse, counts = np.unique(index, axis=0, return_inverse=True, return_counts=True)
+    inverse = inverse.reshape(-1)
+    minimum = max(params.min_cell_points, params.min_cell_share * float(np.median(counts)))
+    keep = counts >= minimum
+    only_a = np.bincount(inverse[kind == 0], minlength=len(cells)) > 0
+    only_b = np.bincount(inverse[kind == 1], minlength=len(cells)) > 0
+    kept = np.flatnonzero(keep)
+    if not len(kept):
+        return empty, empty, empty
+    labels = voxel_components(
+        np.column_stack([cells[kept] + 0.5, np.zeros(len(kept))]).astype(np.float64), 1.0
+    )
+    codes = _codes(cells[kept])
+    hit_a = np.isin(codes, _seed_codes(seeds_a, origin, cell))
+    hit_b = np.isin(codes, _seed_codes(seeds_b, origin, cell))
+    owner = np.full(len(kept), 2)
+    for label in range(int(labels.max()) + 1):
+        members = labels == label
+        evidence_a = hit_a[members].any() or only_a[kept[members]].mean() >= _REGION_SHARE
+        evidence_b = hit_b[members].any() or only_b[kept[members]].mean() >= _REGION_SHARE
+        if evidence_a != evidence_b:
+            owner[members] = 0 if evidence_a else 1
+    centres = origin + (cells[kept] + 0.5) * cell
+    return centres[owner == 0], centres[owner == 1], centres[owner == 2]
 
 
 def _widest(
     a: np.ndarray, b: np.ndarray, shared: np.ndarray, angles_deg: np.ndarray
 ) -> tuple[float, float, float] | None:
     """(width, offset, angle) of the widest empty strip between footprints `a` (below the
-    line) and `b`, over `angles_deg`; None when no direction has them apart."""
+    line) and `b`, over `angles_deg` (ascending, so a tie goes to the lowest angle); None
+    when no direction has them apart."""
     best = None
     for start in range(0, len(angles_deg), _ANGLE_CHUNK):
         chunk = angles_deg[start : start + _ANGLE_CHUNK]
@@ -355,7 +434,8 @@ def _widest(
             stops = np.concatenate([[top_a[k]], inner, [bottom_b[k]]])
             widths = np.diff(stops)
             j = int(np.argmax(widths))
-            if best is None or widths[j] > best[0]:
+            # Widths equal to within rounding are a tie, which the lower angle keeps.
+            if best is None or widths[j] > best[0] + _TIE:
                 best = (float(widths[j]), float((stops[j] + stops[j + 1]) / 2), float(chunk[k]))
     return best
 
@@ -367,18 +447,15 @@ def find_gap(
     *,
     cell: float,
     params: CutParams,
+    seeds_a: np.ndarray | None = None,
+    seeds_b: np.ndarray | None = None,
 ) -> Gap | None:
-    """The plan-view line through the widest strip between footprint `a` (kept below it) and
-    `b`, with the unclaimed points `shared` in between; None when the footprints cannot be
-    put on opposite sides of any line (an empty footprint included)."""
-    stack = [p for p in (plan_a, plan_b, plan_shared) if len(p)]
-    if not len(plan_a) or not len(plan_b):
-        return None
-    origin = np.min([p.min(axis=0) for p in stack], axis=0)
-    counted = [_cell_counts(p, origin, cell) for p in (plan_a, plan_b, plan_shared)]
-    everything = np.concatenate([counts for _, counts in counted])
-    minimum = max(params.min_cell_points, params.min_cell_share * float(np.median(everything)))
-    a, b, shared = (origin + (cells[counts >= minimum] + 0.5) * cell for cells, counts in counted)
+    """The plan-view line through the widest strip between a's footprint (kept below it) and
+    b's (`footprints`), among the unclaimed cells; None when the footprints cannot be put on
+    opposite sides of any line (an empty footprint included)."""
+    a, b, shared = footprints(
+        plan_a, plan_b, plan_shared, cell=cell, params=params, seeds_a=seeds_a, seeds_b=seeds_b
+    )
     if not len(a) or not len(b):
         return None
     coarse = _widest(a, b, shared, np.arange(0.0, 360.0, params.angle_step_deg))
@@ -386,11 +463,14 @@ def find_gap(
         return None
     step = params.angle_step_deg
     fine_angles = coarse[2] + np.arange(-step, step + 1e-9, params.refine_step_deg)
-    fine = _widest(a, b, shared, np.mod(np.round(fine_angles, 9), 360.0))
-    width, offset, angle = coarse if fine is None or fine[0] <= coarse[0] else fine
+    fine = _widest(a, b, shared, np.unique(np.mod(np.round(fine_angles, 9), 360.0)))
+    candidates = [coarse] if fine is None else [coarse, fine]
+    widest = max(c[0] for c in candidates)
+    width, offset, angle = min((c for c in candidates if c[0] >= widest - _TIE), key=lambda c: c[2])
     theta = np.radians(angle)
-    # Cell centres stand for points up to half a cell either side of them.
-    return Gap(np.array([np.cos(theta), np.sin(theta)]), offset, angle, width - cell)
+    # Cell centres stand for points up to half a cell either side, along both grid axes.
+    slack = cell * (abs(np.cos(theta)) + abs(np.sin(theta)))
+    return Gap(np.array([np.cos(theta), np.sin(theta)]), offset, angle, max(0.0, width - slack))
 
 
 @dataclass
@@ -448,6 +528,12 @@ def plan_units(
     wanted = set(requested)
     units = [Unit(frozenset({t}), (boxes[t],)) for t in frame_targets(frame)]
     gaps: dict[tuple[frozenset[Target], frozenset[Target]], tuple[Gap | None, float]] = {}
+    axes = np.array(frame.axes)
+    samples = {n.id: np.array(n.sample).reshape(-1, 3) @ axes.T for n in frame.neighbours}
+
+    def seeds(unit: Unit) -> np.ndarray:
+        found = [samples[t][:, :2] for t in unit.targets if t in samples]
+        return np.concatenate(found) if found else np.empty((0, 2))
 
     def gap_between(u: Unit, v: Unit) -> tuple[Gap | None, float]:
         key = (u.targets, v.targets)
@@ -463,6 +549,8 @@ def plan_units(
                 plan[in_u & in_v],
                 cell=cell,
                 params=params,
+                seeds_a=seeds(u),
+                seeds_b=seeds(v),
             )
             gaps[key] = (found, cell)
         return gaps[key]
@@ -525,8 +613,19 @@ def plan_units(
                 angle_deg=gap.angle_deg,
                 gap=gap.width,
             )
-            u.lines.append((line, _Side(gap.normal, gap.offset, below=True)))
-            v.lines.append((line, _Side(gap.normal, gap.offset, below=False)))
+            u_side = _Side(gap.normal, gap.offset, below=True)
+            v_side = _Side(gap.normal, gap.offset, below=False)
+            u.lines.append((line, u_side))
+            v.lines.append((line, v_side))
+            in_u, in_v = u.contains(local) & above, v.contains(local) & above
+            plan = local[:, :2]
+            for unit, side, own, other in ((u, u_side, in_u, in_v), (v, v_side, in_v, in_u)):
+                alone = own & ~other
+                wrong = int((alone & ~side.keeps(plan)).sum())
+                unit.notes.append(
+                    f"line {line.first} | {line.second}: {wrong} of {int(alone.sum())} points "
+                    f"inside only {unit.label}'s box fall on the other side and are cut away"
+                )
     return units
 
 
@@ -610,6 +709,7 @@ def write_obj(
     remapped = remapped.reshape(-1, 3) + 1
     textured = mtllib is not None and mesh.uvs is not None and mesh.face_uvs is not None
     with path.open("w", encoding="ascii") as f:
+        f.write("# SfM frame (reconstruct-anything deliverable)\n")
         if textured:
             f.write(f"mtllib {mtllib}\n")
         np.savetxt(f, mesh.vertices[used], fmt="v %.6f %.6f %.6f")
@@ -636,48 +736,96 @@ def write_obj(
     return len(used), len(faces), used
 
 
-def write_opaque_mtl(source_mtl: Path, materials: Iterable[str], folder: Path) -> list[Path]:
-    """`materials` from `source_mtl` into `folder`, opaque, with their texture images copied
-    beside it; returns the files written (the MTL first)."""
-    wanted = set(materials)
-    blocks: dict[str, list[str]] = {}
-    current: list[str] | None = None
-    for line in source_mtl.read_text().splitlines():
-        head, _, rest = line.strip().partition(" ")
+# Texture-map statements whose last token is an image file.
+_MAP_HEADS = ("bump", "disp", "decal", "refl")
+# Transparency in any form: the cut MTL is opaque (`d 1.0`).
+_DROPPED = ("Tr", "d", "map_d", "map_Tr")
+
+
+@dataclass(frozen=True)
+class Material:
+    """One MTL material: its statements, with each texture map resolved to its image."""
+
+    name: str
+    # (statement, its options, the image) per map, and every other kept statement as is.
+    maps: tuple[tuple[str, tuple[str, ...], Path], ...]
+    other: tuple[str, ...]
+
+    @property
+    def colour_texture(self) -> Path | None:
+        return next((path for head, _, path in self.maps if head == "map_Kd"), None)
+
+
+def read_materials(mtl: Path) -> dict[str, Material]:
+    """The materials of an MTL; DeliverableError if it cannot be read or a texture path
+    leaves its folder (a cut copies each texture beside its own MTL)."""
+    try:
+        text = mtl.read_text(encoding="utf-8", errors="replace")
+    except OSError as err:
+        raise DeliverableError(f"{mtl} cannot be read: {err}") from None
+    folder = mtl.parent.resolve()
+    found: dict[str, tuple[list, list]] = {}
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        head, _, rest = line.partition(" ")
         if head == "newmtl":
-            current = blocks.setdefault(rest.strip(), []) if rest.strip() in wanted else None
+            current = found.setdefault(rest.strip(), ([], []))
             continue
-        if current is not None and head not in ("Tr", "d") and line.strip():
-            current.append(line.strip())
-    missing = sorted(wanted - set(blocks))
+        if current is None or not line or line.startswith("#") or head in _DROPPED:
+            continue
+        if head.startswith("map_") or head in _MAP_HEADS:
+            tokens = rest.split()
+            if not tokens:
+                continue
+            path = (folder / tokens[-1]).resolve()
+            if not path.is_relative_to(folder):
+                raise DeliverableError(f"{mtl}: texture {tokens[-1]} is outside its folder")
+            current[0].append((head, tuple(tokens[:-1]), path))
+        else:
+            current[1].append(line)
+    return {name: Material(name, tuple(m), tuple(o)) for name, (m, o) in found.items()}
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    """Hard-link where the filesystem allows (textures run to hundreds of MB), else copy.
+    Safe for a write-once cut: nothing ever writes to either path again."""
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
+
+
+def write_opaque_mtl(
+    materials: dict[str, Material], wanted: Iterable[str], mtl: Path
+) -> list[Path]:
+    """The `wanted` materials as an opaque MTL at `mtl`, with their textures beside it;
+    returns the files written (the MTL first)."""
+    wanted = set(wanted)
+    missing = sorted(wanted - set(materials))
     if missing:
-        raise DeliverableError(f"{source_mtl} has no material(s) {missing}")
+        raise DeliverableError(f"the MTL has no material(s) {missing}")
     written: list[Path] = []
-    copied: dict[str, Path] = {}
+    placed: dict[str, Path] = {}
     lines: list[str] = []
-    for name in sorted(blocks):
+    for name in sorted(wanted):
+        material = materials[name]
         lines.append(f"newmtl {name}")
-        for line in blocks[name]:
-            head, _, rest = line.partition(" ")
-            if head.startswith("map_") or head in ("bump", "disp", "decal", "refl"):
-                tokens = rest.split()
-                texture = source_mtl.parent / tokens[-1]
-                base = texture.name
-                if copied.get(base, texture) != texture:
-                    raise DeliverableError(
-                        f"{source_mtl}: two textures named {base} in different folders"
-                    )
-                if base not in copied:
-                    if not texture.is_file():
-                        raise DeliverableError(f"{source_mtl}: texture {texture} is missing")
-                    shutil.copyfile(texture, folder / base)
-                    copied[base] = texture
-                    written.append(folder / base)
-                line = " ".join([head, *tokens[:-1], base])
-            lines.append(line)
-        lines.append("d 1.0")
-        lines.append("")
-    mtl = folder / source_mtl.name
+        lines.extend(material.other)
+        for head, options, path in material.maps:
+            if placed.get(path.name, path) != path:
+                raise DeliverableError(f"two textures named {path.name} in different folders")
+            if path.name not in placed:
+                if not path.is_file():
+                    raise DeliverableError(f"texture {path} is missing")
+                try:
+                    _link_or_copy(path, mtl.parent / path.name)
+                except OSError as err:
+                    raise DeliverableError(f"texture {path} cannot be read: {err}") from None
+                placed[path.name] = path
+                written.append(mtl.parent / path.name)
+            lines.append(" ".join([head, *options, path.name]))
+        lines += ["d 1.0", ""]
     mtl.write_text("\n".join(lines))
     return [mtl, *written]
 
@@ -685,7 +833,7 @@ def write_opaque_mtl(source_mtl: Path, materials: Iterable[str], folder: Path) -
 # --- previews -------------------------------------------------------------------------------
 
 
-def _face_colours(mesh: Mesh, keep: np.ndarray, mtl_dir: Path | None) -> np.ndarray:
+def _face_colours(mesh: Mesh, keep: np.ndarray, materials: dict[str, Material]) -> np.ndarray:
     """A colour per kept face: its texture at the face's mean UV, else Lambert shading."""
     faces = mesh.faces[keep]
     tri = mesh.vertices[faces]
@@ -695,12 +843,9 @@ def _face_colours(mesh: Mesh, keep: np.ndarray, mtl_dir: Path | None) -> np.ndar
     light = np.array([0.4, 0.3, 0.87])
     shade = 60 + 180 * np.abs(normal @ (light / np.linalg.norm(light)))
     colours = np.repeat(shade[:, None], 3, axis=1).astype(np.uint8)
-    if mtl_dir is None or mesh.uvs is None or mesh.face_uvs is None or mesh.mtllib is None:
+    if not materials or mesh.uvs is None or mesh.face_uvs is None:
         return colours
-    try:
-        textures = read_mtl_textures(mtl_dir / mesh.mtllib)
-    except OSError:
-        return colours
+    textures = {n: m.colour_texture for n, m in materials.items() if m.colour_texture}
     uv = mesh.uvs[mesh.face_uvs[keep]].mean(axis=1)
     materials = (
         mesh.face_materials[keep] if mesh.face_materials is not None else np.zeros(len(faces), int)
@@ -885,6 +1030,23 @@ class PreparedCut:
     notes: tuple[str, ...]
 
 
+_PREVIEW_BYTES = 8 << 20
+
+
+def _upper_bytes(source: _Loaded) -> int:
+    """Most one cut of a source can write: the source's size (a cut holds a subset, at no
+    more precision), and for a textured mesh its textures, should they have to be copied."""
+    size = source.ref.artefact.bytes
+    if source.mesh is not None and source.mesh.mtllib:
+        try:
+            materials = read_materials(source.path.parent / source.mesh.mtllib)
+        except DeliverableError:
+            return size
+        textures = {path for m in materials.values() for _, _, path in m.maps}
+        size += sum(p.stat().st_size for p in textures if p.is_file())
+    return size
+
+
 def _sweep_staging(root: Path) -> None:
     staging = root / _STAGING
     if not staging.is_dir():
@@ -908,10 +1070,13 @@ def prepare_cut(
     sources: Sequence[Source],
     requested: Sequence[Target] = ("object",),
     params: CutParams | None = None,
+    *,
+    policy: StoragePolicy | None = None,
 ) -> PreparedCut:
     """Cut every source to each requested target (or touching group) into a staging folder.
 
-    Sources must be of the frame's solve: the caller checks that (by experiment)."""
+    Sources must be of the frame's solve: the caller checks that (by experiment). With a
+    `policy`, refused when the cut's upper-bound size would break the disk floor or quota."""
     params = params or CutParams()
     known = frame_targets(frame)
     unknown = [t for t in requested if t not in known]
@@ -922,7 +1087,13 @@ def prepare_cut(
         )
     if not sources:
         raise DeliverableError("no sources to cut: name experiments with clouds or meshes")
-    loaded = [_load(job, s) for s in sources]
+    try:
+        loaded = [_load(job, s) for s in sources]
+    except FileNotFoundError as err:
+        raise DeliverableError(
+            f"a source went while it was read ({err.filename}); it may have been pruned "
+            "meanwhile: call again"
+        ) from None
     axes = np.array(frame.axes)
     cut = floor_cut(frame, params)
     reference = np.concatenate([s.points for s in loaded])
@@ -933,6 +1104,15 @@ def prepare_cut(
     ref_heights = frame.floor.heights(reference)
     units = plan_units(frame, requested, ref_local, ref_heights, params)
     wanted = [u for u in units if u.targets & set(requested)]
+    if policy is not None:
+        estimate = len(wanted) * (sum(_upper_bytes(s) for s in loaded) + _PREVIEW_BYTES)
+        disk = check_disk(policy, estimate, job_bytes=job_usage(job.paths).total)
+        if not disk.allowed:
+            raise DeliverableError(
+                f"cutting {len(wanted)} deliverable(s) may write up to "
+                f"{format_bytes(estimate)}: {disk.reason}. Free space (prune, or "
+                "prune_deliverables), or cut fewer sources"
+            )
 
     root = deliverables_dir(job.paths)
     _sweep_staging(root)
@@ -1014,32 +1194,39 @@ def _cut_unit(
             if not keep_faces.any():
                 notes.append(f"{stem}: no faces inside the cut")
                 continue
-            textured = artefact.role == "textured_mesh" and mesh.mtllib is not None
-            if textured:
-                mesh_folder = folder / stem
-                mesh_folder.mkdir()
-                out = mesh_folder / "mesh.obj"
-                assert mesh.mtllib is not None
+            materials, companions = {}, []
+            if artefact.role == "textured_mesh" and mesh.mtllib is not None:
                 used_materials = (
-                    {mesh.materials[i] for i in np.unique(mesh.face_materials[keep_faces])}
+                    {
+                        mesh.materials[i]
+                        for i in np.unique(mesh.face_materials[keep_faces])
+                        if i >= 0
+                    }
                     if mesh.face_materials is not None
                     else set()
                 )
-                companions = write_opaque_mtl(
-                    source.path.parent / mesh.mtllib, used_materials, mesh_folder
-                )
+                mesh_folder = folder / stem
+                mesh_folder.mkdir()
+                try:
+                    materials = read_materials(source.path.parent / mesh.mtllib)
+                    companions = write_opaque_mtl(
+                        materials, used_materials, mesh_folder / Path(mesh.mtllib).name
+                    )
+                except DeliverableError as err:
+                    shutil.rmtree(mesh_folder)
+                    materials, companions = {}, []
+                    notes.append(f"{stem}: cut untextured, its materials are unusable: {err}")
+            if companions:
+                out = mesh_folder / "mesh.obj"
                 count, faces, used = write_obj(out, mesh, keep_faces, mtllib=companions[0].name)
             else:
                 out = folder / f"{stem}.obj"
-                companions = []
                 count, faces, used = write_obj(out, mesh, keep_faces)
             kept_faces = mesh.faces[keep_faces]
             centroids = mesh.vertices[kept_faces].mean(axis=1)
             kept_local = centroids @ axes.T
             kept_heights = frame.floor.heights(centroids)
-            preview_colours = _face_colours(
-                mesh, keep_faces, source.path.parent if textured else None
-            )
+            preview_colours = _face_colours(mesh, keep_faces, materials)
             dims_local, dims_heights = local[used], heights[used]
         if source.mesh is None:
             dims_local, dims_heights = kept_local, kept_heights
@@ -1217,3 +1404,69 @@ def deliverables_sheet(job: Job, recorded: DeliverableSet, *, max_side: int) -> 
         y += max((i.height for i in row), default=0) + _SHEET_GUTTER
     sheet.thumbnail((max_side, max_side))
     return sheet
+
+
+# --- pruning superseded cuts ----------------------------------------------------------------
+
+DELIVERABLES_PRUNED = "deliverables.pruned"
+# `report.written` (report.py) names the deliverable set the report lists under this key.
+REPORT_CITES = "deliverables"
+
+
+def pruned_deliverables(job: Job) -> dict[int, str]:
+    """Each pruned deliverable set's version, and when and why it went."""
+    pruned = {}
+    for entry in job.ledger.entries():
+        if entry.action == DELIVERABLES_PRUNED:
+            for version in entry.details["versions"]:
+                pruned[version] = f"pruned on {entry.timestamp:%Y-%m-%d} (ledger entry {entry.seq})"
+    return pruned
+
+
+@dataclass(frozen=True)
+class DeliverablesPrune:
+    versions: tuple[int, ...]
+    kept: tuple[int, ...]
+    bytes: int
+
+
+def _folder_bytes(folder: Path) -> int:
+    return sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+def plan_deliverables_prune(job: Job) -> DeliverablesPrune:
+    """Superseded deliverable sets: all but the latest and any a written report cites."""
+    recorded = sorted(int(v) for v in DELIVERABLES.recorded(job))
+    cited = {
+        e.details.get(REPORT_CITES) for e in job.ledger.entries() if e.action == "report.written"
+    }
+    kept = {recorded[-1], *cited} & set(recorded) if recorded else set()
+    gone = pruned_deliverables(job)
+    versions = [v for v in recorded if v not in kept and v not in gone]
+    size = sum(_folder_bytes(deliverables_dir(job.paths) / str(v)) for v in versions)
+    return DeliverablesPrune(tuple(versions), tuple(sorted(kept)), size)
+
+
+def prune_deliverables(job: Job, *, actor: Actor, reason: str) -> DeliverablesPrune:
+    """Delete superseded deliverable sets' files (their records stay): ledgered first, then
+    each folder is renamed into `.trash` and deleted from there."""
+    with job.locked():
+        job.check_current()
+        plan = plan_deliverables_prune(job)
+        if not plan.versions:
+            return plan
+        job.log_event(
+            actor,
+            DELIVERABLES_PRUNED,
+            reason,
+            {"versions": list(plan.versions), "bytes": plan.bytes},
+        )
+        trash = job.paths.trash_dir
+        trash.mkdir(exist_ok=True)
+        for version in plan.versions:
+            folder = deliverables_dir(job.paths) / str(version)
+            if folder.exists():
+                moved = trash / f"deliverables-{version}-{uuid.uuid4().hex}"
+                os.rename(folder, moved)
+                shutil.rmtree(moved, ignore_errors=True)
+    return plan

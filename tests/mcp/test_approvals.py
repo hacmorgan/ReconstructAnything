@@ -167,6 +167,8 @@ def test_without_elicitation_the_agent_relays_the_question_and_the_reply(
     job = _job(jobs_root, job_id)
     (approval,) = job.record.approvals
     assert approval.user_answer == "Yes, run it, but nothing bigger."
+    # The question as relayed is stored with the answer, as a dialog's is.
+    assert approval.evidence == (asked["ask_the_user"],)
     assert job.ledger.entries()[-1].actor == "agent"
     started = client.ok("start_experiment", job_id=job_id, experiment=experiment, reason="r")
     assert started["approval"] == 0

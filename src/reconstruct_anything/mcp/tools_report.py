@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -25,13 +26,16 @@ from ..deliverables import (
     SourceRole,
     check_deliverables,
     deliverables_sheet,
+    plan_deliverables_prune,
     prepare_cut,
+    prune_deliverables,
     record_cut,
 )
 from ..evaluation.evidence import latest_evidence
 from ..evaluation.object_frame import OBJECT_FRAMES, ObjectFrame, accepted_object_frame
 from ..job import Job
-from ..report import ExperimentNote, ReportContent, write_report
+from ..report import ExperimentNote, ReportContent, check_content, write_report
+from ..storage.policy import format_bytes
 from ..storage.prune import EndedJob, end_job
 from ..storage.retention import StopReason
 from .services import Services, image_result, known, tool_errors
@@ -39,6 +43,8 @@ from .tools_evaluation import Located, locate
 from .tools_experiments import ExperimentId
 from .tools_job import JobId, Reason
 from .tools_storage import plan_summary
+
+logger = logging.getLogger(__name__)
 
 TargetId = Literal["object"] | Annotated[int, Field(ge=1)]
 Summary = Annotated[
@@ -221,7 +227,9 @@ def register(server: MCPServer, services: Services) -> None:
                     "comes from get_evidence on a Meshroom dense run)"
                 )
             sources.extend(found)
-        prepared = prepare_cut(job, frame, sources, targets, CutParams(margin=margin))
+        prepared = prepare_cut(
+            job, frame, sources, targets, CutParams(margin=margin), policy=services.policy
+        )
         recorded = record_cut(services.job(job_id), prepared, actor="agent", reason=reason)
         summary = deliverables_summary(job, recorded)
         if not show:
@@ -281,6 +289,7 @@ def register(server: MCPServer, services: Services) -> None:
         write the final report. Refused while a run is in flight. Cut deliverables first."""
         content = _content(summary, capture_advice, open_issues, experiment_notes or {})
         job = services.job(job_id)
+        check_content(job, content)
         ended = end_job(
             job,
             best=best,
@@ -291,8 +300,9 @@ def register(server: MCPServer, services: Services) -> None:
         )
         result: dict[str, Any] = {"ended": True, "outcome": outcome, **_ended_summary(ended)}
         try:
-            path = write_report(services.job(job_id), content, reason=reason, ended=ended)
+            path = write_report(services.job(job_id), content, reason=reason)
         except Exception as err:  # the end stands; the report can be written again
+            logger.warning("report after ending job %s failed", job_id, exc_info=True)
             result["report_error"] = (
                 f"{type(err).__name__}: {err}; the job has ended; call write_report to write it"
             )
@@ -300,3 +310,28 @@ def register(server: MCPServer, services: Services) -> None:
         result["report"] = str(path)
         result["resource"] = f"jobs://{job_id}/report"
         return result
+
+    @server.tool(name="prune_deliverables", structured_output=False)
+    @tool_errors
+    def prune_cuts(
+        job_id: JobId,
+        reason: Reason,
+        apply: Annotated[
+            bool, Field(description="Delete. Without it this is a dry run that deletes nothing.")
+        ] = False,
+    ) -> dict[str, Any]:
+        """Delete superseded deliverable sets: all but the latest and any a written report
+        lists (their records stay). Deliverables are never pruned otherwise, so this is how
+        their space is freed. A dry run unless apply=true."""
+        job = services.job(job_id, read_only=not apply)
+        plan = (
+            prune_deliverables(job, actor="agent", reason=reason)
+            if apply
+            else plan_deliverables_prune(job)
+        )
+        return {
+            "versions": list(plan.versions),
+            "kept": list(plan.kept),
+            "size": format_bytes(plan.bytes),
+            **({} if apply else {"dry_run": "nothing deleted; call again with apply=true"}),
+        }

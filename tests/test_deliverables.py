@@ -3,7 +3,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PIL import Image
-from two_objects import A_SIZE, B_SIZE, CELLS_ACROSS, YAW_DEG, two_objects, write_box_meshes
+from two_objects import (
+    A_SIZE,
+    B_SIZE,
+    CELLS_ACROSS,
+    YAW_DEG,
+    contained,
+    two_objects,
+    write_box_meshes,
+)
 
 from reconstruct_anything import deliverables
 from reconstruct_anything.alicevision import read_obj, read_ply_points
@@ -80,12 +88,66 @@ def test_overlapping_boxes_of_separable_footprints_are_split_by_a_line_through_t
     assert 0.1 - 3 * 0.0102 <= line.gap <= 0.1
 
 
+def test_a_neighbour_whose_box_is_inside_the_objects_is_still_separated(job: Job):
+    scene = contained()
+    boxes = target_boxes(scene.frame, PARAMS)
+    inside = (boxes[1].low[:2] >= boxes["object"].low[:2]).all() and (
+        boxes[1].high[:2] <= boxes["object"].high[:2]
+    ).all()
+    assert inside
+
+    cloud = Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))
+    recorded = _cut(job, scene, [cloud], ("object", 1))
+
+    by_label = {d.label: d for d in recorded.deliverables}
+    assert set(by_label) == {"object", "neighbour-1"}
+    assert by_label["object"].method == "line"
+    for label, colour, expected in (("object", 1, 220), ("neighbour-1", 2, 40)):
+        colours = _colours_of(by_label[label].files[0].resolve(job))
+        assert len(colours) == _expected(scene, colour).sum()
+        assert set(map(int, colours[:, 0])) == {expected}
+
+
 def test_the_line_is_deterministic():
     scene = two_objects(gap=0.1)
     local = scene.points @ np.array(scene.frame.axes).T
     first = plan_units(scene.frame, ["object"], local, scene.points[:, 2], PARAMS)[0]
     again = plan_units(scene.frame, ["object"], local, scene.points[:, 2], PARAMS)[0]
     assert first.lines and first.lines[0][0] == again.lines[0][0]
+
+
+def test_a_tie_goes_to_the_lowest_angle_even_across_zero(monkeypatch):
+    searched: list[np.ndarray] = []
+
+    def flat(a, b, shared, angles_deg):
+        searched.append(np.array(angles_deg))
+        return (1.0, 0.0, float(angles_deg[0]))  # every direction as good as any other
+
+    monkeypatch.setattr(deliverables, "_widest", flat)
+    a, b = np.zeros((5, 2)), np.full((5, 2), 1.0)
+
+    gap = find_gap(a, b, np.empty((0, 2)), cell=0.1, params=CutParams(min_cell_points=1))
+
+    coarse, fine = searched
+    assert (np.diff(coarse) > 0).all() and (np.diff(fine) > 0).all()
+    # The refinement around 0 degrees wraps to 359.x, searched after 0.0, 0.05, ...
+    assert fine[0] == 0.0 and fine[-1] > 359
+    assert gap is not None and gap.angle_deg == 0.0
+
+
+def test_the_gap_is_measured_conservatively_for_the_grid():
+    params = CutParams(min_cell_points=1, min_cell_share=0)
+    cell = 0.1
+    # Footprints 1.0 apart along x: a strip of 1.0 between cell centres at 0 degrees.
+    a = np.array([[0.05, y] for y in np.arange(0.05, 1, 0.1)])
+    b = a + [1.0, 0.0]
+    gap = find_gap(a, b, np.empty((0, 2)), cell=cell, params=params)
+    assert gap is not None and gap.angle_deg == 0.0
+    assert gap.width == pytest.approx(1.0 - cell)
+    narrow = find_gap(a, a + [0.2, 0.0], np.empty((0, 2)), cell=cell, params=params)
+    assert narrow is not None and narrow.width == pytest.approx(0.1)
+    # Neighbouring cells join one component, which neither footprint can claim alone.
+    assert find_gap(a, a + [0.1, 0.0], np.empty((0, 2)), cell=cell, params=params) is None
 
 
 def test_no_gap_without_a_footprint_on_each_side():
@@ -291,3 +353,87 @@ def test_a_texture_too_large_to_sample_leaves_the_preview_shaded(job: Job, monke
         "textured.mtl",
         "texture.png",
     }
+
+
+def _textured(job: Job, scene, node: str, **options) -> Path:
+    folder = job.paths.root / "cache" / node / ("a" * 40)
+    folder.mkdir(parents=True)
+    Image.new("RGB", (8, 8), (200, 10, 10)).save(folder / "texture_1001.png")
+    Image.new("RGB", (8, 8), (10, 10, 200)).save(folder / "other_texture.png")
+    obj = folder / "mesh.obj"
+    write_box_meshes(obj, scene, lift=0.02, texture="texture_1001.png", **options)
+    return obj
+
+
+def test_two_targets_textured_meshes_are_split_by_the_line(job: Job):
+    scene = two_objects(gap=0.1)
+    obj = _textured(job, scene, "Texturing", meshroom=True)
+    cloud = Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))
+
+    recorded = _cut(job, scene, [cloud, Source(4, "textured_mesh", "meshroom", obj)], ("object", 1))
+
+    by_label = {d.label: d.files[1] for d in recorded.deliverables}
+    for label, material, top in (
+        ("object", "red_paint", A_SIZE[2]),
+        ("neighbour-1", "blue_paint", B_SIZE[2]),
+    ):
+        cut = by_label[label]
+        assert cut.faces == 12
+        mesh = read_obj(cut.resolve(job), frame="sfm")
+        assert mesh.materials == (material,)
+        assert mesh.vertices[:, 2].max() == pytest.approx(0.02 + top)
+    texture = by_label["neighbour-1"].resolve(job).parent / "other_texture.png"
+    # Hard-linked, not copied.
+    assert texture.stat().st_ino == (obj.parent / "other_texture.png").stat().st_ino
+    assert by_label["object"].resolve(job).read_text().startswith("# SfM frame")
+
+
+@pytest.mark.parametrize(
+    "spoil, why",
+    [
+        (lambda folder: (folder / "mesh.mtl").unlink(), "cannot be read"),
+        (lambda folder: (folder / "texture_1001.png").unlink(), "is missing"),
+        (
+            lambda folder: (folder / "mesh.mtl").write_text(
+                "newmtl red_paint\nmap_Kd ../../../../etc/passwd\n"
+            ),
+            "outside its folder",
+        ),
+    ],
+)
+def test_unusable_materials_leave_an_untextured_cut_and_a_note(job: Job, spoil, why):
+    scene = two_objects(gap=1.2)
+    obj = _textured(job, scene, "TextureMesh", meshroom=False)
+    spoil(obj.parent)
+
+    recorded = _cut(job, scene, [Source(6, "textured_mesh", "openmvs", obj)])
+
+    (deliverable,) = recorded.deliverables
+    (cut,) = deliverable.files
+    assert cut.companions == () and cut.path.endswith("textured_mesh-openmvs-e6.obj")
+    assert read_obj(cut.resolve(job), frame="sfm").faces.shape == (12, 3)
+    (note,) = deliverable.notes
+    assert note.startswith("textured_mesh-openmvs-e6: cut untextured") and why in note
+
+
+def test_the_cut_mtl_drops_transparency_maps_and_faces_before_any_material(job: Job):
+    scene = two_objects(gap=1.2)
+    obj = _textured(job, scene, "TextureMesh", meshroom=False)
+    mtl = obj.parent / "mesh.mtl"
+    mtl.write_text(
+        mtl.read_text().replace(
+            "map_Kd texture_1001.png", "map_Kd -s 1 1 texture_1001.png\nmap_d texture_1001.png"
+        )
+    )
+    # Two faces before the first usemtl.
+    lines = obj.read_text().splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith("usemtl"))
+    faces = [line for line in lines if line.startswith("f ")][:2]
+    obj.write_text("\n".join(lines[:first] + faces + lines[first:]) + "\n")
+
+    recorded = _cut(job, scene, [Source(6, "textured_mesh", "openmvs", obj)])
+
+    (cut,) = recorded.deliverables[0].files
+    text = (cut.resolve(job).parent / "mesh.mtl").read_text()
+    assert "map_d" not in text and "map_Kd -s 1 1 texture_1001.png" in text
+    assert "newmtl red_paint" in text and "blue_paint" not in text

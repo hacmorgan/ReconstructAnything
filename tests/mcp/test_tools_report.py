@@ -5,10 +5,11 @@ import pytest
 from mcp_client import McpClient, images_of, parsed, text_of
 from runs import FakeRunner
 
-from reconstruct_anything.deliverables import latest_deliverables
+from reconstruct_anything.deliverables import DELIVERABLES, check_deliverables, latest_deliverables
 from reconstruct_anything.evaluation.dense_cloud import FusedOutput, write_ply
 from reconstruct_anything.job import Job
-from reconstruct_anything.mcp import Services, tools_evaluation
+from reconstruct_anything.mcp import Services, tools_evaluation, tools_report
+from reconstruct_anything.storage.policy import check_disk
 from reconstruct_anything.storage.retention import retention
 
 HYPOTHESIS = {"change": "baseline", "expectation": "the object is reconstructed"}
@@ -189,3 +190,83 @@ def test_ending_is_refused_while_a_run_is_in_flight(
         "end_job", job_id=job_id, reason="r", outcome="plateau", best=None, summary="s"
     )
     assert "queued or running" in text
+
+
+def test_bad_report_content_is_refused_before_the_job_ends(
+    client: McpClient, job_id: str, jobs_root: Path
+) -> None:
+    text = client.error(
+        "end_job",
+        job_id=job_id,
+        reason="r",
+        outcome="plateau",
+        best=None,
+        summary="s",
+        experiment_notes={"9": "no such experiment"},
+    )
+
+    assert "notes on experiments [9]" in text
+    assert retention(Job.open(jobs_root, job_id)).ended is None
+
+
+def test_a_report_that_fails_after_the_end_can_be_written_later(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch, caplog
+) -> None:
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tools_report, "write_report", broken)
+    ended = client.ok(
+        "end_job", job_id=job_id, reason="r", outcome="plateau", best=None, summary="s"
+    )
+    monkeypatch.undo()
+
+    assert ended["ended"] is True and "OSError: disk full" in ended["report_error"]
+    assert any(r.exc_info for r in caplog.records if "report after ending" in r.getMessage())
+    assert retention(Job.open(jobs_root, job_id)).ended is not None
+    client.ok("write_report", job_id=job_id, reason="the end's report failed", **REPORT)
+    report = client.read(f"jobs://{job_id}/report")
+    assert "**Outcome**: Plateau" in report
+
+
+def test_superseded_deliverables_are_pruned_keeping_the_latest_and_the_reported(
+    client: McpClient, job_id: str, jobs_root: Path, fused
+) -> None:
+    _, preview = _framed(client, job_id)
+
+    def cut() -> int:
+        return client.ok(
+            "cut_deliverables", job_id=job_id, experiments=[preview], reason="r", show=False
+        )["version"]
+
+    first, second = cut(), cut()
+    client.ok("write_report", job_id=job_id, reason="draft", **REPORT)
+    third = cut()
+
+    dry = client.ok("prune_deliverables", job_id=job_id, reason="free space")
+    assert dry["versions"] == [first] and dry["kept"] == [second, third]
+    assert (jobs_root / job_id / "deliverables" / str(first)).is_dir()
+    done = client.ok("prune_deliverables", job_id=job_id, reason="free space", apply=True)
+    assert done["versions"] == [first]
+
+    job = Job.open(jobs_root, job_id)
+    assert not (job.paths.root / "deliverables" / str(first)).exists()
+    assert (job.paths.root / "deliverables" / str(second)).is_dir()
+    (problem,) = check_deliverables(job, DELIVERABLES.load(job, first))
+    assert problem.startswith(f"deliverables {first} were pruned on")
+    again = client.ok("prune_deliverables", job_id=job_id, reason="r", apply=True)
+    assert again["versions"] == []
+
+
+def test_a_cut_that_could_break_the_disk_floor_is_refused(
+    client: McpClient, job_id: str, services, fused, monkeypatch
+) -> None:
+    _, preview = _framed(client, job_id)
+    monkeypatch.setattr(
+        "reconstruct_anything.deliverables.check_disk",
+        lambda policy, estimated, **_: check_disk(policy, estimated, free_space=lambda _: 0),
+    )
+
+    text = client.error("cut_deliverables", job_id=job_id, experiments=[preview], reason="r")
+
+    assert "may write up to" in text and "below the" in text and "prune_deliverables" in text

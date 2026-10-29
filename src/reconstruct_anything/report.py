@@ -19,8 +19,11 @@ experiments). Its sections:
 8. **Capture advice** and 9. **Open issues**, in the agent's words.
 10. **Budget** and 11. **Storage**: usage against the limits; pins, prunes and archives.
 
-Writing it is ledgered (`report.written`, with the agent's content and the file's hash), so a
-report can be traced to what it was written from, and rewritten.
+Writing it is ledgered (`report.written`, with the agent's content, the file's hash and the
+deliverable set it lists), so a report can be traced to what it was written from, and
+rewritten. Everything else, the auto-prune at the end included, is read from the ledger, so a
+report written later says the same. Free text is kept to one line in lists and can never start
+a heading.
 """
 
 from __future__ import annotations
@@ -33,14 +36,14 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from ._files import write_atomic
-from .deliverables import DeliverableSet, check_deliverables, latest_deliverables
+from .deliverables import REPORT_CITES, DeliverableSet, check_deliverables, latest_deliverables
 from .evaluation.evidence import check_references, latest_evidence
 from .evaluation.goals import current_goals, goal_verdicts
 from .experiments import Experiment, LineageNode, lineage, list_experiments
 from .job import Actor, Job
 from .storage.policy import format_bytes
-from .storage.prune import EndedJob
-from .storage.retention import Retention, retention
+from .storage.prune import AUTO_PRUNE_REFUSED
+from .storage.retention import JOB_ENDED, PRUNED, Retention, retention
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
@@ -72,6 +75,22 @@ class ReportContent(BaseModel):
     experiment_notes: tuple[ExperimentNote, ...] = ()
 
 
+def _inline(text: object) -> str:
+    """Free text as one Markdown line: newlines collapse and a leading `#` or `>` is
+    escaped, so the agent's or user's words cannot start a heading or a quote."""
+    line = " ".join(str(text).split())
+    return f"\\{line}" if line[:1] in ("#", ">") else line
+
+
+def _paragraphs(text: str) -> str:
+    """Free text as paragraphs: any line that would start a heading or quote is escaped."""
+    rows = []
+    for row in text.splitlines():
+        stripped = row.lstrip()
+        rows.append(f"\\{stripped}" if stripped[:1] in ("#", ">") else row)
+    return "\n".join(rows)
+
+
 def _cell(text: object) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
@@ -81,7 +100,7 @@ def _number(value: float) -> str:
 
 
 def _bullets(items: Iterable[str], empty: str) -> list[str]:
-    rows = [f"- {item}" for item in items]
+    rows = [f"- {_inline(item)}" for item in items]
     return rows or [empty]
 
 
@@ -96,12 +115,12 @@ def _hours(value: float | int | timedelta | None) -> str:
 # --- sections -------------------------------------------------------------------------------
 
 
-def _header(job: Job, held: Retention, ended: EndedJob | None) -> list[str]:
+def _header(job: Job, held: Retention, refused: str | None) -> list[str]:
     record = job.record
     lines = [
         f"# Reconstruction report: {job.id}",
         "",
-        f"- **Prompt**: {record.prompt}",
+        f"- **Prompt**: {_inline(record.prompt)}",
         f"- **Images**: `{record.data_path}`",
         f"- **Created**: {record.created_at:%Y-%m-%d %H:%M} UTC",
     ]
@@ -112,8 +131,8 @@ def _header(job: Job, held: Retention, ended: EndedJob | None) -> list[str]:
         lines.append(f"- **Outcome**: {OUTCOMES[held.ended.outcome]}")
     best = held.best
     lines.append(f"- **Best experiment**: {best if best is not None else 'none named'}")
-    if ended is not None and ended.prune_refused:
-        lines.append(f"- **Auto-prune**: not done ({ended.prune_refused}); run prune later")
+    if refused:
+        lines.append(f"- **Auto-prune**: not done ({_inline(refused)}); run prune later")
     return lines
 
 
@@ -129,9 +148,9 @@ def _configuration(experiment: Experiment) -> list[str]:
     return [
         f"- Stage {configuration.stage}, dense engine {configuration.dense_engine}, recipes "
         f"{recipes}, {overrides} one-off override(s)",
-        f"- Hypothesis: {hypothesis.change}; expected {hypothesis.expectation}",
+        f"- Hypothesis: {_inline(hypothesis.change)}; expected {_inline(hypothesis.expectation)}",
         f"- State: {experiment.state}"
-        + (f"; failed: {experiment.failure.message}" if experiment.failure else ""),
+        + (f"; failed: {_inline(experiment.failure.message)}" if experiment.failure else ""),
     ]
 
 
@@ -223,7 +242,7 @@ def _goals(job: Job, best: int | None) -> list[str]:
     goals = current_goals(job)
     if goals is None:
         return [*lines, "The user stated no goals."]
-    lines.append(f'The user\'s words: "{goals.stated}"')
+    lines.append(f'The user\'s words: "{_inline(goals.stated)}"')
     lines.append("")
     verdicts = goal_verdicts(job, best) if best is not None else {}
     for goal in goals.goals:
@@ -233,7 +252,7 @@ def _goals(job: Job, best: int | None) -> list[str]:
             if verdict
             else "no verdict recorded on the best experiment"
         )
-        lines.append(f"- **{goal.id}** ({goal.kind}): {goal.statement}. {judged}")
+        lines.append(f"- **{goal.id}** ({goal.kind}): {_inline(goal.statement)}. {_inline(judged)}")
     return lines
 
 
@@ -248,8 +267,8 @@ def _lineage(
         held_text = f"held: {node.hypothesis_held}" if node.hypothesis_held else "not judged"
         parts = [
             f"{'  ' * depth}- **Experiment {node.id}** ({node.stage}, {node.state}, "
-            f"{held.class_of(node.id)}): {node.hypothesis.change}; expected "
-            f"{node.hypothesis.expectation}. Hypothesis {held_text}."
+            f"{held.class_of(node.id)}): {_inline(node.hypothesis.change)}; expected "
+            f"{_inline(node.hypothesis.expectation)}. Hypothesis {held_text}."
         ]
         if node.failure_class:
             parts.append(f"Failure: {node.failure_class}.")
@@ -257,7 +276,7 @@ def _lineage(
             metrics = ", ".join(f"{k} {_number(v)}" for k, v in node.metrics)
             parts.append(f"Metrics: {metrics}.")
         if node.id in notes:
-            parts.append(f"Note: {notes[node.id]}")
+            parts.append(f"Note: {_inline(notes[node.id])}")
         lines.append(" ".join(parts))
         lines += _lineage(node.children, held, notes, depth + 1)
     return lines
@@ -270,20 +289,18 @@ def _approvals(job: Job) -> list[str]:
         return [*lines, "No approvals were asked for."]
     for a in approvals:
         lines.append(
-            f"- **{a.subject}**: {a.decision}, {a.source}, {a.timestamp:%Y-%m-%d %H:%M} UTC. "
-            f'Answer: "{a.user_answer or ""}".'
+            f"- **{_inline(a.subject)}**: {a.decision}, {a.source}, "
+            f'{a.timestamp:%Y-%m-%d %H:%M} UTC. Answer: "{_inline(a.user_answer or "")}".'
         )
-        if a.source == "user (elicited)" and a.evidence:
-            # The dialog's text is stored as the approval's last evidence item.
+        cited: list[str] = list(a.evidence)
+        if a.evidence:
+            # The question's text is stored as the approval's last evidence item.
             *cited, shown = a.evidence
-            lines.append("  Shown to the user:")
+            how = "Shown to the user" if a.source == "user (elicited)" else "Asked in chat"
+            lines.append(f"  {how}:")
             lines.extend(f"  > {row}" for row in shown.splitlines())
-        else:
-            cited = list(a.evidence)
-            if a.source == "relayed by agent":
-                lines.append("  Asked in chat by the agent; its wording is not stored.")
         if cited:
-            lines.append(f"  Evidence cited: {'; '.join(cited)}")
+            lines.append(f"  Evidence cited: {_inline('; '.join(cited))}")
     return lines
 
 
@@ -297,36 +314,61 @@ def _budget(job: Job) -> list[str]:
     return lines
 
 
-def _storage(held: Retention, ended: EndedJob | None) -> list[str]:
+def _auto_prune(job: Job) -> tuple[str | None, str | None]:
+    """From the ledger, after the job's end: what the auto-prune deleted, or why it was
+    refused."""
+    done = refused = None
+    ended = False
+    for entry in job.ledger.entries():
+        if entry.action == JOB_ENDED:
+            ended = True
+        elif ended and entry.action == PRUNED and entry.details.get("auto"):
+            experiments = ", ".join(map(str, entry.details["experiments"])) or "none"
+            done = (
+                f"Auto-prune at the end: experiments {experiments} to evidence-only, "
+                f"{format_bytes(entry.details.get('bytes', 0))} of engine cache deleted"
+            )
+        elif ended and entry.action == AUTO_PRUNE_REFUSED:
+            refused = entry.reason
+    return done, refused
+
+
+def _storage(held: Retention, auto_prune: str | None) -> list[str]:
     lines = ["## Storage", ""]
     lines.append(f"- Pinned: {', '.join(map(str, held.pinned)) or 'none'}")
     lines.append(f"- Pruned to evidence-only: {', '.join(map(str, held.pruned)) or 'none'}")
     if held.archives:
         lines.append(f"- Archived: {', '.join(held.archives)}")
-    if ended is not None and ended.prune is not None:
-        freed = format_bytes(ended.prune.freed_bytes)
-        lines.append(f"- Auto-prune at the end freed {freed}")
-        lines.extend(f"- Prune problem: {p}" for p in ended.prune.problems)
+    if auto_prune:
+        lines.append(f"- {auto_prune}")
     return lines
 
 
 # --- rendering and writing ------------------------------------------------------------------
 
 
-def render_report(job: Job, content: ReportContent, *, ended: EndedJob | None = None) -> str:
-    """The report as Markdown, from the Job as it stands and the agent's content."""
-    held = retention(job)
-    experiments = {e.id: e for e in list_experiments(job)}
+def check_content(job: Job, content: ReportContent) -> None:
+    """Refuse content the report cannot be written from; call it before ending the job, so
+    a mistake never leaves an ended job without its report."""
+    experiments = [e.id for e in list_experiments(job)]
     unknown = sorted({n.experiment for n in content.experiment_notes} - set(experiments))
     if unknown:
         raise ValueError(
             f"notes on experiments {unknown}, which the job does not have; experiments: "
             f"{', '.join(map(str, experiments)) or 'none'}"
         )
+
+
+def render_report(job: Job, content: ReportContent) -> str:
+    """The report as Markdown, from the Job as it stands and the agent's content."""
+    check_content(job, content)
+    held = retention(job)
+    experiments = {e.id: e for e in list_experiments(job)}
+    auto_prune, refused = _auto_prune(job)
     notes = {n.experiment: n.note for n in content.experiment_notes}
     sections = [
-        _header(job, held, ended),
-        ["## Summary", "", content.summary],
+        _header(job, held, refused),
+        ["## Summary", "", _paragraphs(content.summary)],
         _best(job, experiments, held),
         _deliverables(job, latest_deliverables(job)),
         _goals(job, held.best),
@@ -335,7 +377,7 @@ def render_report(job: Job, content: ReportContent, *, ended: EndedJob | None = 
         ["## Capture advice", "", *_bullets(content.capture_advice, "None given.")],
         ["## Open issues", "", *_bullets(content.open_issues, "None.")],
         _budget(job),
-        _storage(held, ended),
+        _storage(held, auto_prune),
     ]
     return "\n\n".join("\n".join(s) for s in sections) + "\n"
 
@@ -346,12 +388,12 @@ def write_report(
     *,
     actor: Actor = "agent",
     reason: str,
-    ended: EndedJob | None = None,
 ) -> Path:
     """Render the report, write it to `report_file` (replacing any earlier one) and ledger it."""
     with job.locked():
         job.check_current()
-        text = render_report(job, content, ended=ended)
+        text = render_report(job, content)
+        cited = latest_deliverables(job)
         data = text.encode("utf-8")
         path = job.paths.report_file
         write_atomic(path, data)
@@ -363,6 +405,7 @@ def write_report(
                 "file": path.relative_to(job.paths.root).as_posix(),
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "content": content.model_dump(mode="json"),
+                REPORT_CITES: None if cited is None else cited.version,
             },
         )
     return path
