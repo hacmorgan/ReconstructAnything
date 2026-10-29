@@ -65,9 +65,10 @@ size follows.
 
 - **Built and tested:** jobs, budgets and the ledger; capture inspection; recipes and the engine
   catalogue; the Meshroom runner and the OpenMVS engine; metrics, renders, object frames, masks,
-  reprojection and goals; storage pruning and archiving; the MCP server with approval dialogs.
-- **Next:** the agent playbook, the final report with per-object deliverables, and end-to-end
-  runs judged by a person.
+  reprojection and goals; storage pruning and archiving; the MCP server with approval dialogs;
+  the agent playbook, the final report, and per-object cuts (each object's cloud and mesh, floor
+  removed, separated from its neighbours).
+- **Next:** end-to-end runs judged by a person.
 - **Runs on:** one Linux machine with an NVIDIA GPU (a GTX 980 so far).
 
 ## Under the hood
