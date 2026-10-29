@@ -170,20 +170,23 @@ class Artefact(FileRef):
 _OUTPUT_ROLES: tuple[tuple[str, ArtefactRole], ...] = (
     ("sfm_json", "sfm"),
     ("dense_cloud_abc", "dense_cloud"),
+    ("dense_cloud_ply", "dense_cloud"),
     ("mesh", "mesh"),
     ("textured_mesh", "textured_mesh"),
 )
 
 
 def artefacts_from_outputs(
-    job: Job, outputs: RunOutputs, *, engine: str = DEFAULT_ENGINE
+    job: Job, outputs: RunOutputs, *, engine: str | None = None
 ) -> tuple[Artefact, ...]:
-    """The located outputs of a run, hashed."""
+    """The located outputs of a run, hashed; the dense ones under the engine that made them
+    (`outputs.engine` unless given), the SfM under Meshroom, which solved it."""
     found = []
     for attribute, role in _OUTPUT_ROLES:
         path = getattr(outputs, attribute)
         if path is not None:
-            found.append(Artefact.of(job, role, path, engine=engine))
+            made_by = DEFAULT_ENGINE if role == "sfm" else (engine or outputs.engine)
+            found.append(Artefact.of(job, role, path, engine=made_by))
     return tuple(found)
 
 

@@ -1,0 +1,335 @@
+"""The fused dense cloud: Meshroom's filtered depth maps as one coloured point cloud (Task 32).
+
+On the xylophone captures this kept thin, weakly seen parts (a vibraphone's short resonator
+tubes) that both Meshroom's Meshing and OpenMVS lost, so it is an output in its own right.
+
+**Depth convention.** DepthMapFilter writes `<viewId>_depthMap.exr`, channel `Y`, at the depth
+maps' resolution (the image size over DepthMap.downscale). A value is the **Euclidean distance
+from the camera centre along the pixel's ray**, not the camera-z depth: on the redux capture the
+ray reading put a view's points a median 5 mm from the sparse points, the z reading 58 mm.
+Pixels without a depth hold 0 or less.
+
+**Back-projection.** Each depth map is a pinhole camera at its own resolution: the solved
+camera scaled by `width / intrinsic width` (focal length and principal point alike), pixel
+centres at `(x + 0.5, y + 0.5)` (the full-resolution convention the export to OpenMVS uses).
+The undistorted images PrepareDenseScene wrote give each point its colour (linear light, encoded
+as sRGB).
+
+**Fusion.** Points are merged on a voxel grid: a voxel's point is the mean of its samples, and
+it is kept only when at least `min_views` different depth maps put a sample in it. Three (the
+default) keeps the redux capture's thin legs and tubes; two left a halo of floaters around the
+instruments (docs/devtools/spikes/2026-10-openmvs.md). The default voxel is 1.5 depth-map
+pixels at the median depth.
+
+The cloud of a run is written once next to the run's other evaluation files and named by the
+digest of what made it (the node folders, voxel and support), so it is reused while they are.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from ..alicevision import PointCloud, SfmData, SfmIntrinsic, SfmPose, read_sfm_json
+from ..engine.openmvs.export import ExportError, linear_to_srgb8, read_exr_channels
+from ..job import Job
+from .evidence import Artefact
+from .outputs import OutputFormatError, run_folders
+
+DEPTH_SUFFIX = "_depthMap.exr"
+FUSED_DIR = "evaluation"
+DEFAULT_MIN_VIEWS = 3
+DEFAULT_VOXEL_PIXELS = 1.5
+FUSION_SCHEME = 1
+DEPTH_NODE = "DepthMapFilter_1"
+IMAGES_NODE = "PrepareDenseScene_1"
+SFM_NODE = "ConvertSfMFormat_1"
+
+_BITS = 21
+_OFFSET = 1 << (_BITS - 1)
+_MASK = (1 << _BITS) - 1
+
+
+class FusionError(ValueError):
+    """The depth maps cannot be fused; the message says why."""
+
+
+@dataclass(frozen=True)
+class DepthCamera:
+    """A solved camera at a depth map's resolution."""
+
+    rotation_c2w: np.ndarray
+    centre: np.ndarray
+    f: float
+    cx: float
+    cy: float
+
+    @classmethod
+    def scaled(cls, intrinsic: SfmIntrinsic, pose: SfmPose, width: int) -> DepthCamera:
+        s = width / intrinsic.width
+        return cls(
+            rotation_c2w=np.asarray(pose.rotation_c2w, dtype=np.float64),
+            centre=np.asarray(pose.centre, dtype=np.float64),
+            f=intrinsic.focal_px * s,
+            cx=(intrinsic.width / 2 + intrinsic.principal_point[0]) * s,
+            cy=(intrinsic.height / 2 + intrinsic.principal_point[1]) * s,
+        )
+
+
+def back_project(depth: np.ndarray, camera: DepthCamera) -> tuple[np.ndarray, np.ndarray]:
+    """World points of a depth map's valid pixels, and their `(row, column)` indices.
+
+    `depth` is the distance along each pixel's ray (see the module docstring).
+    """
+    rows, cols = np.nonzero(np.isfinite(depth) & (depth > 0))
+    distance = depth[rows, cols].astype(np.float64)
+    rays = np.stack(
+        [
+            (cols + 0.5 - camera.cx) / camera.f,
+            (rows + 0.5 - camera.cy) / camera.f,
+            np.ones_like(distance),
+        ],
+        axis=1,
+    )
+    rays /= np.linalg.norm(rays, axis=1, keepdims=True)
+    points = camera.centre + (rays * distance[:, None]) @ camera.rotation_c2w.T
+    return points, np.stack([rows, cols], axis=1)
+
+
+@dataclass(frozen=True)
+class FusedCloud:
+    points: np.ndarray  # (N, 3) float64, SfM frame
+    colors: np.ndarray  # (N, 3) uint8
+    samples: int
+    views: int
+    voxel: float
+    min_views: int
+
+    def cloud(self) -> PointCloud:
+        return PointCloud(self.points, self.colors)
+
+
+def _pack(index: np.ndarray) -> np.ndarray:
+    shifted = index + _OFFSET
+    return (shifted[:, 0] << (2 * _BITS)) | (shifted[:, 1] << _BITS) | shifted[:, 2]
+
+
+def voxel_merge(
+    points: np.ndarray,
+    colors: np.ndarray,
+    views: np.ndarray,
+    voxel: float,
+    min_views: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Mean point and colour per voxel seen by at least `min_views` distinct views."""
+    if voxel <= 0:
+        raise FusionError(f"voxel size must be positive, got {voxel}")
+    if len(points) == 0:
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.uint8)
+    index = np.floor(points / voxel).astype(np.int64)
+    inside = np.all(np.abs(index) < _OFFSET, axis=1)
+    keys = _pack(index[inside])
+    points, colors, views = points[inside], colors[inside], views[inside]
+    order = np.lexsort((views, keys))
+    keys, views = keys[order], views[order]
+    starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+    new_view = np.r_[True, (keys[1:] != keys[:-1]) | (views[1:] != views[:-1])]
+    distinct = np.add.reduceat(new_view.astype(np.int64), starts)
+    counts = np.diff(np.r_[starts, len(keys)])
+    sums = np.add.reduceat(points[order].astype(np.float64), starts, axis=0)
+    colour_sums = np.add.reduceat(colors[order].astype(np.float64), starts, axis=0)
+    keep = distinct >= min_views
+    mean = sums[keep] / counts[keep, None]
+    colour = np.clip(colour_sums[keep] / counts[keep, None] + 0.5, 0, 255).astype(np.uint8)
+    return mean, colour
+
+
+def _depth_views(sfm: SfmData, depth_folder: Path) -> list:
+    return [v for v in sfm.registered if (depth_folder / f"{v.view_id}{DEPTH_SUFFIX}").is_file()]
+
+
+def default_voxel(
+    sfm: SfmData, depth_folder: Path, *, pixels: float = DEFAULT_VOXEL_PIXELS
+) -> float:
+    """`pixels` depth-map pixels at the median depth, over a sample of the depth maps."""
+    views = _depth_views(sfm, depth_folder)
+    if not views:
+        raise FusionError(f"no depth maps in {depth_folder}")
+    footprints = []
+    for view in views[:: max(1, len(views) // 8)]:
+        (depth,) = _read(depth_folder / f"{view.view_id}{DEPTH_SUFFIX}", ("Y",))
+        valid = depth[np.isfinite(depth) & (depth > 0)]
+        if valid.size:
+            camera = DepthCamera.scaled(
+                sfm.intrinsic(view.intrinsic_id), sfm.poses[view.pose_id], depth.shape[1]
+            )
+            footprints.append(float(np.median(valid)) / camera.f)
+    if not footprints:
+        raise FusionError(f"the depth maps in {depth_folder} hold no depths")
+    return pixels * float(np.median(footprints))
+
+
+def _read(path: Path, names: Sequence[str]) -> list[np.ndarray]:
+    try:
+        return read_exr_channels(path, names)
+    except ExportError as err:
+        raise FusionError(str(err)) from None
+
+
+def fuse_depth_maps(
+    sfm: SfmData,
+    depth_folder: Path,
+    images_folder: Path,
+    *,
+    voxel: float | None = None,
+    min_views: int = DEFAULT_MIN_VIEWS,
+) -> FusedCloud:
+    """Fuse every registered view's filtered depth map (see the module docstring)."""
+    views = _depth_views(sfm, depth_folder)
+    if not views:
+        raise FusionError(f"no depth maps for the solve's registered views in {depth_folder}")
+    voxel = default_voxel(sfm, depth_folder) if voxel is None else voxel
+    all_points, all_colors, all_views = [], [], []
+    for k, view in enumerate(views):
+        (depth,) = _read(depth_folder / f"{view.view_id}{DEPTH_SUFFIX}", ("Y",))
+        camera = DepthCamera.scaled(
+            sfm.intrinsic(view.intrinsic_id), sfm.poses[view.pose_id], depth.shape[1]
+        )
+        points, pixels = back_project(depth, camera)
+        image = images_folder / f"{view.view_id}.exr"
+        if image.is_file():
+            rgb = np.stack(_read(image, ("R", "G", "B")), axis=2)
+            sy, sx = rgb.shape[0] / depth.shape[0], rgb.shape[1] / depth.shape[1]
+            rows = np.minimum((pixels[:, 0] * sy + sy / 2).astype(np.int64), rgb.shape[0] - 1)
+            cols = np.minimum((pixels[:, 1] * sx + sx / 2).astype(np.int64), rgb.shape[1] - 1)
+            colors = linear_to_srgb8(rgb[rows, cols])
+        else:
+            colors = np.full((len(points), 3), 128, dtype=np.uint8)
+        all_points.append(points.astype(np.float32))
+        all_colors.append(colors)
+        all_views.append(np.full(len(points), k, dtype=np.int32))
+    points = np.concatenate(all_points)
+    merged, colors = voxel_merge(
+        points, np.concatenate(all_colors), np.concatenate(all_views), voxel, min_views
+    )
+    return FusedCloud(
+        points=merged,
+        colors=colors,
+        samples=len(points),
+        views=len(views),
+        voxel=voxel,
+        min_views=min_views,
+    )
+
+
+def write_ply(path: Path, points: np.ndarray, colors: np.ndarray) -> None:
+    """A binary little-endian PLY of coloured vertices, written atomically."""
+    record = np.empty(
+        len(points),
+        dtype=[
+            ("x", "<f4"),
+            ("y", "<f4"),
+            ("z", "<f4"),
+            ("red", "u1"),
+            ("green", "u1"),
+            ("blue", "u1"),
+        ],
+    )
+    record["x"], record["y"], record["z"] = np.asarray(points, dtype=np.float64).T
+    record["red"], record["green"], record["blue"] = np.asarray(colors).T
+    header = (
+        f"ply\nformat binary_little_endian 1.0\nelement vertex {len(points)}\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".ply")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(header.encode("ascii"))
+            f.write(record.tobytes())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class FusedOutput:
+    path: Path
+    points: int
+    voxel: float
+    min_views: int
+    reused: bool
+
+
+def fused_cloud_path(
+    run_dir: Path, folders: dict[str, Path], voxel: float | None, min_views: int
+) -> Path:
+    identity = {
+        "scheme": FUSION_SCHEME,
+        "folders": {n: str(folders[n]) for n in (DEPTH_NODE, IMAGES_NODE, SFM_NODE)},
+        "voxel": voxel,
+        "min_views": min_views,
+    }
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    return run_dir / FUSED_DIR / f"fused_dense_cloud-{digest}.ply"
+
+
+def fuse_run(
+    run_dir: Path, *, voxel: float | None = None, min_views: int = DEFAULT_MIN_VIEWS
+) -> FusedOutput:
+    """The fused cloud of the run in `run_dir`, made once; FusionError if it has no depth maps.
+
+    The node folders are the run's own (its plan), so a write-once cache folder's identity is
+    the cloud's identity.
+    """
+    folders = run_folders(run_dir)
+    missing = [n for n in (DEPTH_NODE, IMAGES_NODE, SFM_NODE) if n not in folders]
+    if missing:
+        raise FusionError(
+            f"the run in {run_dir} has no {', '.join(missing)}; fusing needs a Meshroom dense run"
+        )
+    path = fused_cloud_path(run_dir, folders, voxel, min_views)
+    meta = path.with_suffix(".json")
+    if path.is_file() and meta.is_file():
+        try:
+            known = json.loads(meta.read_text())
+            return FusedOutput(
+                path, int(known["points"]), float(known["voxel"]), min_views, reused=True
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # remade below
+    try:
+        sfm = read_sfm_json(folders[SFM_NODE] / "sfm.json")
+    except OutputFormatError as err:
+        raise FusionError(str(err)) from None
+    fused = fuse_depth_maps(
+        sfm, folders[DEPTH_NODE], folders[IMAGES_NODE], voxel=voxel, min_views=min_views
+    )
+    write_ply(path, fused.points, fused.colors)
+    meta.write_text(
+        json.dumps(
+            {
+                "points": len(fused.points),
+                "samples": fused.samples,
+                "views": fused.views,
+                "voxel": fused.voxel,
+                "min_views": min_views,
+                "scheme": FUSION_SCHEME,
+            }
+        )
+    )
+    return FusedOutput(path, len(fused.points), fused.voxel, min_views, reused=False)
+
+
+def fused_artefact(job: Job, output: FusedOutput) -> Artefact:
+    """The fused cloud as an evidence artefact (`fused_dense_cloud:meshroom`), for
+    `evidence.collect_evidence`."""
+    return Artefact.of(job, "fused_dense_cloud", output.path, engine="meshroom")

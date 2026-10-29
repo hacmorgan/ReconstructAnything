@@ -299,6 +299,29 @@ def test_preview_differences_ignore_resolution_and_resource_parameters(library, 
     )
 
 
+def test_a_meshroom_preview_covers_an_openmvs_full_run(library, images) -> None:
+    preview = config(library, images, Stage.S2, overrides={"DepthMap.downscale": 8})
+    full = config(
+        library,
+        images,
+        Stage.S3,
+        overrides={"DensifyPointCloud.resolution-level": 2},
+        dense_engine="openmvs",
+    )
+    other_sparse = config(
+        library,
+        images,
+        Stage.S3,
+        overrides={"FeatureExtraction.describerPreset": "high"},
+        dense_engine="openmvs",
+    )
+
+    assert preview_differences(_record(preview), _record(full)) == ()
+    assert preview_differences(_record(preview), _record(other_sparse)) == (
+        "'FeatureExtraction.describerPreset' is None there, 'high' here",
+    )
+
+
 def test_an_s2_of_images_whose_content_changed_does_not_count(library, images) -> None:
     preview = _record(config(library, images, Stage.S2))
     full = _record(config(library, images, Stage.S3), changed=images[1])

@@ -6,22 +6,15 @@ clouds lose the camera centres `aliceVision_convertSfMFormat` adds.
 """
 
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 
-from ..alicevision import OBJ_TO_SFM, Mesh, PointCloud, SfmData, read_obj, read_point_cloud
-
-MeshFrame = Literal["meshroom_obj", "sfm"]
+from ..alicevision import Mesh, MeshFrame, PointCloud, SfmData, read_obj, read_point_cloud
 
 
 def load_mesh(path: Path, *, frame: MeshFrame = "meshroom_obj") -> Mesh:
     """Geometry only (no UVs, materials or textures); `frame` is the frame the file is in."""
-    mesh = read_obj(path, texture_coords=False)
-    if frame == "sfm":
-        # read_obj always applies the Meshroom flip; it is its own inverse.
-        return Mesh(vertices=mesh.vertices * OBJ_TO_SFM, faces=mesh.faces)
-    return mesh
+    return read_obj(path, texture_coords=False, frame=frame)
 
 
 def load_point_cloud(path: Path, camera_centres: np.ndarray | None = None) -> PointCloud:

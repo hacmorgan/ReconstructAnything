@@ -25,7 +25,7 @@ from .catalogue import Catalogue, load_catalogue
 from .fingerprint import non_default, plain_value, wired_values
 from .meshroom_api import MeshroomInstall, ResolvedGraph, resolve_graph
 from .pipeline_config import PipelineConfiguration
-from .stages import VIEWPOINTS, nodes_for
+from .stages import NODES, VIEWPOINTS, nodes_for
 
 FILE_VERSION = "2.0"
 _GROUP = "GroupAttribute"
@@ -64,7 +64,7 @@ def build_graph(
     changed = non_default(((s.path, s.value) for s in config.settings), catalogue)
     mask_folder = config.mask_set.folder if config.mask_set else None
     graph: dict[str, Any] = {}
-    for node in nodes_for(config.stage):
+    for node in nodes_for(config.stage, config.dense_engine):
         inputs: dict[str, Any] = {
             attribute: [t.expression() for t in target]
             if isinstance(target, tuple)
@@ -85,7 +85,7 @@ def build_graph(
             "position": list(node.position),
             "inputs": inputs,
         }
-    used_types = sorted({n.type for n in nodes_for(config.stage)})
+    used_types = sorted({n.type for n in nodes_for(config.stage, config.dense_engine)})
     return {
         "header": {
             "releaseVersion": config.engine_version,
@@ -162,19 +162,30 @@ def prepare_project(
     it is given). It does not record the cache folder, so the runner must pass `--cache
     cache_dir` or the engine writes to `<project dir>/MeshroomCache` instead of the resolved
     folders. Raises IncompatibleGraphError if the engine does not accept a node as written.
+
+    An OpenMVS configuration's OpenMVS nodes are not the engine's: their folders are
+    `<cache_dir>/<Tool>/<fingerprint>` and are appended after the Meshroom nodes'.
     """
     graph_file = directory / "graph.mg"
     project_file = directory / "project.mg"
     write_graph(config, graph_file, catalogue)
     resolved = resolve(graph_file, project_file, cache_dir, install)
-    if sorted(resolved.folders) != sorted(config.nodes):
+    meshroom = config.meshroom_nodes
+    if sorted(resolved.folders) != sorted(meshroom):
         raise GraphWriterError(
-            f"the engine resolved nodes {list(resolved.folders)}, expected {list(config.nodes)}"
+            f"the engine resolved nodes {list(resolved.folders)}, expected {list(meshroom)}"
         )
+    fingerprints = config.fingerprints_by_node
     # The engine lists nodes by name suffix; keep the configuration's pipeline order.
     in_order = ResolvedGraph(
-        uids={n: resolved.uids[n] for n in config.nodes},
-        folders={n: resolved.folders[n] for n in config.nodes},
+        uids={
+            **{n: resolved.uids[n] for n in meshroom},
+            **{n: fingerprints[n] for n in config.openmvs_nodes},
+        },
+        folders={
+            **{n: resolved.folders[n] for n in meshroom},
+            **{n: cache_dir / NODES[n].type / fingerprints[n] for n in config.openmvs_nodes},
+        },
         warnings=resolved.warnings,
     )
     return PreparedProject(graph_file=graph_file, project_file=project_file, resolved=in_order)

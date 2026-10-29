@@ -13,6 +13,8 @@ module depends on numpy only, so both can import it without importing each other
 - **Meshes** (Meshing, MeshFiltering, Texturing OBJs) are stored turned 180 degrees about x,
   `(x, -y, -z)`, relative to the SfM frame; `read_obj` flips them back. The turn is a proper
   rotation, so face winding survives.
+- **OpenMVS meshes and clouds** (Task 32) are written in the SfM frame: no flip
+  (`read_obj(..., frame="sfm")`).
 - **Converted clouds**: `aliceVision_convertSfMFormat` writes the camera centres into its PLY
   (pure green, ahead of the points); `read_point_cloud` drops them.
 """
@@ -21,7 +23,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -241,8 +243,12 @@ def _corner_indices(tokens: Sequence[str], slot: int, what: str, count: int) -> 
     return np.where(index < 0, index + count, index - 1)
 
 
-def read_obj(path: Path, *, texture_coords: bool = True) -> Mesh:
-    """A triangle OBJ in the SfM frame (Meshroom writes `(x, -y, -z)`, see the module docstring).
+MeshFrame = Literal["meshroom_obj", "sfm"]
+
+
+def read_obj(path: Path, *, texture_coords: bool = True, frame: MeshFrame = "meshroom_obj") -> Mesh:
+    """A triangle OBJ in the SfM frame. `frame` is the file's: Meshroom writes `(x, -y, -z)` (see
+    the module docstring) and is flipped back; OpenMVS writes the SfM frame and is read as is.
 
     Textures are never decoded here. `texture_coords=False` also skips the UVs and materials,
     for geometry only (rendering), which keeps memory near the vertex and face arrays.
@@ -291,7 +297,7 @@ def read_obj(path: Path, *, texture_coords: bool = True) -> Mesh:
     if faces.size and (faces.min() < 0 or faces.max() >= len(v)):
         raise OutputFormatError(f"{path}: a face refers to a missing vertex")
     return Mesh(
-        vertices=v * OBJ_TO_SFM,
+        vertices=v * OBJ_TO_SFM if frame == "meshroom_obj" else v,
         faces=faces,
         uvs=uv,
         face_uvs=face_uvs,
@@ -310,19 +316,43 @@ class PointCloud:
     colors: np.ndarray | None = None  # (N, 3) uint8
 
 
+_PLY_TYPES = {
+    "char": "i1",
+    "int8": "i1",
+    "uchar": "u1",
+    "uint8": "u1",
+    "short": "i2",
+    "int16": "i2",
+    "ushort": "u2",
+    "uint16": "u2",
+    "int": "i4",
+    "int32": "i4",
+    "uint": "u4",
+    "uint32": "u4",
+    "float": "f4",
+    "float32": "f4",
+    "double": "f8",
+    "float64": "f8",
+}
+
+
 def read_ply_points(path: Path) -> PointCloud:
-    """The vertices of an ASCII PLY (what `aliceVision_convertSfMFormat` writes), as stored."""
+    """The vertices of a PLY, as stored: ASCII (what `aliceVision_convertSfMFormat` writes) or
+    binary little-endian (OpenMVS's clouds, the fused dense cloud). Only the vertex element is
+    read, so it must come first. A binary vertex may end in list properties (OpenMVS stores each
+    point's views and weights); they are skipped, and must follow every scalar."""
     try:
         with path.open("rb") as f:
             if f.readline().strip() != b"ply":
                 raise OutputFormatError(f"{path} is not a PLY file")
-            properties: list[str] = []
+            properties: list[tuple[str, str]] = []
+            lists: list[tuple[str, str]] = []
             count = None
             in_vertex = False
             fmt = None
             for raw in f:
                 words = raw.decode("ascii", "replace").split()
-                if not words or words[0] == "comment":
+                if not words or words[0] in ("comment", "obj_info"):
                     continue
                 if words[0] == "format":
                     fmt = words[1]
@@ -333,19 +363,48 @@ def read_ply_points(path: Path) -> PointCloud:
                     elif count is None:
                         raise OutputFormatError(f"{path}: the vertex element must come first")
                 elif words[0] == "property" and in_vertex:
-                    properties.append(words[-1])
+                    if words[1] == "list":
+                        lists.append((words[2], words[3]))
+                    elif lists:
+                        raise OutputFormatError(f"{path}: a vertex scalar follows a list")
+                    else:
+                        properties.append((words[-1], words[1]))
                 elif words[0] == "end_header":
                     break
-            body = f.read()
+            if fmt == "binary_little_endian" and count is not None:
+                try:
+                    dtype = np.dtype([(n, "<" + _PLY_TYPES[t]) for n, t in properties])
+                    list_sizes = [
+                        (np.dtype(_PLY_TYPES[c]).itemsize, np.dtype(_PLY_TYPES[i]).itemsize)
+                        for c, i in lists
+                    ]
+                except KeyError as err:
+                    raise OutputFormatError(f"{path}: unknown PLY type {err}") from None
+                body = f.read() if lists else f.read(dtype.itemsize * count)
+            else:
+                body = f.read()
     except (OSError, ValueError, IndexError) as err:
         if isinstance(err, OutputFormatError):
             raise
         raise OutputFormatError(f"{path} is not a readable PLY: {err}") from None
-    if fmt != "ascii":
-        raise OutputFormatError(f"{path}: only ASCII PLY is supported, not {fmt}")
-    if count is None or not {"x", "y", "z"} <= set(properties):
+    names = [n for n, _ in properties]
+    if count is None or not {"x", "y", "z"} <= set(names):
         raise OutputFormatError(f"{path}: no vertex x, y, z")
-    width = len(properties)
+    if fmt == "binary_little_endian":
+        if lists:
+            table = _records_before_lists(body, dtype, list_sizes, count, path)
+        elif len(body) != dtype.itemsize * count:
+            raise OutputFormatError(f"{path}: expected {count} vertices, the file is shorter")
+        else:
+            table = np.frombuffer(body, dtype=dtype, count=count)
+        points = np.stack([table[a].astype(np.float64) for a in "xyz"], axis=1)
+        colors = None
+        if {"red", "green", "blue"} <= set(names):
+            colors = np.stack([table[c] for c in ("red", "green", "blue")], axis=1).astype(np.uint8)
+        return PointCloud(points, colors)
+    if fmt != "ascii":
+        raise OutputFormatError(f"{path}: only ASCII and binary little-endian PLY are supported")
+    width = len(names)
     try:
         values = np.array(body.split()[: count * width], dtype=np.float64)
     except ValueError:
@@ -353,12 +412,40 @@ def read_ply_points(path: Path) -> PointCloud:
     if values.size != count * width:
         raise OutputFormatError(f"{path}: expected {count} vertices, the file is shorter")
     table = values.reshape(count, width)
-    column = {name: i for i, name in enumerate(properties)}
+    column = {name: i for i, name in enumerate(names)}
     points = table[:, [column["x"], column["y"], column["z"]]]
     colors = None
     if {"red", "green", "blue"} <= set(column):
         colors = table[:, [column["red"], column["green"], column["blue"]]].astype(np.uint8)
     return PointCloud(points, colors)
+
+
+def _records_before_lists(
+    body: bytes,
+    dtype: np.dtype,
+    list_sizes: Sequence[tuple[int, int]],
+    count: int,
+    path: Path,
+) -> np.ndarray:
+    """The scalar prefix of `count` variable-length vertex records (scalars, then lists)."""
+    if any(c != 1 for c, _ in list_sizes):
+        raise OutputFormatError(f"{path}: only one-byte list counts are supported")
+    prefix = dtype.itemsize
+    offsets = np.empty(count, dtype=np.int64)
+    position = 0
+    try:
+        for k in range(count):
+            offsets[k] = position
+            position += prefix
+            for _, item in list_sizes:
+                position += 1 + body[position] * item
+    except IndexError:
+        raise OutputFormatError(f"{path}: expected {count} vertices, the file is shorter") from None
+    if position > len(body):
+        raise OutputFormatError(f"{path}: expected {count} vertices, the file is shorter")
+    raw = np.frombuffer(body, dtype=np.uint8)
+    rows = raw[offsets[:, None] + np.arange(prefix)]
+    return np.ascontiguousarray(rows).view(dtype).reshape(count)
 
 
 def read_point_cloud(path: Path, camera_centres: np.ndarray | None = None) -> PointCloud:

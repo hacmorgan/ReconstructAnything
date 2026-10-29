@@ -87,6 +87,9 @@ class RunPlan(BaseModel):
     # Whole-device GPU memory just before launch (nvidia-smi), when it could be measured.
     gpu_used_before_bytes: int | None = None
     gpu_free_before_bytes: int | None = None
+    # What `command` is: `meshroom_compute`, or the OpenMVS driver (Task 32), which is stopped
+    # through itself rather than its children (`stop_run`).
+    driver: Literal["meshroom_compute", "openmvs"] = "meshroom_compute"
 
 
 class ProcessInfo(BaseModel):
@@ -164,6 +167,27 @@ def free_space_function(probe: str | None) -> Callable[[Path], int]:
     return getattr(importlib.import_module(module), name)
 
 
+def stop_run(
+    run_dir: Path,
+    driver: str,
+    pid: int,
+    start_ticks: int,
+    *,
+    timeout: float = 120.0,
+) -> bool:
+    """Stop a run's engine process the way its driver needs; True if it exited in time."""
+    if driver == "openmvs":
+        from ..engine.openmvs.runner import stop_driver
+
+        return stop_driver(run_dir, pid, start_ticks, timeout=timeout)
+    return stop_engine(pid, start_ticks, timeout=timeout)
+
+
+def run_driver(run_dir: Path) -> str:
+    plan = read_model(run_dir / PLAN_FILE, RunPlan)
+    return plan.driver if plan is not None else "meshroom_compute"
+
+
 def check_disk_floor(run_dir: Path, plan: RunPlan, engine: EngineInfo) -> bool:
     """Cancel the run as out of disk if free space is below the floor; True if this did."""
     free = free_space_function(plan.free_space_probe)(Path(plan.hot_root))
@@ -177,7 +201,7 @@ def check_disk_floor(run_dir: Path, plan: RunPlan, engine: EngineInfo) -> bool:
         floor_bytes=plan.floor_bytes,
     )
     if request_cancel(run_dir, request):
-        stop_engine(engine.pid, engine.start_ticks)
+        stop_run(run_dir, plan.driver, engine.pid, engine.start_ticks)
         return True
     return False
 
@@ -282,7 +306,7 @@ def supervise(run_dir: Path, lock_fd: int) -> None:
         if process is not None and process.poll() is None:
             stat = proc_stat(process.pid)
             if stat is not None:
-                stop_engine(process.pid, stat.start_ticks)
+                stop_run(run_dir, run_driver(run_dir), process.pid, stat.start_ticks)
             process.wait()
             returncode = process.returncode
             orphans = _reap_orphans()

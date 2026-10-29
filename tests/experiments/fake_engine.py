@@ -19,17 +19,20 @@ from reconstruct_anything.experiments.supervisor import (
 )
 
 FAKE = Path(__file__).with_name("fake_meshroom.py")
+FAKE_DOCKER = Path(__file__).with_name("fake_docker.py")
 TESTS = str(Path(__file__).parent)
 
 
 def fake_prepare(configuration, directory: Path, cache_dir: Path, *, install=None):
+    meshroom = configuration.meshroom_nodes
+    fingerprints = configuration.fingerprints_by_node
     graph = {
         name: {
             "nodeType": NODES[name].type,
-            "uid": fingerprint[:16],
-            "inputs": list(upstream(name, configuration.nodes)),
+            "uid": fingerprints[name][:16],
+            "inputs": list(upstream(name, meshroom)),
         }
-        for name, fingerprint in configuration.node_fingerprints
+        for name in meshroom
     }
     graph_file = directory / "graph.mg"
     graph_file.write_text("{}")
@@ -39,8 +42,17 @@ def fake_prepare(configuration, directory: Path, cache_dir: Path, *, install=Non
         graph_file=graph_file,
         project_file=project,
         resolved=ResolvedGraph(
-            uids={n: d["uid"] for n, d in graph.items()},
-            folders={n: cache_dir / d["nodeType"] / d["uid"] for n, d in graph.items()},
+            uids={
+                **{n: d["uid"] for n, d in graph.items()},
+                **{n: fingerprints[n] for n in configuration.openmvs_nodes},
+            },
+            folders={
+                **{n: cache_dir / d["nodeType"] / d["uid"] for n, d in graph.items()},
+                **{
+                    n: cache_dir / NODES[n].type / fingerprints[n]
+                    for n in configuration.openmvs_nodes
+                },
+            },
         ),
     )
 
@@ -55,6 +67,18 @@ def fake_install(root: Path) -> MeshroomInstall:
     )
     shim.chmod(0o755)
     return MeshroomInstall(engine_root=root, source_tag=root.parent / "no-source")
+
+
+def fake_docker(root: Path) -> Path:
+    """An executable at `root/docker` that is `fake_docker.py`."""
+    root.mkdir(parents=True, exist_ok=True)
+    shim = root / "docker"
+    shim.write_text(
+        f"#!{sys.executable}\nimport runpy, sys\nsys.argv[0] = {str(FAKE_DOCKER)!r}\n"
+        f"runpy.run_path({str(FAKE_DOCKER)!r}, run_name='__main__')\n"
+    )
+    shim.chmod(0o755)
+    return shim
 
 
 def stop_leftover_engines(root: Path) -> None:

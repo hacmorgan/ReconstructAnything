@@ -15,6 +15,13 @@ pipeline itself; overrides cannot touch those inputs. A recipe requirement whose
 is not in the target graph (an Object Frame at S1, which only exists after S1) is recorded as
 deferred, like a recipe change for a later stage.
 
+**Dense engine** (Task 32): `dense_engine` is `meshroom` (the default) or, for S3 and S4,
+`openmvs`. An OpenMVS configuration keeps Meshroom's sparse nodes and PrepareDenseScene, and
+runs OpenMVS's tools instead of Meshroom's dense nodes (`stages.OPENMVS_PIPELINE`). Its options
+are `openmvs_settings`: `stages.OPENMVS_BASE_SETTINGS`, then overrides whose path names an
+OpenMVS tool (`DensifyPointCloud.resolution-level`), validated against the OpenMVS catalogue of
+the pinned build. Recipes are Meshroom parameter sets: their dense changes stay deferred.
+
 Fingerprints (`fingerprint.py`) are recomputed whenever a configuration is validated, so a
 stored record whose fingerprints disagree with its settings does not load.
 
@@ -44,21 +51,34 @@ from .fingerprint import (
     FINGERPRINT_SCHEME,
     configuration_fingerprint,
     node_fingerprints,
+    openmvs_node_fingerprints,
     plain_value,
+)
+from .openmvs.catalogue import (
+    DEFAULT_VERSION as DEFAULT_OPENMVS_VERSION,
+)
+from .openmvs.catalogue import (
+    OpenMVSCatalogue,
+    load_openmvs_catalogue,
 )
 from .recipes import RECIPE_REQUIREMENTS, ComposedRecipes, RecipeRef
 from .stages import (
     BASE_SETTINGS,
     BOUNDING_BOX_NODE,
+    DENSE_ENGINES,
     MASKS_FOLDERS,
     NODES,
+    OPENMVS_BASE_SETTINGS,
+    OPENMVS_TYPES,
     PIPELINE,
     SETTABLE_TYPES,
     STAGE_SETTINGS,
     VIEWPOINTS,
+    DenseEngine,
     Stage,
     first_stage_with,
     nodes_for,
+    openmvs_nodes_for,
     stage_of,
 )
 
@@ -319,11 +339,27 @@ class PipelineConfiguration(BaseModel):
     settings: tuple[Setting, ...]
     deferred: tuple[DeferredChange, ...] = ()
     deferred_requirements: tuple[DeferredRequirement, ...] = ()
-    # `(node name, fingerprint)` in pipeline order; see `fingerprint.py`.
+    # `(node name, fingerprint)` in pipeline order, OpenMVS nodes after Meshroom's; see
+    # `fingerprint.py`.
     node_fingerprints: tuple[tuple[str, str], ...]
     # The effective graph only: see `fingerprint.configuration_fingerprint`.
     fingerprint: str
     fingerprint_scheme: int = FINGERPRINT_SCHEME
+    dense_engine: DenseEngine = "meshroom"
+    # The OpenMVS catalogue (pinned build) its options were validated against.
+    openmvs_version: str | None = None
+    openmvs_settings: tuple[Setting, ...] = ()
+
+    @model_validator(mode="after")
+    def _engine_consistent(self) -> Self:
+        if self.dense_engine == "openmvs":
+            if self.stage not in (Stage.S3, Stage.S4):
+                raise ValueError(f"OpenMVS runs S3 and S4 only, not {self.stage}")
+            if self.openmvs_version is None:
+                raise ValueError("an OpenMVS configuration names its OpenMVS catalogue version")
+        elif self.openmvs_version is not None or self.openmvs_settings:
+            raise ValueError("only an OpenMVS configuration has OpenMVS options")
+        return self
 
     @model_validator(mode="after")
     def _fingerprints_match(self) -> Self:
@@ -343,6 +379,8 @@ class PipelineConfiguration(BaseModel):
             )
         try:
             load_catalogue(self.engine_version)
+            if self.openmvs_version is not None:
+                load_openmvs_catalogue(self.openmvs_version)
         except CatalogueError as err:
             return str(err)
         return None
@@ -354,6 +392,9 @@ class PipelineConfiguration(BaseModel):
             self.images,
             self.mask_set,
             load_catalogue(self.engine_version),
+            self.dense_engine,
+            self.openmvs_settings,
+            load_openmvs_catalogue(self.openmvs_version) if self.openmvs_version else None,
         )
         if self.node_fingerprints != nodes or self.fingerprint != fingerprint:
             return (
@@ -383,7 +424,21 @@ class PipelineConfiguration(BaseModel):
 
     @property
     def nodes(self) -> tuple[str, ...]:
+        """Every node, Meshroom's then OpenMVS's."""
         return tuple(name for name, _ in self.node_fingerprints)
+
+    @property
+    def meshroom_nodes(self) -> tuple[str, ...]:
+        """The nodes of the Meshroom graph, the ones `meshroom_compute` runs."""
+        return tuple(n.name for n in nodes_for(self.stage, self.dense_engine))
+
+    @property
+    def openmvs_nodes(self) -> tuple[str, ...]:
+        return tuple(n.name for n in openmvs_nodes_for(self.stage, self.dense_engine))
+
+    @property
+    def openmvs_catalogue(self) -> OpenMVSCatalogue | None:
+        return load_openmvs_catalogue(self.openmvs_version) if self.openmvs_version else None
 
     @property
     def fingerprints_by_node(self) -> dict[str, str]:
@@ -399,11 +454,20 @@ def _fingerprints(
     images: Sequence[str],
     mask_set: MaskSetInput | None,
     catalogue: Catalogue,
+    engine: DenseEngine = "meshroom",
+    openmvs_settings: Sequence[Setting] = (),
+    openmvs_catalogue: OpenMVSCatalogue | None = None,
 ) -> tuple[tuple[tuple[str, str], ...], str]:
     values = {s.path: s.value for s in settings}
     mask = (mask_set.folder, mask_set.digest) if mask_set else None
-    nodes = node_fingerprints(stage, values, images, mask, catalogue)
-    return nodes, configuration_fingerprint(stage, values, nodes, catalogue)
+    nodes = node_fingerprints(stage, values, images, mask, catalogue, engine)
+    if engine != "openmvs" or openmvs_catalogue is None:
+        return nodes, configuration_fingerprint(stage, values, nodes, catalogue)
+    openmvs_values = {s.path: s.value for s in openmvs_settings}
+    nodes = nodes + openmvs_node_fingerprints(stage, openmvs_values, dict(nodes), openmvs_catalogue)
+    return nodes, configuration_fingerprint(
+        stage, values, nodes, catalogue, (openmvs_values, openmvs_catalogue)
+    )
 
 
 def configure_for_job(
@@ -416,6 +480,8 @@ def configure_for_job(
     mask_set: MaskSetInput | None = None,
     object_frame: ObjectFrameBounds | None = None,
     catalogue: Catalogue | None = None,
+    dense_engine: DenseEngine = "meshroom",
+    openmvs_catalogue: OpenMVSCatalogue | None = None,
 ) -> PipelineConfiguration:
     """A configuration over the job's working copies of `selection`'s images.
 
@@ -455,6 +521,8 @@ def configure_for_job(
         object_frame=object_frame,
         selection=selection,
         catalogue=catalogue,
+        dense_engine=dense_engine,
+        openmvs_catalogue=openmvs_catalogue,
     )
 
 
@@ -468,6 +536,8 @@ def configure_pipeline(
     object_frame: ObjectFrameBounds | None = None,
     selection: str | None = None,
     catalogue: Catalogue | None = None,
+    dense_engine: DenseEngine | str = "meshroom",
+    openmvs_catalogue: OpenMVSCatalogue | None = None,
 ) -> PipelineConfiguration:
     """Compose and validate a configuration, or raise PipelineConfigError listing every problem.
 
@@ -481,7 +551,20 @@ def configure_pipeline(
             f"Unknown stage {stage!r}; the engine stages are {', '.join(Stage)} (S0 runs no "
             "engine nodes)."
         ) from None
-    builder = _Builder(target, catalogue)
+    if dense_engine not in DENSE_ENGINES:
+        raise PipelineConfigError(
+            f"Unknown dense engine {dense_engine!r}; choose one of {', '.join(DENSE_ENGINES)}."
+        )
+    engine: DenseEngine = "openmvs" if dense_engine == "openmvs" else "meshroom"
+    if engine == "openmvs" and target not in (Stage.S3, Stage.S4):
+        raise PipelineConfigError(
+            f"Invalid pipeline configuration: OpenMVS runs S3 and S4 only, not {target}; "
+            "preview (S2) with the Meshroom dense engine."
+        )
+    if engine == "openmvs":
+        openmvs_catalogue = openmvs_catalogue or load_openmvs_catalogue(DEFAULT_OPENMVS_VERSION)
+    builder = _Builder(target, catalogue, engine, openmvs_catalogue)
+    overrides, openmvs_overrides = _split_overrides(overrides, openmvs_catalogue)
     if composed.engine_version != catalogue.version:
         builder.problems.append(
             f"the recipes were composed for engine {composed.engine_version}, the catalogue is "
@@ -497,13 +580,24 @@ def configure_pipeline(
     if object_frame is not None:
         builder.layer_object_frame(object_frame)
     builder.layer_overrides(overrides)
+    builder.layer_openmvs(openmvs_overrides)
     if builder.problems:
         raise PipelineConfigError(
             "Invalid pipeline configuration: " + "; ".join(builder.problems) + "."
         )
     image_paths = tuple(str(p) for p in images)
     settings = tuple(builder.settings.values())
-    nodes, fingerprint = _fingerprints(target, settings, image_paths, mask_set, catalogue)
+    openmvs_settings = tuple(builder.openmvs_settings.values())
+    nodes, fingerprint = _fingerprints(
+        target,
+        settings,
+        image_paths,
+        mask_set,
+        catalogue,
+        engine,
+        openmvs_settings,
+        openmvs_catalogue if engine == "openmvs" else None,
+    )
     return PipelineConfiguration(
         engine_version=catalogue.version,
         stage=target,
@@ -518,7 +612,23 @@ def configure_pipeline(
         deferred_requirements=tuple(builder.deferred_requirements),
         node_fingerprints=nodes,
         fingerprint=fingerprint,
+        dense_engine=engine,
+        openmvs_version=openmvs_catalogue.version
+        if engine == "openmvs" and openmvs_catalogue
+        else None,
+        openmvs_settings=openmvs_settings,
     )
+
+
+def _split_overrides(
+    overrides: Sequence[Override], openmvs_catalogue: OpenMVSCatalogue | None
+) -> tuple[list[Override], list[Override]]:
+    """Meshroom overrides and OpenMVS ones (their path names an OpenMVS tool)."""
+    tools = set(OPENMVS_TYPES) | set(openmvs_catalogue.tools if openmvs_catalogue else ())
+    meshroom, openmvs = [], []
+    for override in overrides:
+        (openmvs if override.path.split(".", 1)[0] in tools else meshroom).append(override)
+    return meshroom, openmvs
 
 
 def _wired_paths() -> dict[str, str]:
@@ -536,12 +646,22 @@ _WIRED = _wired_paths()
 
 
 class _Builder:
-    def __init__(self, stage: Stage, catalogue: Catalogue) -> None:
+    def __init__(
+        self,
+        stage: Stage,
+        catalogue: Catalogue,
+        engine: DenseEngine = "meshroom",
+        openmvs_catalogue: OpenMVSCatalogue | None = None,
+    ) -> None:
         self.stage = stage
         self.catalogue = catalogue
-        self.node_names = {n.name for n in nodes_for(stage)}
-        self.in_graph = {n.type for n in nodes_for(stage)}
+        self.engine = engine
+        self.openmvs_catalogue = openmvs_catalogue
+        self.node_names = {n.name for n in nodes_for(stage, engine)}
+        self.in_graph = {n.type for n in nodes_for(stage, engine)}
+        self.openmvs_in_graph = {n.type for n in openmvs_nodes_for(stage, engine)}
         self.settings: dict[str, Setting] = {}
+        self.openmvs_settings: dict[str, Setting] = {}
         self.deferred: list[DeferredChange] = []
         self.deferred_requirements: list[DeferredRequirement] = []
         self.problems: list[str] = []
@@ -689,6 +809,12 @@ class _Builder:
                 )
 
     def layer_object_frame(self, frame: ObjectFrameBounds) -> None:
+        if self.engine == "openmvs":
+            self.problems.append(
+                f"object frame '{frame.frame}' bounds Meshroom's Meshing, which an OpenMVS run "
+                "does not use; leave it out, or use the Meshroom dense engine"
+            )
+            return
         if BOUNDING_BOX_NODE not in self.node_names:
             self.problems.append(
                 f"object frame '{frame.frame}' bounds Meshing, which runs from "
@@ -717,6 +843,11 @@ class _Builder:
         for override in overrides:
             node_type = override.path.split(".", 1)[0]
             problem = self._unsettable(override.path, node_type)
+            if problem is None and node_type not in self.in_graph and self.engine == "openmvs":
+                problem = (
+                    f"'{override.path}' is a Meshroom {node_type} parameter; with the OpenMVS "
+                    "dense engine Meshroom's dense nodes do not run"
+                )
             if problem is None and node_type not in self.in_graph:
                 problem = (
                     f"'{override.path}' is a {node_type} parameter; {node_type} runs from "
@@ -744,6 +875,55 @@ class _Builder:
                 continue
             self.put(
                 Setting(path=override.path, value=value, source="override", reason=override.reason)
+            )
+
+    def layer_openmvs(self, overrides: Sequence[Override]) -> None:
+        if self.engine == "openmvs" and self.openmvs_catalogue is not None:
+            for path, value in OPENMVS_BASE_SETTINGS.items():
+                if path.split(".", 1)[0] in self.openmvs_in_graph:
+                    self.openmvs_settings[path] = Setting(
+                        path=path,
+                        value=self.openmvs_catalogue.validate(path, value),
+                        source="pipeline",
+                        reason="Project default for every OpenMVS run.",
+                    )
+        counts: dict[str, int] = {}
+        for override in overrides:
+            counts[override.path] = counts.get(override.path, 0) + 1
+        for path in sorted(p for p, n in counts.items() if n > 1):
+            self.problems.append(f"override '{path}' is given more than once")
+        for override in overrides:
+            tool = override.path.split(".", 1)[0]
+            if self.engine != "openmvs" or self.openmvs_catalogue is None:
+                self.problems.append(
+                    f"'{override.path}' is an OpenMVS option; it needs the OpenMVS dense engine "
+                    "(dense_engine 'openmvs', S3 or S4)"
+                )
+                continue
+            if tool not in OPENMVS_TYPES:
+                self.problems.append(
+                    f"'{override.path}': {tool} is not one of the OpenMVS steps; settable tools "
+                    f"are {', '.join(sorted(OPENMVS_TYPES - {'OpenMVSExport'}))}"
+                )
+                continue
+            if tool not in self.openmvs_in_graph:
+                self.problems.append(
+                    f"'{override.path}' is a {tool} option; {tool} runs from S4, not in a "
+                    f"{self.stage} graph"
+                )
+                continue
+            try:
+                value = self.openmvs_catalogue.validate(override.path, override.value)
+            except CatalogueError as err:
+                self.problems.append(str(err).rstrip("."))
+                continue
+            previous = self.openmvs_settings.get(override.path)
+            self.openmvs_settings[override.path] = Setting(
+                path=override.path,
+                value=value,
+                source="override",
+                reason=override.reason,
+                superseded=(previous.describe(),) if previous else (),
             )
 
     def _unsettable(self, path: str, node_type: str) -> str | None:

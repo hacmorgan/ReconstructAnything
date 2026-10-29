@@ -53,7 +53,7 @@ from ..engine.pipeline_config import (
     invalidated_stages,
 )
 from ..engine.recipes import RecipeLibrary, load_recipe_library
-from ..engine.stages import Stage, stage_of
+from ..engine.stages import DenseEngine, Stage, stage_of
 from ..job import BudgetLimits, Job, JobRecord
 from ..storage import StoragePolicy
 from ..storage.retention import refuse_if_ended
@@ -82,7 +82,7 @@ from .experiment import (
     list_experiments,
     propose_experiment,
 )
-from .meshroom_runner import MeshroomRunner, Prepare
+from .meshroom_runner import Prepare
 from .node_status import cached_fingerprints
 from .rules import start_experiment
 from .runner import Reattachment, Runner, RunnerError, RunProgress
@@ -185,8 +185,11 @@ class ExperimentService:
     def local(
         cls, policy: StoragePolicy, *, jobs_root: Path | None = None, **runner_options: Any
     ) -> ExperimentService:
-        """A service over the local Meshroom engine (`MeshroomRunner`)."""
-        runner = MeshroomRunner(policy, **runner_options)
+        """A service over the local engines: Meshroom, and OpenMVS for its dense stages
+        (`OpenMVSRunner`, which runs Meshroom configurations as `MeshroomRunner` does)."""
+        from ..engine.openmvs.runner import OpenMVSRunner
+
+        runner = OpenMVSRunner(policy, **runner_options)
         return cls(
             policy, runner, jobs_root=jobs_root, prepare=runner.prepare, install=runner.install
         )
@@ -264,10 +267,18 @@ class ExperimentService:
         recipes: Sequence[str] = (),
         overrides: Sequence[Override] = (),
         selection: str = ALL_IMAGES,
+        dense_engine: DenseEngine = "meshroom",
     ) -> PipelineConfiguration:
         composed = self.library.compose(list(recipes))
         with job.locked():
-            return configure_for_job(job, stage, composed, selection=selection, overrides=overrides)
+            return configure_for_job(
+                job,
+                stage,
+                composed,
+                selection=selection,
+                overrides=overrides,
+                dense_engine=dense_engine,
+            )
 
     def cost_model(self, job: Job) -> CostModel:
         """The seed plus every run this job has finished."""
@@ -320,6 +331,7 @@ class ExperimentService:
         overrides: Sequence[Override] = (),
         parent: int | None = None,
         selection: str = ALL_IMAGES,
+        dense_engine: DenseEngine = "meshroom",
     ) -> Proposal:
         """Validate, estimate and record an experiment. Never runs anything (spec 6).
 
@@ -327,14 +339,24 @@ class ExperimentService:
         """
         refuse_if_ended(job, "propose an experiment")
         configuration = self.configure(
-            job, stage, recipes=recipes, overrides=overrides, selection=selection
+            job,
+            stage,
+            recipes=recipes,
+            overrides=overrides,
+            selection=selection,
+            dense_engine=dense_engine,
         )
         estimated = self.estimate(job, configuration)
         composed = self.library.compose(list(recipes))
 
         def configure() -> PipelineConfiguration:
             again = configure_for_job(
-                job, stage, composed, selection=selection, overrides=overrides
+                job,
+                stage,
+                composed,
+                selection=selection,
+                overrides=overrides,
+                dense_engine=dense_engine,
             )
             if again.fingerprint != configuration.fingerprint:
                 raise PipelineConfigError(

@@ -13,6 +13,11 @@ configurations would leave, before pruning.
 - `pixels`: images x megapixels (FeatureExtraction, PrepareDenseScene, Texturing);
 - `dense-pixels`: images x megapixels / DepthMap.downscale^2 (DepthMap, DepthMapFilter,
   Meshing, MeshFiltering).
+- `openmvs-pixels` (Task 32): images x megapixels x s^2, with s the scale a tool works its
+  images at, 2^-resolution-level, and for DensifyPointCloud (whose cloud ReconstructMesh also
+  scales with) no larger than max-resolution over the long image side. OpenMVSExport and
+  TextureMesh's atlas scale with plain `pixels`. Each OpenMVS node learns its own rate from the
+  `elapsedTime` the driver records, like any other node.
 
 **Seconds** per node = rate x units. The rate is log-normal: the seed's rate is the prior,
 worth `prior_weight` runs, and every recorded run of the node (and variant) is one observation
@@ -99,8 +104,9 @@ from pydantic import (
 
 from ..engine.catalogue import load_catalogue
 from ..engine.fingerprint import plain_value
+from ..engine.openmvs.catalogue import load_openmvs_catalogue
 from ..engine.pipeline_config import PipelineConfiguration
-from ..engine.stages import NODES, Stage, stage_of
+from ..engine.stages import NODES, OPENMVS_TYPES, Stage, stage_of
 from .experiment import Bound, CostEstimate, Experiment, ExperimentState, Failure, RunResult
 from .rules import Admission
 
@@ -111,7 +117,7 @@ DEFAULT_VRAM_MARGIN_BYTES = 256 * MIB
 # Keeps logs finite for nodes that report (near) zero seconds.
 _TINY = 1e-3
 
-Scaling = Literal["images", "pairs", "pixels", "dense-pixels"]
+Scaling = Literal["images", "pairs", "pixels", "dense-pixels", "openmvs-pixels"]
 SCALING: Mapping[str, Scaling] = {
     "CameraInit_1": "images",
     "FeatureExtraction_1": "pixels",
@@ -126,6 +132,17 @@ SCALING: Mapping[str, Scaling] = {
     "Meshing_1": "dense-pixels",
     "MeshFiltering_1": "dense-pixels",
     "Texturing_1": "pixels",
+    "OpenMVSExport_1": "pixels",
+    "DensifyPointCloud_1": "openmvs-pixels",
+    "ReconstructMesh_1": "openmvs-pixels",
+    "RefineMesh_1": "openmvs-pixels",
+    "TextureMesh_1": "pixels",
+}
+# Whose resolution an OpenMVS node's work follows.
+_OPENMVS_SCALE_TOOL = {
+    "DensifyPointCloud_1": "DensifyPointCloud",
+    "ReconstructMesh_1": "DensifyPointCloud",
+    "RefineMesh_1": "RefineMesh",
 }
 DEPTH_MAP = "DepthMap_1"
 FEATURES = "FeatureExtraction_1"
@@ -356,6 +373,8 @@ class CostSeed(BaseModel):
         def value(path: str) -> Any:
             if path in values:
                 return plain_value(values[path])
+            if path.split(".", 1)[0] in OPENMVS_TYPES:
+                return load_openmvs_catalogue().option(path).default
             return catalogue.parameter(path).default
 
         return value
@@ -371,11 +390,19 @@ def load_cost_seed() -> CostSeed:
 
 
 def _settings(configuration: PipelineConfiguration) -> Settings:
-    values = {s.path: plain_value(s.value) for s in configuration.settings}
+    values = {
+        s.path: plain_value(s.value)
+        for s in (*configuration.settings, *configuration.openmvs_settings)
+    }
     catalogue = load_catalogue(configuration.engine_version)
+    openmvs = configuration.openmvs_catalogue or load_openmvs_catalogue()
 
     def value(path: str) -> Any:
-        return values[path] if path in values else catalogue.parameter(path).default
+        if path in values:
+            return values[path]
+        if path.split(".", 1)[0] in OPENMVS_TYPES:
+            return openmvs.option(path).default
+        return catalogue.parameter(path).default
 
     return value
 
@@ -442,6 +469,13 @@ def _units(node: str, settings: Settings, images: int, megapixels: float) -> flo
         return max(float(_pairs(settings, images)), 1.0)
     if scaling == "pixels":
         return images * megapixels
+    if scaling == "openmvs-pixels":
+        tool = _OPENMVS_SCALE_TOOL[node]
+        scale = 0.5 ** settings(f"{tool}.resolution-level")
+        if tool == "DensifyPointCloud":
+            long_side = math.sqrt(megapixels * 1e6 * max(IMAGE_ASPECT, 1 / IMAGE_ASPECT))
+            scale = min(scale, settings(f"{tool}.max-resolution") / long_side)
+        return images * megapixels * scale**2
     return images * megapixels / settings(DOWNSCALE) ** 2
 
 
@@ -1138,7 +1172,7 @@ class CostModel(BaseModel):
                 continue
             observed.append(observation)
         if megapixels is None and any(
-            SCALING[o.node] in ("pixels", "dense-pixels") for o in observed
+            SCALING[o.node] in ("pixels", "dense-pixels", "openmvs-pixels") for o in observed
         ):
             notes.append(
                 f"the image size is unknown: per-pixel rates assume "

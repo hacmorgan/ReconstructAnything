@@ -84,6 +84,18 @@ def test_the_engine_log_is_searched_when_the_node_log_says_nothing() -> None:
         ("Texturing_1", "write failed: No space left on device", "out-of-disk"),
         ("DepthMap_1", "CUDA error: out of memory", "out-of-gpu-memory"),
         ("FeatureExtraction_1", "[fatal] Segmentation fault", "other"),
+        (
+            "OpenMVSExport_1",
+            "export failed: not enough views: only 1 registered view(s) have undistorted images "
+            "in /c; OpenMVS needs at least two",
+            "too-few-cameras",
+        ),
+        (
+            "DensifyPointCloud_1",
+            "[App     ] Densifying point-cloud completed: 0 points (3m27s938ms)",
+            "empty-dense-cloud",
+        ),
+        ("DensifyPointCloud_1", "CUDA error: out of memory (cudaMalloc)", "out-of-gpu-memory"),
     ],
 )
 def test_synthetic_lines(node, line, expected) -> None:

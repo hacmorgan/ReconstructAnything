@@ -1,0 +1,1148 @@
+{
+ "version": "2.4.0-cuda",
+ "build": {
+  "tag": "v2.4.0",
+  "commit": "58117204c86bbb11a0b25b26a8987676cf11274d",
+  "cuda": true,
+  "cuda_architectures": "52",
+  "image": "reconstruct-anything/openmvs:2.4.0-cuda",
+  "image_id": "sha256:adc5e565a0991a7dcca43f19c91aa2c8005051520927eb5264b986db40a6fa18"
+ },
+ "tools": [
+  "InterfaceCOLMAP",
+  "DensifyPointCloud",
+  "ReconstructMesh",
+  "RefineMesh",
+  "TextureMesh"
+ ],
+ "options": [
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "help",
+   "kind": "flag",
+   "default": false,
+   "description": "imports SfM or MVS scene stored in COLMAP undistoreted format OR exports MVS scene to COLMAP format",
+   "group": "Generic options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "working-folder",
+   "kind": "string",
+   "default": null,
+   "description": "working directory (default current directory)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "config-file",
+   "kind": "string",
+   "default": "InterfaceCOLMAP.cfg",
+   "description": "file name containing program options",
+   "group": "Generic options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "archive-type",
+   "kind": "int",
+   "default": 4294967295,
+   "description": "project archive type: -1-interface, 0-text, 1-binary, 2-compressed binary",
+   "group": "Generic options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "process-priority",
+   "kind": "int",
+   "default": -1,
+   "description": "process priority (below normal by default)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "max-threads",
+   "kind": "int",
+   "default": 0,
+   "description": "maximum number of threads (0 for using all available cores)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "verbosity",
+   "kind": "int",
+   "default": 2,
+   "description": "verbosity level",
+   "group": "Generic options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "input-file",
+   "kind": "string",
+   "default": null,
+   "description": "input COLMAP folder containing cameras, images and points files OR input MVS project file",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "pointcloud-file",
+   "kind": "string",
+   "default": null,
+   "description": "point-cloud with views file name (overwrite existing point-cloud)",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "output-file",
+   "kind": "string",
+   "default": null,
+   "description": "output filename for storing the MVS project",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "image-folder",
+   "kind": "string",
+   "default": "images/",
+   "description": "folder to the undistorted images",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "normalize",
+   "kind": "int",
+   "default": 0,
+   "description": "normalize intrinsics while exporting to MVS format",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "force-points",
+   "kind": "int",
+   "default": 0,
+   "description": "force exporting point-cloud as sparse points also even if dense point-cloud detected",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "binary",
+   "kind": "int",
+   "default": 1,
+   "description": "use binary format for cameras, images and points files",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "no-points",
+   "kind": "int",
+   "default": 0,
+   "description": "export cameras, images and points files but not including the sparse point-cloud",
+   "group": "Main options"
+  },
+  {
+   "tool": "InterfaceCOLMAP",
+   "name": "common-intrinsics",
+   "kind": "int",
+   "default": 0,
+   "description": "force using common intrinsics for all camera",
+   "group": "Main options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "help",
+   "kind": "flag",
+   "default": false,
+   "description": "produce this help message",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "working-folder",
+   "kind": "string",
+   "default": null,
+   "description": "working directory (default current directory)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "config-file",
+   "kind": "string",
+   "default": "DensifyPointCloud.cfg",
+   "description": "file name containing program options",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "archive-type",
+   "kind": "int",
+   "default": -1,
+   "description": "project archive type: -1-interface, 0-text, 1-binary, 2-compressed binary",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "process-priority",
+   "kind": "int",
+   "default": -1,
+   "description": "process priority (below normal by default)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "max-threads",
+   "kind": "int",
+   "default": 0,
+   "description": "maximum number of threads (0 for using all available cores)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "verbosity",
+   "kind": "int",
+   "default": 2,
+   "description": "verbosity level",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "cuda-device",
+   "kind": "int",
+   "default": -1,
+   "description": "CUDA device number to be used for depth-map estimation (-2 - CPU processing, -1 - best GPU, >=0 - device index)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "input-file",
+   "kind": "string",
+   "default": null,
+   "description": "input filename containing camera poses and image list",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "pointcloud-file",
+   "kind": "string",
+   "default": null,
+   "description": "sparse point-cloud with views file name to densify (overwrite existing point-cloud)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "mask-path",
+   "kind": "string",
+   "default": null,
+   "description": "path to folder containing mask images with '.mask.png' extension",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "output-file",
+   "kind": "string",
+   "default": null,
+   "description": "output filename for storing the dense point-cloud (optional)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "view-neighbors-file",
+   "kind": "string",
+   "default": null,
+   "description": "input filename containing the list of views and their neighbors (optional)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "output-view-neighbors-file",
+   "kind": "string",
+   "default": null,
+   "description": "output filename containing the generated list of views and their neighbors",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "resolution-level",
+   "kind": "int",
+   "default": 1,
+   "description": "how many times to scale down the images before point-cloud computation",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "max-resolution",
+   "kind": "int",
+   "default": 2560,
+   "description": "do not scale images higher than this resolution",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "min-resolution",
+   "kind": "int",
+   "default": 640,
+   "description": "do not scale images lower than this resolution",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "sub-resolution-levels",
+   "kind": "int",
+   "default": 2,
+   "description": "number of patch-match sub-resolution iterations (0 - disabled)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "number-views",
+   "kind": "int",
+   "default": 8,
+   "description": "number of views used for depth-map estimation (0 - all neighbor views available)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "number-views-fuse",
+   "kind": "int",
+   "default": 2,
+   "description": "minimum number of images that agrees with an estimate during fusion in order to consider it inlier (<2 - only merge depth-maps)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "ignore-mask-label",
+   "kind": "int",
+   "default": -1,
+   "description": "label value to ignore in the image mask, stored in the MVS scene or next to each image with '.mask.png' extension (<0 - disabled)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "iters",
+   "kind": "int",
+   "default": 4,
+   "description": "number of patch-match iterations",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "geometric-iters",
+   "kind": "int",
+   "default": 2,
+   "description": "number of geometric consistent patch-match iterations (0 - disabled)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "estimate-colors",
+   "kind": "int",
+   "default": 2,
+   "description": "estimate the colors for the dense point-cloud (0 - disabled, 1 - final, 2 - estimate)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "estimate-normals",
+   "kind": "int",
+   "default": 2,
+   "description": "estimate the normals for the dense point-cloud (0 - disabled, 1 - final, 2 - estimate)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "estimate-scale",
+   "kind": "float",
+   "default": 0.0,
+   "description": "estimate the point-scale for the dense point-cloud (scale multiplier, 0 - disabled)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "estimate-segmentation",
+   "kind": "int",
+   "default": 0,
+   "description": "estimate segmentation of the dense point-cloud based on the image segmentation masks; num views to agree (0 - disabled, <0 - only segmentation)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "sub-scene-area",
+   "kind": "int",
+   "default": 0,
+   "description": "split the scene in sub-scenes such that each sub-scene surface does not exceed the given maximum sampling area (0 - disabled)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "sample-mesh",
+   "kind": "int",
+   "default": 0,
+   "description": "uniformly samples points on a mesh (0 - disabled, <0 - number of points, >0 - sample density per square unit)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "fusion-mode",
+   "kind": "int",
+   "default": 0,
+   "description": "depth-maps fusion mode (-2 - fuse disparity-maps, -1 - export disparity-maps only, 0 - depth-maps & fusion, 1 - export depth-maps only)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "fusion-filter",
+   "kind": "int",
+   "default": 2,
+   "description": "filter used to fuse the depth-maps (0 - merge, 1 - fuse, 2 - dense-fuse)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "fusion-depth-diff-threshold",
+   "kind": "float",
+   "default": 0.00999999978,
+   "description": "maximum variance allowed for the depths during fusion",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "fusion-reprojection-threshold",
+   "kind": "float",
+   "default": 1.20000005,
+   "description": "dense-fuse maximum distance between measured and depth projected pixel",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "postprocess-dmaps",
+   "kind": "int",
+   "default": 0,
+   "description": "flags used to filter the depth-maps after estimation (0 - disabled, 1 - remove-speckles, 2 - fill-gaps, 4 - adjust-confidence)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "filter-point-cloud",
+   "kind": "int",
+   "default": 0,
+   "description": "filter dense point-cloud based on visibility (0 - disabled)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "export-number-views",
+   "kind": "int",
+   "default": 0,
+   "description": "export points with >= number of views (0 - disabled, <0 - save MVS project too)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "roi-border",
+   "kind": "float",
+   "default": 0.0,
+   "description": "add a border to the region-of-interest when cropping the scene (0 - disabled, >0 - percentage, <0 - absolute)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "estimate-roi",
+   "kind": "float",
+   "default": 1.10000002,
+   "description": "estimate and set region-of-interest (0 - disabled)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "crop-to-roi",
+   "kind": "int",
+   "default": 1,
+   "description": "crop scene using the region-of-interest",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "up-axis",
+   "kind": "int",
+   "default": -1,
+   "description": "set the up-axis for ROI estimation and tower-mode (0 - X, 1 - Y, 2 - Z, <0 - undefined)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "remove-dmaps",
+   "kind": "int",
+   "default": 0,
+   "description": "remove depth-maps after fusion",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "tower-mode",
+   "kind": "int",
+   "default": 4,
+   "description": "add a cylinder of points in the center of ROI; scene assume to be Z-up oriented (0 - disabled, 1 - replace, 2 - append, 3 - select neighbors, 4 - select neighbors & append, <0 - force tower mode)",
+   "group": "Densify options"
+  },
+  {
+   "tool": "DensifyPointCloud",
+   "name": "normalize-coordinates",
+   "kind": "int",
+   "default": 0,
+   "description": "normalize scene coordinates and output the inverse transform to file (0 - disabled, 1 - center, 2 - center & scale",
+   "group": "Densify options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "help",
+   "kind": "flag",
+   "default": false,
+   "description": "produce this help message",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "working-folder",
+   "kind": "string",
+   "default": null,
+   "description": "working directory (default current directory)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "config-file",
+   "kind": "string",
+   "default": "ReconstructMesh.cfg",
+   "description": "file name containing program options",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "export-type",
+   "kind": "string",
+   "default": "ply",
+   "description": "file type used to export the 3D scene (ply or obj)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "archive-type",
+   "kind": "int",
+   "default": 4294967295,
+   "description": "project archive type: -1-interface, 0-text, 1-binary, 2-compressed binary",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "process-priority",
+   "kind": "int",
+   "default": -1,
+   "description": "process priority (below normal by default)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "max-threads",
+   "kind": "int",
+   "default": 0,
+   "description": "maximum number of threads (0 for using all available cores)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "verbosity",
+   "kind": "int",
+   "default": 2,
+   "description": "verbosity level",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "cuda-device",
+   "kind": "int",
+   "default": -1,
+   "description": "CUDA device number to be used to reconstruct the mesh (-2 - CPU processing, -1 - best GPU, >=0 - device index)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "input-file",
+   "kind": "string",
+   "default": null,
+   "description": "input filename containing camera poses and image list",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "pointcloud-file",
+   "kind": "string",
+   "default": null,
+   "description": "dense point-cloud with views file name to reconstruct (overwrite existing point-cloud)",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "output-file",
+   "kind": "string",
+   "default": null,
+   "description": "output filename for storing the mesh",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "min-point-distance",
+   "kind": "float",
+   "default": 1.5,
+   "description": "minimum distance in pixels between the projection of two 3D points to consider them different while triangulating (0 - disabled)",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "integrate-only-roi",
+   "kind": "int",
+   "default": 0,
+   "description": "use only the points inside the ROI",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "constant-weight",
+   "kind": "float",
+   "default": 1.0,
+   "description": "considers all view weights 1 instead of the available weight",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "free-space-support",
+   "kind": "int",
+   "default": 0,
+   "description": "exploits the free-space support in order to reconstruct weakly-represented surfaces",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "thickness-factor",
+   "kind": "float",
+   "default": 1.0,
+   "description": "multiplier adjusting the minimum thickness considered during visibility weighting",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "quality-factor",
+   "kind": "float",
+   "default": 1.0,
+   "description": "multiplier adjusting the quality weight considered during graph-cut",
+   "group": "Reconstruct options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "decimate",
+   "kind": "float",
+   "default": 1.0,
+   "description": "decimation factor in range (0..1] to be applied to the reconstructed surface (1 - disabled)",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "target-face-num",
+   "kind": "int",
+   "default": 0,
+   "description": "target number of faces to be applied to the reconstructed surface. (0 - disabled)",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "remove-spurious",
+   "kind": "float",
+   "default": 20.0,
+   "description": "spurious factor for removing faces with too long edges or isolated components (0 - disabled)",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "remove-spikes",
+   "kind": "int",
+   "default": 1,
+   "description": "flag controlling the removal of spike faces",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "close-holes",
+   "kind": "int",
+   "default": 30,
+   "description": "try to close small holes in the reconstructed surface (0 - disabled)",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "smooth",
+   "kind": "int",
+   "default": 2,
+   "description": "number of iterations to smooth the reconstructed surface (0 - disabled)",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "edge-length",
+   "kind": "float",
+   "default": 0.0,
+   "description": "remesh such that the average edge length is this size (0 - disabled)",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "roi-border",
+   "kind": "float",
+   "default": 0.0,
+   "description": "add a border to the region-of-interest when cropping the scene (0 - disabled, >0 - percentage, <0 - absolute)",
+   "group": "Clean options"
+  },
+  {
+   "tool": "ReconstructMesh",
+   "name": "crop-to-roi",
+   "kind": "int",
+   "default": 1,
+   "description": "crop scene using the region-of-interes",
+   "group": "Clean options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "help",
+   "kind": "flag",
+   "default": false,
+   "description": "produce this help message",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "working-folder",
+   "kind": "string",
+   "default": null,
+   "description": "working directory (default current directory)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "config-file",
+   "kind": "string",
+   "default": "RefineMesh.cfg",
+   "description": "file name containing program options",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "export-type",
+   "kind": "string",
+   "default": "ply",
+   "description": "file type used to export the 3D scene (ply or obj)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "archive-type",
+   "kind": "int",
+   "default": 4294967295,
+   "description": "project archive type: -1-interface, 0-text, 1-binary, 2-compressed binary",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "process-priority",
+   "kind": "int",
+   "default": -1,
+   "description": "process priority (below normal by default)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "max-threads",
+   "kind": "int",
+   "default": 0,
+   "description": "maximum number of threads (0 for using all available cores)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "verbosity",
+   "kind": "int",
+   "default": 2,
+   "description": "verbosity level",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "cuda-device",
+   "kind": "int",
+   "default": -2,
+   "description": "CUDA device number to be used for mesh refinement (-2 - CPU processing, -1 - best GPU, >=0 - device index)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "input-file",
+   "kind": "string",
+   "default": null,
+   "description": "input filename containing camera poses and image list",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "mesh-file",
+   "kind": "string",
+   "default": null,
+   "description": "mesh file name to refine (overwrite existing mesh)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "output-file",
+   "kind": "string",
+   "default": null,
+   "description": "output filename for storing the mesh",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "resolution-level",
+   "kind": "int",
+   "default": 0,
+   "description": "how many times to scale down the images before mesh refinement",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "min-resolution",
+   "kind": "int",
+   "default": 640,
+   "description": "do not scale images lower than this resolution",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "max-views",
+   "kind": "int",
+   "default": 8,
+   "description": "maximum number of neighbor images used to refine the mesh",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "decimate",
+   "kind": "float",
+   "default": 0.0,
+   "description": "decimation factor in range [0..1] to be applied to the input surface before refinement (0 - auto, 1 - disabled)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "close-holes",
+   "kind": "int",
+   "default": 30,
+   "description": "try to close small holes in the input surface (0 - disabled)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "ensure-edge-size",
+   "kind": "int",
+   "default": 1,
+   "description": "ensure edge size and improve vertex valence of the input surface (0 - disabled, 1 - auto, 2 - force)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "max-face-area",
+   "kind": "int",
+   "default": 32,
+   "description": "maximum face area projected in any pair of images that is not subdivided (0 - disabled)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "scales",
+   "kind": "int",
+   "default": 2,
+   "description": "how many iterations to run mesh optimization on multi-scale images",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "scale-step",
+   "kind": "float",
+   "default": 0.5,
+   "description": "image scale factor used at each mesh optimization step",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "alternate-pair",
+   "kind": "int",
+   "default": 0,
+   "description": "refine mesh using an image pair alternatively as reference (0 - both, 1 - alternate, 2 - only left, 3 - only right)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "regularity-weight",
+   "kind": "float",
+   "default": 0.200000003,
+   "description": "scalar regularity weight to balance between photo-consistency and regularization terms during mesh optimization",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "rigidity-elasticity-ratio",
+   "kind": "float",
+   "default": 0.899999976,
+   "description": "scalar ratio used to compute the regularity gradient as a combination of rigidity and elasticity",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "gradient-step",
+   "kind": "float",
+   "default": 45.0499992,
+   "description": "gradient step to be used instead (0 - auto)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "planar-vertex-ratio",
+   "kind": "float",
+   "default": 0.0,
+   "description": "threshold used to remove vertices on planar patches (0 - disabled)",
+   "group": "Refine options"
+  },
+  {
+   "tool": "RefineMesh",
+   "name": "reduce-memory",
+   "kind": "int",
+   "default": 1,
+   "description": "recompute some data in order to reduce memory requirement",
+   "group": "Refine options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "help",
+   "kind": "flag",
+   "default": false,
+   "description": "produce this help message",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "working-folder",
+   "kind": "string",
+   "default": null,
+   "description": "working directory (default current directory)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "config-file",
+   "kind": "string",
+   "default": "TextureMesh.cfg",
+   "description": "file name containing program options",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "export-type",
+   "kind": "string",
+   "default": "ply",
+   "description": "file type used to export the 3D scene (ply, obj, glb or gltf)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "archive-type",
+   "kind": "int",
+   "default": 4294967295,
+   "description": "project archive type: -1-interface, 0-text, 1-binary, 2-compressed binary",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "process-priority",
+   "kind": "int",
+   "default": -1,
+   "description": "process priority (below normal by default)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "max-threads",
+   "kind": "int",
+   "default": 0,
+   "description": "maximum number of threads (0 for using all available cores)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "verbosity",
+   "kind": "int",
+   "default": 2,
+   "description": "verbosity level",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "cuda-device",
+   "kind": "int",
+   "default": -1,
+   "description": "CUDA device number to be used to texture the mesh (-2 - CPU processing, -1 - best GPU, >=0 - device index)",
+   "group": "Generic options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "input-file",
+   "kind": "string",
+   "default": null,
+   "description": "input filename containing camera poses and image list",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "mesh-file",
+   "kind": "string",
+   "default": null,
+   "description": "mesh file name to texture (overwrite existing mesh)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "output-file",
+   "kind": "string",
+   "default": null,
+   "description": "output filename for storing the mesh",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "decimate",
+   "kind": "float",
+   "default": 1.0,
+   "description": "decimation factor in range [0..1] to be applied to the input surface before refinement (0 - auto, 1 - disabled)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "close-holes",
+   "kind": "int",
+   "default": 30,
+   "description": "try to close small holes in the input surface (0 - disabled)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "resolution-level",
+   "kind": "int",
+   "default": 0,
+   "description": "how many times to scale down the images before mesh refinement",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "min-resolution",
+   "kind": "int",
+   "default": 640,
+   "description": "do not scale images lower than this resolution",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "outlier-threshold",
+   "kind": "float",
+   "default": 0.0599999987,
+   "description": "threshold used to find and remove outlier face textures (0 - disabled)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "cost-smoothness-ratio",
+   "kind": "float",
+   "default": 0.100000001,
+   "description": "ratio used to adjust the preference for more compact patches (1 - best quality/worst compactness, ~0 - worst quality/best compactness)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "virtual-face-images",
+   "kind": "int",
+   "default": 0,
+   "description": "generate texture patches using virtual faces composed of coplanar triangles sharing at least this number of views (0 - disabled, 3 - good value)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "global-seam-leveling",
+   "kind": "int",
+   "default": 1,
+   "description": "generate uniform texture patches using global seam leveling",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "local-seam-leveling",
+   "kind": "int",
+   "default": 1,
+   "description": "generate uniform texture patch borders using local seam leveling",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "texture-size-multiple",
+   "kind": "int",
+   "default": 0,
+   "description": "texture size should be a multiple of this value (0 - power of two)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "patch-packing-heuristic",
+   "kind": "int",
+   "default": 3,
+   "description": "specify the heuristic used when deciding where to place a new patch (0 - best fit, 3 - good speed, 100 - best speed)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "empty-color",
+   "kind": "int",
+   "default": 16744231,
+   "description": "color used for faces not covered by any image",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "sharpness-weight",
+   "kind": "float",
+   "default": 0.5,
+   "description": "amount of sharpness to be applied on the texture (0 - disabled)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "orthographic-image-resolution",
+   "kind": "int",
+   "default": 0,
+   "description": "orthographic image resolution to be generated from the textured mesh - the mesh is expected to be already geo-referenced or at least properly oriented (0 - disabled)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "ignore-mask-label",
+   "kind": "int",
+   "default": -1,
+   "description": "label value to ignore in the image mask, stored in the MVS scene or next to each image with '.mask.png' extension (-1 - auto estimate mask for lens distortion, -2 - disabled)",
+   "group": "Texture options"
+  },
+  {
+   "tool": "TextureMesh",
+   "name": "max-texture-size",
+   "kind": "int",
+   "default": 8192,
+   "description": "maximum texture size, split it in multiple textures of this size if needed (0 - unbounded",
+   "group": "Texture options"
+  }
+ ]
+}

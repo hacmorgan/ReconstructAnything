@@ -7,8 +7,9 @@ from raster import RasterRenderer, rasterise
 from synthetic_scene import SyntheticScene, synthetic_scene
 from synthetic_solve import Solve, portrait
 
-from reconstruct_anything.alicevision import Mesh
+from reconstruct_anything.alicevision import OBJ_TO_SFM, Mesh
 from reconstruct_anything.capture.masking import create_mask_set
+from reconstruct_anything.evaluation.outputs import RunOutputs, read_run_mesh
 from reconstruct_anything.evaluation.reprojection import (
     Reprojection,
     ReprojectionError,
@@ -292,6 +293,37 @@ def test_a_mask_set_scores_every_camera_against_its_target_and_names_it(
     assert entry.details["mask_set"]["digest"] == mask_set.digest
     assert entry.details["targets"] == ["object"]
     assert [p["reason"] for p in entry.details["picks"]] == reasons
+
+
+def _write_obj(path: Path, mesh: Mesh, flip: np.ndarray) -> None:
+    lines = [f"v {x} {y} {z}" for x, y, z in mesh.vertices * flip]
+    lines += [f"f {a + 1} {b + 1} {c + 1}" for a, b, c in mesh.faces]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_openmvs_and_meshroom_meshes_reproject_alike(
+    job: Job, solve: Solve, scene: SyntheticScene, tmp_path: Path
+) -> None:
+    # Task 32: OpenMVS writes its OBJ in the SfM frame, Meshroom flipped; read through the run's
+    # outputs, both reproject to the same scores.
+    frame = solve.record(job)
+    mask_set = create_mask_set(
+        job, "instrument", frame_version=frame.version, sfm_json=solve.sfm_json, reason="t"
+    )
+    mesh = _join(_body(scene), *_legs(scene))
+    _write_obj(tmp_path / "refined.obj", mesh, np.ones(3))
+    _write_obj(tmp_path / "mesh.obj", mesh, OBJ_TO_SFM)
+    openmvs = read_run_mesh(RunOutputs(mesh=tmp_path / "refined.obj", engine="openmvs"))
+    meshroom = read_run_mesh(RunOutputs(mesh=tmp_path / "mesh.obj"))
+
+    scores = [
+        _run(job, solve, m, mask_set=mask_set.version, sample=False).scores
+        for m in (openmvs, meshroom)
+    ]
+
+    assert openmvs.vertices == pytest.approx(mesh.vertices)
+    assert scores[0] == scores[1]
+    assert all(s.agreement > 0 for s in scores[0].values())
 
 
 def test_with_a_mask_set_a_removed_leg_shows_only_where_it_was_seen_and_others_do_not_count(

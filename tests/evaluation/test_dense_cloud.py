@@ -1,0 +1,191 @@
+import json
+from pathlib import Path
+
+import numpy as np
+import OpenEXR
+import pytest
+from synthetic_scene import synthetic_scene
+from synthetic_solve import Solve
+
+from reconstruct_anything.alicevision import read_ply_points, read_sfm_json
+from reconstruct_anything.evaluation.dense_cloud import (
+    DEPTH_SUFFIX,
+    DepthCamera,
+    FusedOutput,
+    FusionError,
+    back_project,
+    fuse_depth_maps,
+    fuse_run,
+    fused_artefact,
+    voxel_merge,
+)
+from reconstruct_anything.experiments.supervisor import (
+    PLAN_FILE,
+    PlannedNode,
+    RunPlan,
+    write_model,
+)
+
+DOWNSCALE = 2
+
+
+def write_exr(path: Path, channels: dict[str, np.ndarray]) -> None:
+    header = {"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage}
+    with OpenEXR.File(header, {k: v.astype(np.float32) for k, v in channels.items()}) as f:
+        f.write(str(path))
+
+
+class Plane:
+    """A plane `n . x = d` in front of the synthetic cameras."""
+
+    def __init__(self, scene) -> None:
+        self.n = scene.up
+        self.d = float(scene.up @ scene.body_centre)
+
+    def ray_depths(self, camera: DepthCamera, width: int, height: int) -> np.ndarray:
+        """Distance along each pixel's ray to the plane, as DepthMapFilter stores depth."""
+        cols, rows = np.meshgrid(np.arange(width), np.arange(height))
+        rays = np.stack(
+            [
+                (cols + 0.5 - camera.cx) / camera.f,
+                (rows + 0.5 - camera.cy) / camera.f,
+                np.ones(cols.shape),
+            ],
+            axis=2,
+        )
+        rays /= np.linalg.norm(rays, axis=2, keepdims=True)
+        world = rays @ camera.rotation_c2w.T
+        t = (self.d - self.n @ camera.centre) / (world @ self.n)
+        return np.where(t > 0, t, 0.0)
+
+
+@pytest.fixture(params=["landscape", "portrait"])
+def solve(request, tmp_path: Path) -> Solve:
+    return Solve(synthetic_scene(cameras=6), tmp_path, request.param)
+
+
+def depth_maps(solve: Solve, folder: Path, images: Path | None = None) -> Plane:
+    sfm = read_sfm_json(solve.sfm_json)
+    plane = Plane(solve.scene)
+    folder.mkdir(parents=True, exist_ok=True)
+    for view in sfm.registered:
+        intrinsic = sfm.intrinsic(view.intrinsic_id)
+        w, h = intrinsic.width // DOWNSCALE, intrinsic.height // DOWNSCALE
+        camera = DepthCamera.scaled(intrinsic, sfm.poses[view.pose_id], w)
+        write_exr(folder / f"{view.view_id}{DEPTH_SUFFIX}", {"Y": plane.ray_depths(camera, w, h)})
+        if images is not None:
+            images.mkdir(parents=True, exist_ok=True)
+            full = (intrinsic.height, intrinsic.width)
+            write_exr(
+                images / f"{view.view_id}.exr",
+                {"R": np.full(full, 0.5), "G": np.full(full, 0.2), "B": np.zeros(full)},
+            )
+    return plane
+
+
+def test_depth_is_the_distance_along_the_pixel_ray(solve: Solve, tmp_path: Path) -> None:
+    plane = depth_maps(solve, tmp_path / "depth")
+    sfm = read_sfm_json(solve.sfm_json)
+    view = sfm.registered[0]
+    intrinsic = sfm.intrinsic(view.intrinsic_id)
+    width = intrinsic.width // DOWNSCALE
+    camera = DepthCamera.scaled(intrinsic, sfm.poses[view.pose_id], width)
+    depth = plane.ray_depths(camera, width, intrinsic.height // DOWNSCALE)
+
+    points, _pixels = back_project(depth, camera)
+    as_z = DepthCamera(camera.rotation_c2w, camera.centre, camera.f, camera.cx, camera.cy)
+
+    assert len(points) > 1000
+    assert np.abs(points @ plane.n - plane.d).max() < 1e-9
+    # Read as camera-z depth instead, the same map misses the plane away from the centre.
+    rows, cols = np.nonzero(depth > 0)
+    rays = np.stack(
+        [(cols + 0.5 - as_z.cx) / as_z.f, (rows + 0.5 - as_z.cy) / as_z.f, np.ones(len(rows))],
+        axis=1,
+    )
+    z_points = camera.centre + (rays * depth[rows, cols, None]) @ camera.rotation_c2w.T
+    assert np.abs(z_points @ plane.n - plane.d).max() > 100 * 1e-6
+
+
+def test_fused_points_lie_on_the_plane_with_their_colour(solve: Solve, tmp_path: Path) -> None:
+    plane = depth_maps(solve, tmp_path / "depth", tmp_path / "pds")
+    sfm = read_sfm_json(solve.sfm_json)
+
+    fused = fuse_depth_maps(sfm, tmp_path / "depth", tmp_path / "pds")
+
+    assert fused.views == len(sfm.registered)
+    assert 0 < len(fused.points) < fused.samples
+    # float32 samples, averaged within a voxel of a plane: off it by rounding only.
+    assert np.abs(fused.points @ plane.n - plane.d).max() < 1e-5 * solve.scene.scale
+    assert np.unique(fused.colors, axis=0).tolist() == [[188, 124, 0]]
+
+
+def test_a_voxel_needs_samples_from_enough_views() -> None:
+    points = np.array([[0.1, 0.1, 0.1], [0.12, 0.1, 0.1], [0.11, 0.1, 0.1], [5.1, 5.1, 5.1]])
+    colors = np.array([[0, 0, 0], [10, 10, 10], [20, 20, 20], [99, 99, 99]], dtype=np.uint8)
+
+    one_view = voxel_merge(points, colors, np.array([0, 0, 0, 1]), voxel=1.0, min_views=2)
+    two_views = voxel_merge(points, colors, np.array([0, 1, 0, 1]), voxel=1.0, min_views=2)
+
+    assert len(one_view[0]) == 0
+    assert two_views[0] == pytest.approx(np.array([[0.11, 0.1, 0.1]]))
+    assert two_views[1].tolist() == [[10, 10, 10]]
+
+
+def test_no_depth_maps_is_an_error(solve: Solve, tmp_path: Path) -> None:
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(FusionError, match="no depth maps"):
+        fuse_depth_maps(read_sfm_json(solve.sfm_json), tmp_path / "empty", tmp_path / "empty")
+
+
+def test_a_run_is_fused_once(solve: Solve, tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    folders = {
+        "DepthMapFilter_1": cache / "DepthMapFilter" / "a",
+        "PrepareDenseScene_1": cache / "PrepareDenseScene" / "b",
+        "ConvertSfMFormat_1": cache / "ConvertSfMFormat" / "c",
+    }
+    depth_maps(solve, folders["DepthMapFilter_1"], folders["PrepareDenseScene_1"])
+    folders["ConvertSfMFormat_1"].mkdir(parents=True)
+    (folders["ConvertSfMFormat_1"] / "sfm.json").write_bytes(solve.sfm_json.read_bytes())
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    write_model(
+        run_dir / PLAN_FILE,
+        RunPlan(
+            experiment=1,
+            stage="S3",
+            command=("x",),
+            cache_dir=str(cache),
+            nodes=tuple(
+                PlannedNode(name=n, node_type=n.split("_")[0], folder=str(f))
+                for n, f in folders.items()
+            ),
+            to_execute=(),
+            cached_starts=(),
+            hot_root=str(tmp_path),
+            floor_bytes=0,
+            poll_seconds=1.0,
+        ),
+    )
+
+    first = fuse_run(run_dir)
+    second = fuse_run(run_dir)
+
+    assert not first.reused and second.reused
+    assert second.path == first.path and second.voxel == first.voxel
+    assert len(read_ply_points(first.path).points) == first.points
+    assert json.loads(first.path.with_suffix(".json").read_text())["min_views"] == 3
+    assert fuse_run(run_dir, min_views=4).path != first.path
+
+
+def test_the_fused_cloud_is_an_evidence_artefact(tmp_path: Path) -> None:
+    from lineage import make_job
+
+    job = make_job(tmp_path)
+    path = job.paths.experiments_dir / "2" / "evaluation" / "fused_dense_cloud-x.ply"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"ply")
+    artefact = fused_artefact(job, FusedOutput(path, 1, 0.01, 2, reused=False))
+    assert artefact.key == "fused_dense_cloud:meshroom"
+    assert artefact.path == "experiments/2/evaluation/fused_dense_cloud-x.ply"

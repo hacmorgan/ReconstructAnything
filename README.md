@@ -33,6 +33,19 @@ scripts/sync-enzo.sh
 ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest -q'
 ```
 
+## OpenMVS dense engine
+
+S3/S4 can run on OpenMVS (`dense_engine="openmvs"`) from a pinned local Docker image, built once
+on enzo (CPU build; see `docker/openmvs/Dockerfile` for the CUDA 12 build for the GTX 980):
+
+```sh
+docker build -t reconstruct-anything/openmvs:2.4.0-cpu docker/openmvs
+```
+
+The runner checks the image's build label against the shipped OpenMVS catalogue
+(`engine/openmvs/catalogues/`); after changing the build, re-dump it with
+`scripts/openmvs/dump_catalogue.py`.
+
 ## Storage commands
 
 `reconstruct-anything` manages a job's disk without the agent (`--job` takes a job directory or

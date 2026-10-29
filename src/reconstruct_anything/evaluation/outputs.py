@@ -10,6 +10,11 @@
 
 Outputs are found through the node folders the engine resolved for a run (its `RunPlan`), never
 by scanning the cache: a cache holds the outputs of every experiment in the job.
+
+**OpenMVS runs** (Task 32) have their dense cloud as DensifyPointCloud's binary PLY (no camera
+centres in it), their mesh as RefineMesh's OBJ and their textured mesh as TextureMesh's OBJ, all
+in the SfM frame: `RunOutputs.engine` says which engine made the dense outputs, `mesh_frame` the
+frame its OBJs are in, and `read_run_mesh` reads either kind into the SfM frame.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from ..alicevision import (
     CAMERA_GREEN,
     OBJ_TO_SFM,
     Mesh,
+    MeshFrame,
     OutputFormatError,
     PointCloud,
     SfmData,
@@ -45,7 +51,7 @@ from ..alicevision import (
     string_int,
 )
 from ..engine.meshroom_api import MeshroomInstall
-from ..engine.stages import NODES
+from ..engine.stages import NODES, DenseEngine
 from ..experiments.node_status import SUCCESS, node_status
 from ..experiments.supervisor import PLAN_FILE, RunPlan, read_model
 
@@ -54,6 +60,9 @@ SFM_JSON_NODE = "ConvertSfMFormat_1"
 MESHING_NODE = "Meshing_1"
 MESH_NODE = "MeshFiltering_1"
 TEXTURING_NODE = "Texturing_1"
+OPENMVS_CLOUD_NODE = "DensifyPointCloud_1"
+OPENMVS_MESH_NODE = "RefineMesh_1"
+OPENMVS_TEXTURED_NODE = "TextureMesh_1"
 
 CONVERT_TOOL = "aliceVision_convertSfMFormat"
 
@@ -191,10 +200,18 @@ class RunOutputs:
     sfm_stats: Path | None = None
     sfm_json: Path | None = None
     dense_cloud_abc: Path | None = None
+    # A dense cloud already in PLY and the SfM frame (OpenMVS's).
+    dense_cloud_ply: Path | None = None
     mesh: Path | None = None
     textured_mesh: Path | None = None
     # (node name, reason) for each planned node whose output cannot be used.
     unavailable: tuple[tuple[str, str], ...] = ()
+    engine: DenseEngine = "meshroom"
+
+    @property
+    def mesh_frame(self) -> MeshFrame:
+        """The frame the mesh OBJs are in: Meshroom's flipped one, or OpenMVS's SfM frame."""
+        return "sfm" if self.engine == "openmvs" else "meshroom_obj"
 
 
 _OUTPUT_FILES = {
@@ -203,7 +220,11 @@ _OUTPUT_FILES = {
     MESHING_NODE: ("dense_cloud_abc", "densePointCloud.abc"),
     MESH_NODE: ("mesh", "mesh.obj"),
     TEXTURING_NODE: ("textured_mesh", "texturedMesh.obj"),
+    OPENMVS_CLOUD_NODE: ("dense_cloud_ply", "scene_dense.ply"),
+    OPENMVS_MESH_NODE: ("mesh", "refined.obj"),
+    OPENMVS_TEXTURED_NODE: ("textured_mesh", "textured.obj"),
 }
+_OPENMVS_NODES = frozenset({OPENMVS_CLOUD_NODE, OPENMVS_MESH_NODE, OPENMVS_TEXTURED_NODE})
 
 
 def _node_state(name: str, folder: Path) -> str:
@@ -227,7 +248,18 @@ def locate_outputs(
             unavailable.append((name, f"{name} succeeded but wrote no {filename}"))
         else:
             found[field] = folder / filename
-    return RunOutputs(**found, unavailable=tuple(unavailable))
+    engine: DenseEngine = "openmvs" if _OPENMVS_NODES & set(folders) else "meshroom"
+    return RunOutputs(**found, unavailable=tuple(unavailable), engine=engine)
+
+
+def read_run_mesh(
+    outputs: RunOutputs, *, textured: bool = False, texture_coords: bool = True
+) -> Mesh | None:
+    """The run's mesh (or textured mesh) in the SfM frame, whichever engine wrote it."""
+    path = outputs.textured_mesh if textured else outputs.mesh
+    if path is None:
+        return None
+    return read_obj(path, texture_coords=texture_coords, frame=outputs.mesh_frame)
 
 
 def run_folders(run_dir: Path) -> dict[str, Path]:
@@ -258,6 +290,7 @@ __all__ = [
     "read_mtl_textures",
     "read_obj",
     "read_ply_points",
+    "read_run_mesh",
     "read_point_cloud",
     "read_sfm_json",
     "read_sfm_stats",

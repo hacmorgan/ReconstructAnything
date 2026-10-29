@@ -19,6 +19,12 @@ Stored configurations carry `FINGERPRINT_SCHEME`. Bump it whenever a change here
 different fingerprint for the same configuration (what is hashed, `RESOURCE_PARAMETERS`, value
 normalisation). Records of an older scheme still load but are unverified, and the runner refuses
 them until they are configured again.
+
+**OpenMVS nodes** (Task 32) hash their tool, the OpenMVS build (tag, commit, CUDA or not), their
+non-default options except `RESOURCE_OPTIONS`, `OPENMVS_DRIVER_SCHEME` (what the driver does
+around the tool: the export, the MTL fix) and their upstream fingerprints. Their folders are
+`cache/<Tool>/<fingerprint>`: no engine resolves them, so the fingerprint is the uid. A Meshroom
+configuration's fingerprints are the same as before OpenMVS existed.
 """
 
 from __future__ import annotations
@@ -29,9 +35,21 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .catalogue import Catalogue
-from .stages import MASKS_FOLDERS, VIEWPOINTS, Link, NodeSpec, Stage, nodes_for
+from .openmvs.catalogue import OpenMVSCatalogue
+from .stages import (
+    MASKS_FOLDERS,
+    VIEWPOINTS,
+    DenseEngine,
+    Link,
+    NodeSpec,
+    Stage,
+    nodes_for,
+    openmvs_nodes_for,
+)
 
 FINGERPRINT_SCHEME = 1
+# Bump when the OpenMVS driver changes what it writes for the same inputs and options.
+OPENMVS_DRIVER_SCHEME = 1
 
 # Leaf names of parameters that only set CPU threads or GPU count. Each is `invalidate: false`
 # and enables nothing, so they are left out of node fingerprints (but kept in the configuration
@@ -87,11 +105,13 @@ def node_fingerprints(
     images: Sequence[str],
     mask: tuple[str, str] | None,
     catalogue: Catalogue,
+    engine: DenseEngine = "meshroom",
 ) -> tuple[tuple[str, str], ...]:
-    """`(node name, fingerprint)` in pipeline order. `mask` is `(folder, content digest)`."""
+    """`(node name, fingerprint)` of the Meshroom nodes, in pipeline order. `mask` is
+    `(folder, content digest)`."""
     changed = non_default(settings.items(), catalogue)
     fingerprints: dict[str, str] = {}
-    for node in nodes_for(stage):
+    for node in nodes_for(stage, engine):
         own = {
             path: plain_value(value)
             for path, value in changed.items()
@@ -123,11 +143,55 @@ def _link(fingerprints: Mapping[str, str], link: Link) -> list[str]:
     return [fingerprints[link.node], link.attribute]
 
 
+def openmvs_non_default(
+    settings: Iterable[tuple[str, Any]], catalogue: OpenMVSCatalogue
+) -> dict[str, Any]:
+    return {
+        path: value
+        for path, value in settings
+        if plain_value(value) != catalogue.option(path).default
+    }
+
+
+def openmvs_node_fingerprints(
+    stage: Stage,
+    settings: Mapping[str, Any],
+    upstream: Mapping[str, str],
+    catalogue: OpenMVSCatalogue,
+) -> tuple[tuple[str, str], ...]:
+    """`(node name, fingerprint)` of the OpenMVS nodes, in order, after the Meshroom ones
+    (`upstream`, by name)."""
+    changed = openmvs_non_default(settings.items(), catalogue)
+    fingerprints = dict(upstream)
+    out = []
+    build = catalogue.build
+    for node in openmvs_nodes_for(stage):
+        own = {
+            path: plain_value(value)
+            for path, value in changed.items()
+            if path.split(".", 1)[0] == node.type and not catalogue.option(path).resource
+        }
+        fingerprint = _sha(
+            {
+                "engine": "openmvs",
+                "build": [build.tag, build.commit, build.cuda],
+                "driver": OPENMVS_DRIVER_SCHEME,
+                "type": node.type,
+                "settings": own,
+                "links": {a: _link(fingerprints, t) for a, t in node.links.items()},
+            }
+        )
+        fingerprints[node.name] = fingerprint
+        out.append((node.name, fingerprint))
+    return tuple(out)
+
+
 def configuration_fingerprint(
     stage: Stage,
     settings: Mapping[str, Any],
     nodes: Sequence[tuple[str, str]],
     catalogue: Catalogue,
+    openmvs: tuple[Mapping[str, Any], OpenMVSCatalogue] | None = None,
 ) -> str:
     """The effective graph's identity, for spotting repeated attempts and cache hits.
 
@@ -141,11 +205,18 @@ def configuration_fingerprint(
         for path, value in non_default(settings.items(), catalogue).items()
         if is_resource_parameter(path, catalogue)
     }
-    return _sha(
-        {
-            "engine": catalogue.version,
-            "stage": str(stage),
-            "nodes": [list(pair) for pair in nodes],
-            "resources": resources,
+    identity: dict[str, Any] = {
+        "engine": catalogue.version,
+        "stage": str(stage),
+        "nodes": [list(pair) for pair in nodes],
+        "resources": resources,
+    }
+    if openmvs is not None:
+        values, openmvs_catalogue = openmvs
+        identity["dense_engine"] = "openmvs"
+        identity["openmvs_resources"] = {
+            path: plain_value(value)
+            for path, value in openmvs_non_default(values.items(), openmvs_catalogue).items()
+            if openmvs_catalogue.option(path).resource
         }
-    )
+    return _sha(identity)

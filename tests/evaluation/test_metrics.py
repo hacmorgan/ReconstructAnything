@@ -400,11 +400,69 @@ def test_a_green_point_away_from_every_camera_is_kept(tmp_path: Path) -> None:
     assert points.tolist() == [[5, 5, 5], [0, 0, 0]]
 
 
-def test_binary_ply_is_rejected(tmp_path: Path) -> None:
+def test_binary_little_endian_ply_is_read(tmp_path: Path) -> None:
+    # OpenMVS's dense clouds: float xyz, normals, uchar colours.
     ply = tmp_path / "b.ply"
-    ply.write_bytes(b"ply\nformat binary_little_endian 1.0\nelement vertex 0\nend_header\n")
+    header = (
+        "ply\nformat binary_little_endian 1.0\ncomment OpenMVS\nelement vertex 2\n"
+        "property float x\nproperty float y\nproperty float z\nproperty float nx\n"
+        "property float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\n"
+        "property uchar blue\nelement face 0\nproperty list uchar int vertex_indices\n"
+        "end_header\n"
+    )
+    dtype = np.dtype(
+        [(n, "<f4") for n in ("x", "y", "z", "nx", "ny", "nz")]
+        + [(c, "u1") for c in ("red", "green", "blue")]
+    )
+    rows = np.array([(1, 2, 3, 0, 0, 1, 10, 20, 30), (4, 5, 6, 0, 1, 0, 40, 50, 60)], dtype=dtype)
+    ply.write_bytes(header.encode() + rows.tobytes())
 
-    with pytest.raises(OutputFormatError, match="only ASCII"):
+    cloud = read_ply_points(ply)
+
+    assert cloud.points.tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert cloud.colors is not None and cloud.colors.tolist() == [[10, 20, 30], [40, 50, 60]]
+
+
+def test_openmvs_view_lists_on_vertices_are_skipped(tmp_path: Path) -> None:
+    ply = tmp_path / "dense.ply"
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float32 x\n"
+        "property float32 y\nproperty float32 z\nproperty uint8 red\nproperty uint8 green\n"
+        "property uint8 blue\nproperty list uint8 uint32 view_indices\n"
+        "property list uint8 float32 view_weights\nend_header\n"
+    )
+    first = np.array([1, 2, 3], "<f4").tobytes() + bytes([9, 8, 7])
+    first += bytes([2]) + np.array([0, 5], "<u4").tobytes() + bytes([2]) + bytes(8)
+    second = np.array([4, 5, 6], "<f4").tobytes() + bytes([1, 1, 1])
+    second += bytes([1]) + np.array([3], "<u4").tobytes() + bytes([1]) + bytes(4)
+    ply.write_bytes(header.encode() + first + second)
+
+    cloud = read_ply_points(ply)
+
+    assert cloud.points.tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert cloud.colors is not None and cloud.colors.tolist() == [[9, 8, 7], [1, 1, 1]]
+    ply.write_bytes(header.encode() + first + second[:-3])
+    with pytest.raises(OutputFormatError, match="shorter"):
+        read_ply_points(ply)
+
+
+def test_truncated_binary_ply_is_rejected(tmp_path: Path) -> None:
+    ply = tmp_path / "b.ply"
+    ply.write_bytes(
+        b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\n"
+        b"property float y\nproperty float z\nend_header\n" + bytes(12)
+    )
+    with pytest.raises(OutputFormatError, match="shorter"):
+        read_ply_points(ply)
+
+
+def test_big_endian_ply_is_rejected(tmp_path: Path) -> None:
+    ply = tmp_path / "b.ply"
+    ply.write_bytes(
+        b"ply\nformat binary_big_endian 1.0\nelement vertex 0\nproperty float x\n"
+        b"property float y\nproperty float z\nend_header\n"
+    )
+    with pytest.raises(OutputFormatError, match="only ASCII and binary little-endian"):
         read_ply_points(ply)
 
 

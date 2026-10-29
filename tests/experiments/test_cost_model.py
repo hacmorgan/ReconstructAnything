@@ -112,6 +112,15 @@ def _depth(model, configuration, megapixels=REF_MP):
     return _node(_run(model, configuration, megapixels), "DepthMap_1")
 
 
+OPENMVS = {
+    "OpenMVSExport_1",
+    "DensifyPointCloud_1",
+    "ReconstructMesh_1",
+    "RefineMesh_1",
+    "TextureMesh_1",
+}
+
+
 def _depth_size(model, configuration, size, megapixels=REF_MP):
     return _node(_run(model, configuration, megapixels, image_size=size), "DepthMap_1")
 
@@ -121,7 +130,7 @@ def _depth_size(model, configuration, size, megapixels=REF_MP):
 
 def test_the_seed_covers_every_pipeline_node_and_says_where_it_came_from() -> None:
     seed = load_cost_seed()
-    assert {n.node for n in seed.nodes} == set(ALL)
+    assert {n.node for n in seed.nodes} == set(ALL) | OPENMVS
     assert "Spike 0" in seed.provenance and all(n.source for n in seed.nodes)
     assert seed.reference.images == 6 and seed.reference.megapixels == pytest.approx(REF_MP)
     assert dict(seed.reference.settings)["DepthMap.downscale"] == 2
@@ -219,6 +228,25 @@ def test_dense_time_and_disk_scale_with_pixels_after_downscale(model, library, i
     at4 = _depth(model, config(library, images, Stage.S3, {"DepthMap.downscale": 4}))
     assert at4.seconds.expected == pytest.approx(at2.seconds.expected / 4)
     assert at4.disk_bytes.expected == pytest.approx(at2.disk_bytes.expected / 4)
+
+
+def test_openmvs_time_scales_with_each_tools_resolution(model, library, images) -> None:
+    def nodes(overrides=None):
+        configuration = config(library, images, Stage.S4, overrides, dense_engine="openmvs")
+        return {n.node: n for n in _run(model, configuration, REF_MP).nodes}
+
+    base = nodes()
+    coarse = nodes({"DensifyPointCloud.resolution-level": 2, "RefineMesh.resolution-level": 1})
+
+    assert set(base) >= {"OpenMVSExport_1", "DensifyPointCloud_1", "TextureMesh_1"}
+    assert "DepthMap_1" not in base and "Texturing_1" not in base
+    # The reference images (4032 px) at level 1 are capped by max-resolution 2560: 2016 px.
+    # Level 2 is 1008 px, a quarter of the pixels; ReconstructMesh follows Densify's cloud.
+    for node in ("DensifyPointCloud_1", "ReconstructMesh_1"):
+        assert coarse[node].units == pytest.approx(base[node].units / 4)
+    assert coarse["RefineMesh_1"].units == pytest.approx(base["RefineMesh_1"].units / 4)
+    assert coarse["TextureMesh_1"].units == base["TextureMesh_1"].units
+    assert all(n.stage in (Stage.S3, Stage.S4) for n in base.values() if n.node in OPENMVS)
 
 
 def test_time_scales_with_image_size_where_pixels_matter(model, library, images) -> None:

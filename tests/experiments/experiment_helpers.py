@@ -40,6 +40,7 @@ def config(
     images: Sequence[Path],
     stage: Stage = Stage.S1,
     overrides: dict[str, Any] | None = None,
+    dense_engine: str = "meshroom",
 ) -> PipelineConfiguration:
     return configure_pipeline(
         stage,
@@ -48,6 +49,7 @@ def config(
         overrides=[
             Override(path=p, value=v, reason="Testing.") for p, v in (overrides or {}).items()
         ],
+        dense_engine=dense_engine,
     )
 
 

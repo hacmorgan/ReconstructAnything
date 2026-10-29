@@ -115,6 +115,10 @@ def preview_differences(preview: ExperimentRecord, full: ExperimentRecord) -> tu
     SfM previewed a different reconstruction), except the resolution parameters and parameters
     that only set threads or GPUs. Each preview image must be in the full run with the same
     content, so re-curating an image at the same path is caught.
+
+    Previews always run on Meshroom. For an OpenMVS full run only the nodes both graphs run are
+    compared (the sparse stage and PrepareDenseScene): the preview showed that this solve and
+    these undistorted images densify, and Meshroom's dense settings do not apply to OpenMVS.
     """
     before_config, after_config = preview.configuration, full.configuration
     if before_config.stage != Stage.S2:
@@ -140,7 +144,9 @@ def preview_differences(preview: ExperimentRecord, full: ExperimentRecord) -> tu
         differences.append(f"images whose content changed since it ran: {changed}")
     if before_config.mask_set != after_config.mask_set:
         differences.append("its mask set differs")
-    preview_types = {n.type for n in nodes_for(Stage.S2)}
+    preview_types = {n.type for n in nodes_for(Stage.S2)} & {
+        n.type for n in nodes_for(after_config.stage, after_config.dense_engine)
+    }
 
     def compared(config: PipelineConfiguration) -> dict[str, object]:
         settings = (

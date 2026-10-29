@@ -9,6 +9,13 @@ S2 (preview) and S3 (full) run the same nodes; S2 differs only by the resolution
 Node names are fixed (`<Type>_1`, and `_2` for the second convert). The engine does not hash
 names, but the runner and the user address nodes by them, so they must not change between a
 parent and a child configuration.
+
+**Dense engines** (Task 32). S3/S4 run on Meshroom (default) or on OpenMVS. An OpenMVS graph keeps
+Meshroom's sparse nodes and PrepareDenseScene (the undistorted images) and replaces the rest with
+`OPENMVS_PIPELINE`: an export to a COLMAP workspace, then OpenMVS's own tools. Those nodes are not
+Meshroom nodes (the engine never sees them; the OpenMVS driver runs them), but they live in
+`NODES` and link like Meshroom nodes, so the runner's planning, progress and the cache treat
+both alike. OpenMVS has no S2: previews run on Meshroom.
 """
 
 from __future__ import annotations
@@ -18,6 +25,9 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Literal
+
+DenseEngine = Literal["meshroom", "openmvs"]
+DENSE_ENGINES: tuple[DenseEngine, ...] = ("meshroom", "openmvs")
 
 
 class Stage(StrEnum):
@@ -184,7 +194,67 @@ PIPELINE: tuple[NodeSpec, ...] = (
     ),
 )
 
-NODES: Mapping[str, NodeSpec] = MappingProxyType({n.name: n for n in PIPELINE})
+# The OpenMVS dense engine (Task 32, docs/devtools/spikes/2026-10-openmvs.md). Each node runs one
+# tool in its own cache folder; links name the upstream folders it reads (`input`), not engine
+# attributes. Types are the OpenMVS tool names, which are also the catalogue's.
+OPENMVS_EXPORT = "OpenMVSExport_1"
+OPENMVS_PIPELINE: tuple[NodeSpec, ...] = (
+    NodeSpec(
+        OPENMVS_EXPORT,
+        "OpenMVSExport",
+        Stage.S3,
+        (1200, 400),
+        {
+            "sfm": _l("ConvertSfMFormat_1", "output"),
+            "images": _l("PrepareDenseScene_1", "output"),
+        },
+    ),
+    NodeSpec(
+        "DensifyPointCloud_1",
+        "DensifyPointCloud",
+        Stage.S3,
+        (1400, 400),
+        {"input": _l(OPENMVS_EXPORT, "output")},
+    ),
+    NodeSpec(
+        "ReconstructMesh_1",
+        "ReconstructMesh",
+        Stage.S3,
+        (1600, 400),
+        {"input": _l("DensifyPointCloud_1", "output")},
+    ),
+    NodeSpec(
+        "RefineMesh_1",
+        "RefineMesh",
+        Stage.S3,
+        (1800, 400),
+        {"input": _l("ReconstructMesh_1", "output")},
+    ),
+    NodeSpec(
+        "TextureMesh_1",
+        "TextureMesh",
+        Stage.S4,
+        (2000, 400),
+        {"input": _l("RefineMesh_1", "output")},
+    ),
+)
+OPENMVS_TYPES = frozenset(n.type for n in OPENMVS_PIPELINE)
+# The Meshroom nodes an OpenMVS graph keeps: the sparse stage and the undistorted images.
+OPENMVS_MESHROOM_TAIL = "PrepareDenseScene_1"
+
+# Lowest precedence for OpenMVS runs, the project's choices (the spike's parameter set,
+# docs/devtools/spikes/2026-10-openmvs.md). OpenMVS 2.4's global seam leveling blacked out the
+# inside of most texture patches, and local leveling alone draws black seams: both off.
+OPENMVS_BASE_SETTINGS: Mapping[str, Any] = MappingProxyType(
+    {
+        "TextureMesh.global-seam-leveling": 0,
+        "TextureMesh.local-seam-leveling": 0,
+    }
+)
+
+NODES: Mapping[str, NodeSpec] = MappingProxyType(
+    {n.name: n for n in (*PIPELINE, *OPENMVS_PIPELINE)}
+)
 
 # Inputs the pipeline sets from the configuration's own fields rather than from settings.
 VIEWPOINTS = ("CameraInit_1", "viewpoints")
@@ -240,10 +310,25 @@ STAGE_SETTINGS: Mapping[Stage, Mapping[str, ResolutionBound]] = MappingProxyType
 RESOLUTION_PARAMETERS = frozenset({"DepthMap.downscale", "Meshing.maxPoints"})
 
 
-def nodes_for(stage: Stage) -> tuple[NodeSpec, ...]:
-    """The nodes a graph for `stage` holds, in pipeline order."""
+def nodes_for(stage: Stage, engine: DenseEngine = "meshroom") -> tuple[NodeSpec, ...]:
+    """The Meshroom nodes a graph for `stage` holds, in pipeline order: what the engine runs.
+
+    With OpenMVS as the dense engine (S3/S4 only), that is the sparse stage and
+    PrepareDenseScene; `openmvs_nodes_for` gives the rest.
+    """
     last = Stage.S2 if stage in (Stage.S2, Stage.S3) else stage
-    return tuple(n for n in PIPELINE if _rank(n.phase) <= _rank(last))
+    meshroom = tuple(n for n in PIPELINE if _rank(n.phase) <= _rank(last))
+    if engine == "meshroom" or stage in (Stage.S1, Stage.S2):
+        return meshroom
+    keep = {n.name for n in nodes_for(Stage.S1)} | {OPENMVS_MESHROOM_TAIL}
+    return tuple(n for n in meshroom if n.name in keep)
+
+
+def openmvs_nodes_for(stage: Stage, engine: DenseEngine = "openmvs") -> tuple[NodeSpec, ...]:
+    """The OpenMVS nodes a graph for `stage` holds (none for Meshroom, S1 or S2)."""
+    if engine != "openmvs" or stage in (Stage.S1, Stage.S2):
+        return ()
+    return tuple(n for n in OPENMVS_PIPELINE if _rank(n.phase) <= _rank(stage))
 
 
 def stage_of(node: str, target: Stage) -> Stage:

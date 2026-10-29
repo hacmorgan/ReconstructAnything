@@ -64,7 +64,6 @@ from ._procs import (
     process_alive,
     run_is_live,
     send_signal,
-    stop_engine,
     try_gpu_lock,
     try_run_lock,
     wait_gone,
@@ -133,6 +132,8 @@ from .supervisor import (
     now,
     read_model,
     request_cancel,
+    run_driver,
+    stop_run,
     write_model,
 )
 
@@ -334,19 +335,24 @@ class MeshroomRunner:
         to_execute = nodes_to_process(
             configuration.nodes, leaves, lambda n: before[n].state == SUCCESS
         )
+        meshroom_leaves = stage_leaves(configuration.meshroom_nodes)
         command = [
             str(self.install.engine_root / "meshroom_compute"),
             str(engine_project),
             "--cache",
             str(cache_dir),
         ]
-        if len(leaves) == 1:
-            command += ["--toNode", leaves[0]]
+        if len(meshroom_leaves) == 1:
+            command += ["--toNode", meshroom_leaves[0]]
+        command, driver = self._engine_command(
+            job, experiment_id, configuration, run_dir, nodes, to_execute, tuple(command)
+        )
         # Measured last, after preparing: as close to launch as the server gets.
         gpu = self.gpu_memory()
         return RunPlan(
             experiment=experiment_id,
             stage=configuration.stage,
+            driver=driver,
             command=tuple(command),
             cache_dir=str(cache_dir),
             nodes=nodes,
@@ -360,6 +366,24 @@ class MeshroomRunner:
             gpu_used_before_bytes=gpu[0] if gpu else None,
             gpu_free_before_bytes=gpu[1] if gpu else None,
         )
+
+    def _engine_command(
+        self,
+        job: Job,
+        experiment_id: int,
+        configuration: PipelineConfiguration,
+        run_dir: Path,
+        nodes: tuple[PlannedNode, ...],
+        to_execute: tuple[str, ...],
+        meshroom_command: tuple[str, ...],
+    ) -> tuple[tuple[str, ...], Literal["meshroom_compute", "openmvs"]]:
+        """The command the supervisor launches; OpenMVS runs need `OpenMVSRunner`."""
+        if configuration.dense_engine != "meshroom":
+            raise RunnerError(
+                f"experiment {experiment_id} uses the {configuration.dense_engine} dense engine; "
+                "this runner only runs Meshroom (use OpenMVSRunner)"
+            )
+        return meshroom_command, "meshroom_compute"
 
     def _check_reused_sfm(
         self, configuration: PipelineConfiguration, before: Mapping[str, NodeStatus]
@@ -416,12 +440,24 @@ class MeshroomRunner:
             wait_gone(supervisor.pid, supervisor.start_ticks, 10)
         engine = read_model(run_dir / ENGINE_FILE, EngineInfo)
         if engine is not None and process_alive(engine.pid, engine.start_ticks, engine.boot_id):
-            stop_engine(engine.pid, engine.start_ticks, timeout=self.cancel_timeout)
+            stop_run(
+                run_dir,
+                run_driver(run_dir),
+                engine.pid,
+                engine.start_ticks,
+                timeout=self.cancel_timeout,
+            )
 
     def _abandon(self, job: Job, run_dir: Path, engine: EngineInfo) -> None:
         """Stop a launched engine whose run could not be recorded as running."""
         request_cancel(run_dir, CancelRequest(reason="requested", at=now(), message="abandoned"))
-        stop_engine(engine.pid, engine.start_ticks, timeout=self.cancel_timeout)
+        stop_run(
+            run_dir,
+            run_driver(run_dir),
+            engine.pid,
+            engine.start_ticks,
+            timeout=self.cancel_timeout,
+        )
         self._wait_until_ended(job)
         self._cleanup(job)
 
@@ -469,7 +505,13 @@ class MeshroomRunner:
             request_cancel(run_dir, CancelRequest(reason="requested", at=now(), message=reason))
             engine = read_model(run_dir / ENGINE_FILE, EngineInfo)
             if engine is not None:
-                stop_engine(engine.pid, engine.start_ticks, timeout=self.cancel_timeout)
+                stop_run(
+                    run_dir,
+                    plan.driver if plan else run_driver(run_dir),
+                    engine.pid,
+                    engine.start_ticks,
+                    timeout=self.cancel_timeout,
+                )
             if not self._wait_until_ended(job):
                 raise RunnerError(
                     f"experiment {experiment_id}'s engine did not stop within "
@@ -683,8 +725,12 @@ class MeshroomRunner:
         result = self._result(plan, statuses, run_dir, outcome, warnings)
         reason = f"engine exited with {returncode}" if returncode is not None else ""
         progress = self._record(job, experiment, state, result, failure, reason=reason)
+        self._after_run(run_dir, plan)
         self._cleanup(job)
         return progress
+
+    def _after_run(self, run_dir: Path, plan: RunPlan) -> None:
+        """What a driver leaves behind besides node folders; nothing for Meshroom."""
 
     def _record(
         self,

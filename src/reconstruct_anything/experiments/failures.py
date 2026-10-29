@@ -46,6 +46,8 @@ REMEDIES: Mapping[FailureClass, tuple[str, ...]] = MappingProxyType(
             "Lower DepthMap.maxTCams, the neighbour cameras per depth map.",
             "If it failed in FeatureExtraction, set FeatureExtraction.forceCpuExtraction to true.",
             "Check that no other program is holding GPU memory (nvidia-smi).",
+            "With the OpenMVS dense engine: raise DensifyPointCloud.resolution-level, or lower "
+            "DensifyPointCloud.max-resolution or number-views.",
         ),
         "sfm-not-converged": (
             "Extract more features: FeatureExtraction.describerPreset 'high', or add 'akaze' to "
@@ -73,6 +75,9 @@ REMEDIES: Mapping[FailureClass, tuple[str, ...]] = MappingProxyType(
             "If a bounding box or mask set is used, check it covers the object (disable "
             "Meshing.useBoundingBox or widen Meshing.boundingBox.bboxScale).",
             "Lower DepthMap.downscale only if depth maps were very coarse.",
+            "With the OpenMVS dense engine: lower DensifyPointCloud.number-views-fuse, or set "
+            "DensifyPointCloud.crop-to-roi to 0 if its estimated region of interest misses the "
+            "object.",
         ),
         "out-of-disk": (
             "Free space on the hot root: prune failed and superseded experiments (dry run first).",
@@ -110,7 +115,16 @@ def _rule(failure_class: FailureClass, pattern: str, *node_types: str) -> _Rule:
     return _Rule(failure_class, re.compile(pattern, re.IGNORECASE), frozenset(node_types))
 
 
-_DENSE = ("PrepareDenseScene", "DepthMap", "DepthMapFilter", "Meshing", "MeshFiltering")
+_DENSE = (
+    "PrepareDenseScene",
+    "DepthMap",
+    "DepthMapFilter",
+    "Meshing",
+    "MeshFiltering",
+    "OpenMVSExport",
+    "DensifyPointCloud",
+    "ReconstructMesh",
+)
 
 # In order: a disk-full error explains whatever failed after it, and a GPU allocation error
 # explains an empty depth map.
@@ -125,7 +139,9 @@ RULES: tuple[_Rule, ...] = (
     _rule(
         "empty-dense-cloud",
         r"Depth map fusion gives an empty result|Empty depth map"
-        r"|space bounding box is too small|No valid point|No camera to make the reconstruction",
+        r"|space bounding box is too small|No valid point|No camera to make the reconstruction"
+        # OpenMVS (2.4): an empty cloud reaches ReconstructMesh, or fusion keeps nothing.
+        r"|empty point.?cloud|no points? (to|in)|completed: 0 points",
         *_DENSE,
     ),
     _rule("too-few-cameras", r"No image pair to match|not enough (images|views|cameras)"),

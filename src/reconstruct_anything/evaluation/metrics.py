@@ -68,6 +68,7 @@ from .outputs import (
     read_dense_cloud,
     read_mtl_textures,
     read_obj,
+    read_ply_points,
     read_sfm_json,
     read_sfm_stats,
     read_texture,
@@ -497,9 +498,18 @@ def compute_metrics(
         if region is None or sfm is None:
             why = NO_REGION if region is None else "no SfM JSON"
             absent.append(("sparse_on_object_share", why))
-    if outputs.dense_cloud_abc is not None or outputs.mesh is not None:
+    if (
+        outputs.dense_cloud_abc is not None
+        or outputs.dense_cloud_ply is not None
+        or outputs.mesh is not None
+    ):
         points = None
-        if outputs.dense_cloud_abc is not None:
+        if outputs.dense_cloud_ply is not None:
+            try:
+                points = read_ply_points(outputs.dense_cloud_ply).points
+            except OutputFormatError as err:
+                absent.append(("dense_points", str(err)))
+        elif outputs.dense_cloud_abc is not None:
             try:
                 ply = convert_dense_cloud(
                     outputs.dense_cloud_abc, work_dir / DENSE_PLY, install, run=run
@@ -511,7 +521,9 @@ def compute_metrics(
         mesh = None
         if outputs.mesh is not None:
             try:
-                mesh = mesh_metrics(read_obj(outputs.mesh), _box_axes(region))
+                mesh = mesh_metrics(
+                    read_obj(outputs.mesh, frame=outputs.mesh_frame), _box_axes(region)
+                )
             except OutputFormatError as err:
                 absent.append(("mesh", str(err)))
         dense = dense_metrics(points, None, region).model_copy(update={"mesh": mesh})
@@ -519,7 +531,7 @@ def compute_metrics(
             absent.append(("dense_on_object_share", NO_REGION))
     if outputs.textured_mesh is not None:
         try:
-            textured = read_obj(outputs.textured_mesh)
+            textured = read_obj(outputs.textured_mesh, frame=outputs.mesh_frame)
             texture = texture_metrics(textured, _load_textures(outputs.textured_mesh, textured))
         except (OSError, OutputFormatError) as err:
             absent.append(("texture", str(err)))

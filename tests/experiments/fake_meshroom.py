@@ -20,7 +20,8 @@ between nodes), FAKE_FAIL_NODE and FAKE_FAIL_MESSAGE, FAKE_WRITE_MB_<NodeType>, 
 (text the tool prints), FAKE_SFM_STATS ("views,poses" for the SfM's stats.json),
 FAKE_VRAM_<NodeType> (comma-separated gpuMemoryUsed samples, MiB),
 FAKE_ORPHAN (leave a child running after a successful exit), FAKE_PIDS (a file each child's
-PID is appended to).
+PID is appended to), FAKE_COPY_<NodeType> (a folder whose files a successful node gets: an SfM
+JSON, undistorted images).
 """
 
 import json
@@ -131,6 +132,10 @@ def run_chunk(name: str, node_type: str, folder: Path, chunk: int, pids: str | N
     except KeyboardInterrupt:
         write_status(folder, name, node_type, chunk, "STOPPED", startDateTime=start)
         raise
+    copy = os.environ.get(f"FAKE_COPY_{node_type}")
+    if code == 0 and copy:
+        for source in Path(copy).iterdir():
+            (folder / source.name).write_bytes(source.read_bytes())
     write_status(
         folder,
         name,

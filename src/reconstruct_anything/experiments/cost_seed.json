@@ -140,6 +140,36 @@
       "seconds": 19.4,
       "disk_bytes": 65234976,
       "source": "Spike 0 full run"
+    },
+    {
+      "node": "OpenMVSExport_1",
+      "seconds": 16.0,
+      "disk_bytes": 29000000,
+      "source": "Export and InterfaceCOLMAP: the Task 32 engine test on mini6 (resolution-level 2, scaled by work units); disk agrees with the redux workspace (452 MB for 95 images)"
+    },
+    {
+      "node": "DensifyPointCloud_1",
+      "seconds": 243.0,
+      "disk_bytes": 404000000,
+      "source": "DensifyPointCloud 3790 s and 6.3 GB (depth maps 5.7 GB): OpenMVS 2.4.0 CPU on the redux xylophone capture (95 x 12 MP, 20 threads; docs/devtools/spikes/2026-10-openmvs.md), scaled to the reference by the node's work units; mini6 at level 2 agrees on disk (103 MB x 4)"
+    },
+    {
+      "node": "ReconstructMesh_1",
+      "seconds": 23.0,
+      "disk_bytes": 80000000,
+      "source": "ReconstructMesh 359 s: OpenMVS 2.4.0 CPU on the redux xylophone capture (95 x 12 MP, 20 threads; docs/devtools/spikes/2026-10-openmvs.md), scaled to the reference by the node's work units; disk from the Task 32 engine test on mini6 (resolution-level 2, scaled by work units) (20 MB x 4, mesh PLY and OBJ)"
+    },
+    {
+      "node": "RefineMesh_1",
+      "seconds": 409.0,
+      "disk_bytes": 48000000,
+      "source": "RefineMesh 1595 s at resolution-level 1 (5.6 s per unit): OpenMVS 2.4.0 CPU on the redux xylophone capture (95 x 12 MP, 20 threads; docs/devtools/spikes/2026-10-openmvs.md), scaled to the reference at the default level 0; disk from the Task 32 engine test on mini6 (3 MB at level 2, x 16)"
+    },
+    {
+      "node": "TextureMesh_1",
+      "seconds": 24.0,
+      "disk_bytes": 10000000,
+      "source": "TextureMesh 372 s (seam leveling off): OpenMVS 2.4.0 CPU on the redux xylophone capture (95 x 12 MP, 20 threads; docs/devtools/spikes/2026-10-openmvs.md), scaled to the reference by the node's work units; disk from the Task 32 engine test on mini6 (resolution-level 2, scaled by work units)"
     }
   ],
   "run_startup_seconds": 0.5,
