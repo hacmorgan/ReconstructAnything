@@ -173,7 +173,7 @@
         2,
         15
       ],
-      "notes": "Per-node log-normal rates (Student-t); DepthMap VRAM = first-tile requirement from AliceVision plan /0.80 + 256 MiB margin (tuned to enzo ~142 MiB context; derive per host before 3090 adapter); learns requirements from logs, never observed peaks; OOM blocks retry until clearly more free; admission_override_reason (disk not overridable). Follow-up for Task 19: observe should read RunResult.vram_requirement_bytes directly."
+      "notes": "Per-node log-normal rates (Student-t); DepthMap VRAM = first-tile requirement from AliceVision plan /0.80 + 256 MiB margin (tuned to enzo ~142 MiB context; derive per host before 3090 adapter); learns requirements from logs, never observed peaks; OOM blocks retry until clearly more free; admission_override_reason (disk not overridable). Follow-up for Task 19: observe should read RunResult.vram_requirement_bytes directly. Follow-up (2026-10-29): rates are learned per job only, so a new capture starts unseeded (redux S1 upper bound 4.78 GPU-h for a 21-min run); learn across jobs on the same host and engine version."
     },
     {
       "id": 18,
@@ -286,7 +286,8 @@
         13,
         14,
         15,
-        26
+        26,
+        32
       ]
     },
     {
@@ -305,7 +306,8 @@
         23,
         24,
         25,
-        27
+        27,
+        32
       ]
     },
     {
@@ -315,7 +317,8 @@
       "description": "**Goal**: the `reconstruct` MCP prompt encoding the agent's operating rules, and the Markdown\nreport writer.\n\n**Files**:\n- Create: `src/reconstruct_anything/mcp/playbook.md`, `mcp/prompts.py`, `src/reconstruct_anything/report.py`\n- Test: `tests/test_report.py`, `tests/mcp/test_prompts.py`\n\n**Steps**: TDD \u2014 write failing test \u2192 implement \u2192 verify \u2192 commit\n\n**Verify**: `uv run pytest tests/test_report.py tests/mcp/test_prompts.py -x`\n\n**Acceptance Criteria**:\n- [ ] Playbook covers evidence tiers, when to ask (spec 4.3), hypotheses, stopping (spec 4.4) and the token/image budgets\n- [ ] Report contains best experiment and artefacts, lineage narrative, approvals, capture advice and open issues\n- [ ] Ending a Job writes the report and triggers auto-prune\n\n**Dependencies**: Tasks 26, 28",
       "blockedBy": [
         26,
-        28
+        28,
+        32
       ]
     },
     {
@@ -324,7 +327,8 @@
       "status": "pending",
       "description": "**Goal**: v1 success criteria checked on real captures.\n\n**Files**:\n- Create: `docs/devtools/e2e/xylophone.md`, `docs/devtools/e2e/easy-capture.md` (run notes)\n- Create: `.mcp.json` example for Claude Code on enzo in `README.md`\n\n**Steps**: register the server with Claude Code on enzo; run the xylophone Job and an easy-capture\nJob; record the agent's decisions, cost and outcome; the user judges.\n\n**Verify**: user sign-off on both run notes.\n\n**Acceptance Criteria**:\n- [ ] Spec test 15 (xylophone) and spec test 16 (easy capture, no questions asked) judged passed by the user\n- [ ] Recipes and playbook adjusted from what the runs taught, with tests updated\n\n**Dependencies**: Task 29",
       "blockedBy": [
-        29
+        29,
+        32
       ]
     },
     {
@@ -354,7 +358,20 @@
         26,
         27,
         28,
-        29
+        29,
+        32
+      ]
+    },
+    {
+      "id": 32,
+      "subject": "Task 32: OpenMVS dense engine",
+      "status": "pending",
+      "description": "**Goal**: OpenMVS as an alternative dense engine for S3/S4 on Meshroom's SfM, run, cached, costed\nand evaluated like Meshroom stages, plus a fused dense cloud from Meshroom's depth maps, so the\nagent can choose (or compare) engines per object.\n\n**Files**:\n- Create: `docs/devtools/spikes/2026-10-openmvs.md` (first step: build a current pinned OpenMVS\n  release in a container \u2014 CPU build, and a CUDA 12.x build if its densifier supports sm_52 \u2014\n  and compare it with the 2019 `openmvs/openmvs-ubuntu` image on the redux xylophone capture:\n  time, peak RAM/VRAM, dense and mesh quality; pick the build and record the parameter set)\n- Create: `docker/openmvs/Dockerfile` (pinned tag and dependencies)\n- Create: `src/reconstruct_anything/engine/openmvs/` \u2014 `export.py` (SfM + PrepareDenseScene\n  undistorted images \u2192 COLMAP dense workspace: PINHOLE cameras, world-to-camera poses, tracks),\n  `catalogue.py` (tool options read from the pinned build's `--help`, shipped as package data like\n  the Meshroom catalogue), `runner.py` (adapter behind the Runner port)\n- Create: `src/reconstruct_anything/evaluation/dense_cloud.py` (fuse filtered depth maps into a\n  coloured PLY)\n- Modify: `engine/stages.py`, `pipeline_config.py`, `fingerprint.py`, `cost_model.py`,\n  `evaluation/outputs.py` (dense-engine choice, OpenMVS outputs, frames)\n- Test: `tests/engine/test_openmvs_export.py`, `tests/engine/test_openmvs_runner.py`,\n  `tests/evaluation/test_dense_cloud.py`\n\n**Steps**: spike \u2192 TDD per module (failing test \u2192 implement \u2192 verify) \u2192 engine test on enzo \u2192\ncommit\n\n**Verify**: `uv run pytest tests/engine/test_openmvs_export.py tests/engine/test_openmvs_runner.py\ntests/evaluation/test_dense_cloud.py -x`; on enzo, `RA_ENGINE_TESTS=1` engine test on the mini6\nsample\n\n**Acceptance Criteria**:\n- [ ] A Pipeline Configuration chooses the dense engine (`meshroom` default, `openmvs`); OpenMVS\n      runs Densify \u2192 ReconstructMesh \u2192 RefineMesh \u2192 TextureMesh from an S1 parent's SfM and\n      PrepareDenseScene images, with options validated against the OpenMVS catalogue\n- [ ] Export round-trips: a synthetic solve written as a COLMAP workspace reprojects its points to\n      the same pixels (portrait and off-centre principal point); tracks and poses survive\n- [ ] OpenMVS runs go through the run lock, the machine-wide GPU lock when CUDA is used, the cost\n      model (per-tool rates learned from logs) and cancellation (container stopped, no orphans);\n      outputs are cached write-once by fingerprint (SfM identity, images, options, OpenMVS build)\n- [ ] OpenMVS outputs are read in the SfM frame (no OBJ flip); textured meshes export as OBJ with a\n      material that viewers show opaque; Metrics, Renders and Reprojection accept them\n- [ ] Fused dense cloud: Meshroom's filtered depth maps (Euclidean distance along the pixel ray)\n      back-projected with the solved cameras, voxel-merged with a minimum support, coloured from the\n      undistorted images; a test checks the ray-distance convention against a synthetic depth map\n- [ ] Engine comparison is recorded as evidence: the same S1 parent, per-engine time and quality,\n      so the agent can pick per object (cleaner OpenMVS meshes vs. more complete fused clouds on\n      thin parts)\n\n**Gotchas from the manual runs**: run each tool with the workspace as working directory and\nrelative paths (an absolute input with `--working-folder` crashed the 2019 build; a non-writable\nworking folder silently discarded every depth map); the 2019 build's `TextureMesh` cannot take a\nseparate mesh file; its MTL writes `Tr 1.0`, which some viewers read as fully transparent.\n\n**Dependencies**: Tasks 18, 20, 22, 24",
+      "blockedBy": [
+        18,
+        20,
+        22,
+        24
       ]
     }
   ],

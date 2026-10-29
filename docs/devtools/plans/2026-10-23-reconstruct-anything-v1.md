@@ -57,6 +57,16 @@ Findings are in `docs/devtools/spikes/`. What changed in this plan:
 - **Masking** (Task 23): evaluate the release's bundled image-segmentation nodes before adding SAM 2.
 - **Approvals** (Task 28): elicitation supported by Claude Code; live check added.
 
+## Revisions after the xylophone captures (2026-10-29)
+
+On both xylophone captures, OpenMVS densification and meshing run on Meshroom's SfM gave far
+cleaner meshes than Meshroom's own Meshing (crisp keys, frames and thin legs; little invented
+background), while Meshroom's filtered depth maps fused into a coloured cloud kept more thin,
+weakly-seen parts (a vibraphone's short resonator tubes). Task 32 adds OpenMVS as a second dense
+engine behind the Runner port and makes the fused Meshroom dense cloud a first-class output. It is
+numbered 32 to keep existing task ids stable but runs before Task 27, so the agent surface,
+playbook, end-to-end runs and coverage include it.
+
 ## Phase 0 — scaffold and spikes
 
 ### Task 1: Project scaffold
@@ -664,6 +674,63 @@ to the NTFS disk, and a CLI.
 **Dependencies**: Tasks 9, 16
 
 ---
+
+## Phase 4b — second dense engine
+
+### Task 32: OpenMVS dense engine
+
+**Goal**: OpenMVS as an alternative dense engine for S3/S4 on Meshroom's SfM, run, cached, costed
+and evaluated like Meshroom stages, plus a fused dense cloud from Meshroom's depth maps, so the
+agent can choose (or compare) engines per object.
+
+**Files**:
+- Create: `docs/devtools/spikes/2026-10-openmvs.md` (first step: build a current pinned OpenMVS
+  release in a container — CPU build, and a CUDA 12.x build if its densifier supports sm_52 —
+  and compare it with the 2019 `openmvs/openmvs-ubuntu` image on the redux xylophone capture:
+  time, peak RAM/VRAM, dense and mesh quality; pick the build and record the parameter set)
+- Create: `docker/openmvs/Dockerfile` (pinned tag and dependencies)
+- Create: `src/reconstruct_anything/engine/openmvs/` — `export.py` (SfM + PrepareDenseScene
+  undistorted images → COLMAP dense workspace: PINHOLE cameras, world-to-camera poses, tracks),
+  `catalogue.py` (tool options read from the pinned build's `--help`, shipped as package data like
+  the Meshroom catalogue), `runner.py` (adapter behind the Runner port)
+- Create: `src/reconstruct_anything/evaluation/dense_cloud.py` (fuse filtered depth maps into a
+  coloured PLY)
+- Modify: `engine/stages.py`, `pipeline_config.py`, `fingerprint.py`, `cost_model.py`,
+  `evaluation/outputs.py` (dense-engine choice, OpenMVS outputs, frames)
+- Test: `tests/engine/test_openmvs_export.py`, `tests/engine/test_openmvs_runner.py`,
+  `tests/evaluation/test_dense_cloud.py`
+
+**Steps**: spike → TDD per module (failing test → implement → verify) → engine test on enzo →
+commit
+
+**Verify**: `uv run pytest tests/engine/test_openmvs_export.py tests/engine/test_openmvs_runner.py
+tests/evaluation/test_dense_cloud.py -x`; on enzo, `RA_ENGINE_TESTS=1` engine test on the mini6
+sample
+
+**Acceptance Criteria**:
+- [ ] A Pipeline Configuration chooses the dense engine (`meshroom` default, `openmvs`); OpenMVS
+      runs Densify → ReconstructMesh → RefineMesh → TextureMesh from an S1 parent's SfM and
+      PrepareDenseScene images, with options validated against the OpenMVS catalogue
+- [ ] Export round-trips: a synthetic solve written as a COLMAP workspace reprojects its points to
+      the same pixels (portrait and off-centre principal point); tracks and poses survive
+- [ ] OpenMVS runs go through the run lock, the machine-wide GPU lock when CUDA is used, the cost
+      model (per-tool rates learned from logs) and cancellation (container stopped, no orphans);
+      outputs are cached write-once by fingerprint (SfM identity, images, options, OpenMVS build)
+- [ ] OpenMVS outputs are read in the SfM frame (no OBJ flip); textured meshes export as OBJ with a
+      material that viewers show opaque; Metrics, Renders and Reprojection accept them
+- [ ] Fused dense cloud: Meshroom's filtered depth maps (Euclidean distance along the pixel ray)
+      back-projected with the solved cameras, voxel-merged with a minimum support, coloured from the
+      undistorted images; a test checks the ray-distance convention against a synthetic depth map
+- [ ] Engine comparison is recorded as evidence: the same S1 parent, per-engine time and quality,
+      so the agent can pick per object (cleaner OpenMVS meshes vs. more complete fused clouds on
+      thin parts)
+
+**Gotchas from the manual runs**: run each tool with the workspace as working directory and
+relative paths (an absolute input with `--working-folder` crashed the 2019 build; a non-writable
+working folder silently discarded every depth map); the 2019 build's `TextureMesh` cannot take a
+separate mesh file; its MTL writes `Tr 1.0`, which some viewers read as fully transparent.
+
+**Dependencies**: Tasks 18, 20, 22, 24
 
 ## Phase 5 — agent surface
 

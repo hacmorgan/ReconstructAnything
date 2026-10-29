@@ -109,6 +109,9 @@ ledger of experiments, recorded approvals, and the final **Report**.
 - **Pipeline Configuration** — one concrete, validated graph: base pipeline + ordered recipes +
   one-off overrides + Image Selection + optional Mask Set + target stage. It has a fingerprint
   used for caching and for detecting repeated attempts.
+- **Dense Engine** — S3/S4 run on Meshroom (default) or OpenMVS, both from Meshroom's SfM and
+  undistorted images. OpenMVS options come from its own catalogue, read from the pinned build. The
+  fused dense cloud from Meshroom's depth maps is an output of either path (added 2026-10-29).
 
 ### 3.4 Experimentation
 
@@ -344,7 +347,7 @@ Everything in sections 3–6, on `enzo`, with a starter recipe set, local Runner
   page) or the agent confirms which are which. Two or more references where possible, so their
   disagreement serves as the error bar. No checkerboard or printed targets required.
 - Remote Runner and the RTX 3090 machine; HTTP transport.
-- Other engines (COLMAP, OpenMVS).
+- Other engines (COLMAP). OpenMVS moved into v1 as a dense engine (Task 32, 2026-10-29).
 - Non-object-centric captures (rooms, turntables, aerial).
 - Concurrent experiments.
 
@@ -419,6 +422,16 @@ End to end, judged by the author:
   camera convention and a mesh-frame flip documented in the Spike 3 write-up.
 - **Approvals**: Claude Code supports MCP elicitation; only the user (or the user's own hook) can
   answer.
+
+### Xylophone captures (2026-10-29)
+
+- First capture (40 photos): the vibraphone's polished keys are missing from Meshroom's depth maps
+  themselves; filtering changes did not help. Second capture (95 photos, higher ring, instruments
+  apart) recovered nearly all keys.
+- On the same SfM, OpenMVS (2019 image, CPU) produced much cleaner meshes than Meshroom Meshing;
+  fused Meshroom depth maps kept more thin parts than OpenMVS's dense cloud. Redux timings: S1
+  21 min, Meshroom S3 38 min + S4 5.5 min; OpenMVS full chain 92 min on 12 shared threads.
+- Two instruments separated cleanly by a line in plan view (floor normal), where box crops overlap.
 
 ## 10. Risks and first spikes
 
