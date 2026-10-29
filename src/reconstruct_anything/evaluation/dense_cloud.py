@@ -37,9 +37,9 @@ from pathlib import Path
 
 import numpy as np
 
+from .._files import write_atomic
 from ..alicevision import PointCloud, SfmData, SfmIntrinsic, SfmPose, read_sfm_json
 from ..engine.openmvs.export import ExportError, linear_to_srgb8, read_exr_channels
-from .._files import write_atomic
 from ..engine.stages import NODES
 from ..experiments.node_status import SUCCESS, node_status
 from ..job import Job
