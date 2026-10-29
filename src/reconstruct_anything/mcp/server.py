@@ -1,0 +1,108 @@
+"""The ReconstructAnything MCP server: the tool groups and the read-only resources (spec 6).
+
+Run over stdio with `reconstruct-anything serve`. Resources:
+
+- `recipes://library`: every recipe, summarised; `recipes://{recipe_id}`: one in full.
+- `jobs://{job_id}/ledger`: the job's ledger, one JSON entry per line.
+- `jobs://{job_id}/report`: the job's Markdown report, or a note that none is written yet.
+"""
+
+from __future__ import annotations
+
+import json
+from importlib.metadata import version
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+
+from ..capture.segmenter import DevicePolicy, SegmenterChoice, bundled_sam_checkpoint, sam_choice
+from ..engine.meshroom_api import MeshroomInstall
+from ..engine.recipes import RecipeError
+from ..experiments.service import ExperimentService
+from ..job import Job
+from ..storage import StoragePolicy, load_policy
+from . import tools_capture, tools_engine, tools_job, tools_storage
+from .services import SegmenterFactory, Services
+
+INSTRUCTIONS = """\
+ReconstructAnything runs photogrammetry (AliceVision through Meshroom, OpenMVS for dense \
+stages) on a folder of photos. The server owns facts, execution and records; every judgement \
+is yours. Tools are stateless: pass the job id to each. Every tool that changes a job takes a \
+`reason`, recorded verbatim in the job's ledger. Image-returning tools report the job's image \
+budget. Proposing an experiment never runs it. Resources: recipes://library, \
+recipes://{recipe_id}, jobs://{job_id}/ledger and jobs://{job_id}/report."""
+
+
+def sam_segmenter(install: MeshroomInstall) -> SegmenterFactory:
+    """Refined masks with the SAM checkpoint bundled with the installed Meshroom."""
+    checkpoint = bundled_sam_checkpoint(install.engine_root)
+
+    def build(device: DevicePolicy) -> SegmenterChoice:
+        return sam_choice(checkpoint, device=device)
+
+    return build
+
+
+def local_services(policy: StoragePolicy, *, jobs_root: Path | None = None) -> Services:
+    experiments = ExperimentService.local(policy, jobs_root=jobs_root)
+    install = experiments.install or MeshroomInstall.from_env()
+    return Services(policy=policy, experiments=experiments, segmenter=sam_segmenter(install))
+
+
+def build_server(services: Services) -> MCPServer:
+    server = MCPServer(
+        "reconstruct-anything",
+        version=version("reconstruct-anything"),
+        instructions=INSTRUCTIONS,
+    )
+    for group in (tools_job, tools_capture, tools_engine, tools_storage):
+        group.register(server, services)
+    _register_resources(server, services)
+    return server
+
+
+def _register_resources(server: MCPServer, services: Services) -> None:
+    library = services.experiments.library
+
+    @server.resource("recipes://library", mime_type="application/json")
+    def recipe_library() -> str:
+        """Every recipe the engine version supports, summarised; unsupported ones say why."""
+        return json.dumps(tools_engine.recipes_listing(library), indent=2)
+
+    @server.resource("recipes://{recipe_id}", mime_type="application/json")
+    def recipe(recipe_id: str) -> str:
+        """One recipe in full: its changes with reasons, effects and conflicts."""
+        try:
+            return json.dumps(tools_engine.recipe_detail(library.get(recipe_id)), indent=2)
+        except RecipeError as err:
+            raise ResourceNotFoundError(str(err)) from None
+
+    def job(job_id: str) -> Job:
+        try:
+            return services.job(job_id)
+        except ToolError as err:
+            raise ResourceNotFoundError(str(err)) from None
+
+    @server.resource("jobs://{job_id}/ledger", mime_type="application/x-ndjson")
+    def ledger(job_id: str) -> str:
+        """Every change to the job, in order: who, when, what and the stated reason."""
+        return "".join(e.model_dump_json() + "\n" for e in job(job_id).ledger.entries())
+
+    @server.resource("jobs://{job_id}/report", mime_type="text/markdown")
+    def report(job_id: str) -> str:
+        """The job's report, written when the job ends."""
+        path = job(job_id).paths.report_file
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+        return (
+            f"# No report yet\n\nJob {job_id} has no report: it is written when the job ends, "
+            "with the best experiment, the lineage narrative, approvals and capture advice.\n"
+        )
+
+
+def serve(config: Path | None = None, jobs_root: Path | None = None) -> int:
+    """Serve the local engines over stdio until the client disconnects."""
+    services = local_services(load_policy(config), jobs_root=jobs_root)
+    build_server(services).run("stdio")
+    return 0

@@ -5,6 +5,7 @@ description = "MCP server that lets an LLM agent drive AliceVision/Meshroom phot
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "mcp==2.3.0",
     "moderngl==5.13.0",
     "numpy>=2",
     "openexr>=3.3",
@@ -53,3 +54,7 @@ markers = [
     "engine: needs the photogrammetry engine on enzo (run with RA_ENGINE_TESTS=1)",
     "gpu: needs the GPU on enzo (run with RA_ENGINE_TESTS=1)",
 ]
+
+[tool.ruff.lint.isort]
+# tests/mcp would otherwise make the SDK's package look first-party.
+known-third-party = ["mcp"]

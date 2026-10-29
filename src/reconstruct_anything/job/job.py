@@ -169,6 +169,10 @@ class JobPaths:
         return self.root / "archives"
 
     @property
+    def report_file(self) -> Path:
+        return self.root / "report.md"
+
+    @property
     def experiment_records_dir(self) -> Path:
         # Not under experiments_dir: a record store sweeps its folder's temp files, and a run
         # in flight may own temp files under experiments/<id>/.
@@ -241,6 +245,8 @@ class Job:
         plateau_length: int = 3,
         name: str | None = None,
         clock: Clock = utc_now,
+        actor: Actor = "server",
+        reason: str = "",
     ) -> Self:
         if isinstance(goals, str):
             raise TypeError("goals must be a sequence of strings, not a single string")
@@ -259,7 +265,7 @@ class Job:
         paths.root.mkdir(parents=True)  # FileExistsError if the job already exists
         job = cls(record, paths, clock)
         details = record.model_dump(mode="json", exclude={"ledger_seq"})
-        entry = job.ledger.append("server", "job.created", details=details)
+        entry = job.ledger.append(actor, "job.created", reason, details=details)
         job._persist(record.model_copy(update={"ledger_seq": entry.seq}))
         return job
 

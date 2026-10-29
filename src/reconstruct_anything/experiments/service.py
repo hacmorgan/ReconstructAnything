@@ -46,6 +46,8 @@ from ..capture import (
 from ..engine.graph_writer import prepare_project
 from ..engine.meshroom_api import MeshroomInstall
 from ..engine.pipeline_config import (
+    MaskSetInput,
+    ObjectFrameBounds,
     Override,
     PipelineConfigError,
     PipelineConfiguration,
@@ -54,7 +56,7 @@ from ..engine.pipeline_config import (
 )
 from ..engine.recipes import RecipeLibrary, load_recipe_library
 from ..engine.stages import DenseEngine, Stage, stage_of
-from ..job import BudgetLimits, Job, JobRecord
+from ..job import Actor, BudgetLimits, Job, JobRecord
 from ..storage import StoragePolicy
 from ..storage.retention import refuse_if_ended
 from .cost_model import (
@@ -204,6 +206,10 @@ class ExperimentService:
         limits: BudgetLimits | None = None,
         name: str | None = None,
         goals: Sequence[str] = (),
+        ask_threshold_hours: float | None = None,
+        plateau_length: int = 3,
+        actor: Actor = "server",
+        reason: str = "",
     ) -> Job:
         if not images.is_dir():
             raise ValueError(f"{images} is not a folder of images")
@@ -213,7 +219,11 @@ class ExperimentService:
             data_path=images,
             goals=goals,
             limits=limits or DEFAULT_LIMITS,
+            ask_threshold_hours=ask_threshold_hours,
+            plateau_length=plateau_length,
             name=name,
+            actor=actor,
+            reason=reason,
         )
 
     def create_job_with_capture(
@@ -223,7 +233,7 @@ class ExperimentService:
         images, say) removes the new job, so no empty job is left to be found later."""
         job = self.create_job(images, prompt=prompt, **job_options)
         try:
-            return job, self.prepare_capture(job)
+            return job, self.prepare_capture(job, reason=job_options.get("reason") or "every image")
         except BaseException:
             shutil.rmtree(job.paths.root, ignore_errors=True)
             raise
@@ -268,6 +278,8 @@ class ExperimentService:
         overrides: Sequence[Override] = (),
         selection: str = ALL_IMAGES,
         dense_engine: DenseEngine = "meshroom",
+        mask_set: MaskSetInput | None = None,
+        object_frame: ObjectFrameBounds | None = None,
     ) -> PipelineConfiguration:
         composed = self.library.compose(list(recipes))
         with job.locked():
@@ -278,6 +290,8 @@ class ExperimentService:
                 selection=selection,
                 overrides=overrides,
                 dense_engine=dense_engine,
+                mask_set=mask_set,
+                object_frame=object_frame,
             )
 
     def cost_model(self, job: Job) -> CostModel:
@@ -300,13 +314,22 @@ class ExperimentService:
 
         return base.with_history(*history_from(base, list_experiments(job), run_facts))
 
-    def cached_nodes(self, job: Job, configuration: PipelineConfiguration) -> frozenset[str]:
-        """The configuration's node fingerprints already in the job cache with SUCCESS."""
-        with tempfile.TemporaryDirectory(prefix="ra-estimate-") as scratch:
+    def node_folders(self, job: Job, configuration: PipelineConfiguration) -> dict[str, Path]:
+        """Each node's cache folder, resolved as the engine will for a run of `configuration`."""
+        with tempfile.TemporaryDirectory(prefix="ra-resolve-") as scratch:
             prepared = self.prepare(
                 configuration, Path(scratch), job.paths.cache_dir, install=self.install
             )
-        return cached_fingerprints(configuration, prepared.resolved.folders)
+        return dict(prepared.resolved.folders)
+
+    def cached_nodes(self, job: Job, configuration: PipelineConfiguration) -> frozenset[str]:
+        """The configuration's node fingerprints already in the job cache with SUCCESS."""
+        return cached_fingerprints(configuration, self.node_folders(job, configuration))
+
+    def resolve_queued(self, job: Job, experiment: Experiment) -> tuple[Path, ...]:
+        """The cache folders a queued experiment's run will use (`storage.prune`'s
+        `resolve_queued`), so a prune need not refuse while a run is queued."""
+        return tuple(self.node_folders(job, experiment.record.configuration).values())
 
     def estimate(self, job: Job, configuration: PipelineConfiguration) -> RunEstimate:
         """What running `configuration` now would cost: only the nodes not cached."""
@@ -332,6 +355,8 @@ class ExperimentService:
         parent: int | None = None,
         selection: str = ALL_IMAGES,
         dense_engine: DenseEngine = "meshroom",
+        mask_set: MaskSetInput | None = None,
+        object_frame: ObjectFrameBounds | None = None,
     ) -> Proposal:
         """Validate, estimate and record an experiment. Never runs anything (spec 6).
 
@@ -345,6 +370,8 @@ class ExperimentService:
             overrides=overrides,
             selection=selection,
             dense_engine=dense_engine,
+            mask_set=mask_set,
+            object_frame=object_frame,
         )
         estimated = self.estimate(job, configuration)
         composed = self.library.compose(list(recipes))
@@ -357,6 +384,8 @@ class ExperimentService:
                 selection=selection,
                 overrides=overrides,
                 dense_engine=dense_engine,
+                mask_set=mask_set,
+                object_frame=object_frame,
             )
             if again.fingerprint != configuration.fingerprint:
                 raise PipelineConfigError(

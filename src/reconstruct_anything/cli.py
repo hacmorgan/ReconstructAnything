@@ -1,5 +1,7 @@
-"""`reconstruct-anything`: the storage commands a user can run without the agent (spec 3.6).
+"""`reconstruct-anything`: the MCP server, and the storage commands a user can run without the
+agent (spec 3.6).
 
+    reconstruct-anything serve   [--jobs-root DIR]
     reconstruct-anything usage   --job JOB
     reconstruct-anything prune   --job JOB [--experiment N ...] [--dry-run | --apply]
     reconstruct-anything pin     --job JOB N --reason TEXT
@@ -7,7 +9,8 @@
     reconstruct-anything archive --job JOB [--dry-run]
     reconstruct-anything restore --job JOB
 
-JOB is a job directory, or a job id under the configured hot root. `prune` is a dry run unless
+`serve` runs the MCP server over stdio for an MCP client (Claude Code) to launch. JOB is a job
+directory, or a job id under the configured hot root. `prune` is a dry run unless
 `--apply` is given: deletion happens only on request. Every change is ledgered as the user's.
 """
 
@@ -111,6 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path, help="config file (default: the user's)")
     commands = parser.add_subparsers(dest="command", required=True)
+    serve = commands.add_parser("serve", help="run the MCP server over stdio")
+    serve.add_argument("--jobs-root", type=Path, help="default: the storage policy's")
 
     def command(name: str, handler, help_text: str) -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=help_text)
@@ -141,6 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "serve":
+        from .mcp import serve
+
+        return serve(args.config, args.jobs_root)
     changes = args.command in ("pin", "unpin", "restore") or (
         getattr(args, "apply", False) or (args.command == "archive" and not args.dry_run)
     )
