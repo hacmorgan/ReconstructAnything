@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PIL import Image
-from two_objects import A_SIZE, B_SIZE, YAW_DEG, two_objects, write_box_meshes
+from two_objects import A_SIZE, B_SIZE, CELLS_ACROSS, YAW_DEG, two_objects, write_box_meshes
 
 from reconstruct_anything import deliverables
 from reconstruct_anything.alicevision import read_obj, read_ply_points
@@ -24,6 +24,7 @@ from reconstruct_anything.job import Job
 from reconstruct_anything.storage import job_usage
 
 FLOOR_CUT = 0.01
+PARAMS = CutParams(cells_across=CELLS_ACROSS)
 
 
 @pytest.fixture
@@ -41,7 +42,12 @@ def _cloud(job: Job, scene, name: str = "cloud.ply") -> Path:
 
 def _cut(job: Job, scene, sources, targets=("object",), **params):
     return cut_deliverables(
-        job, scene.frame, sources, targets, CutParams(**params), reason="deliver the objects"
+        job,
+        scene.frame,
+        sources,
+        targets,
+        CutParams(**{"cells_across": CELLS_ACROSS, **params}),
+        reason="deliver the objects",
     )
 
 
@@ -58,27 +64,28 @@ def _colours_of(path: Path) -> np.ndarray:
 
 def test_overlapping_boxes_of_separable_footprints_are_split_by_a_line_through_the_gap():
     scene = two_objects(gap=0.1)
-    boxes = target_boxes(scene.frame, CutParams())
+    boxes = target_boxes(scene.frame, PARAMS)
     assert boxes["object"].plan_overlaps(boxes[1])
     local = scene.points @ np.array(scene.frame.axes).T
 
-    units, cell = plan_units(scene.frame, local, scene.points[:, 2], CutParams())
+    units = plan_units(scene.frame, ("object", 1), local, scene.points[:, 2], PARAMS)
 
     assert [u.label for u in units] == ["object", "neighbour-1"]
     (line, _), *_ = units[0].lines
     assert (line.first, line.second) == ("object", "neighbour-1")
     assert line.angle_deg == pytest.approx(YAW_DEG, abs=0.5)
     # Through the middle of the gap between A's front face (0.3 along the yaw) and B's back.
-    assert line.offset == pytest.approx(A_SIZE[0] / 2 + 0.05, abs=2 * cell)
-    assert line.gap == pytest.approx(0.1, abs=3 * cell)
+    assert line.offset == pytest.approx(A_SIZE[0] / 2 + 0.05, abs=0.01)
+    # Measured on plan cells (about 0.01 here), so never wider than the real gap.
+    assert 0.1 - 3 * 0.0102 <= line.gap <= 0.1
 
 
 def test_the_line_is_deterministic():
     scene = two_objects(gap=0.1)
     local = scene.points @ np.array(scene.frame.axes).T
-    first = plan_units(scene.frame, local, scene.points[:, 2], CutParams())[0][0].lines[0][0]
-    again = plan_units(scene.frame, local, scene.points[:, 2], CutParams())[0][0].lines[0][0]
-    assert first == again
+    first = plan_units(scene.frame, ["object"], local, scene.points[:, 2], PARAMS)[0]
+    again = plan_units(scene.frame, ["object"], local, scene.points[:, 2], PARAMS)[0]
+    assert first.lines and first.lines[0][0] == again.lines[0][0]
 
 
 def test_no_gap_without_a_footprint_on_each_side():
@@ -122,7 +129,7 @@ def test_close_objects_are_cut_apart_with_the_floor_removed(job: Job):
 
 def test_apart_objects_are_box_crops(job: Job):
     scene = two_objects(gap=1.2)
-    boxes = target_boxes(scene.frame, CutParams())
+    boxes = target_boxes(scene.frame, PARAMS)
     assert not boxes["object"].plan_overlaps(boxes[1])
 
     recorded = _cut(job, scene, [Source(3, "dense_cloud", "openmvs", _cloud(job, scene))])
@@ -135,7 +142,8 @@ def test_apart_objects_are_box_crops(job: Job):
 def test_touching_objects_are_delivered_together_and_say_so(job: Job):
     scene = two_objects(gap=0.0)
 
-    recorded = _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))])
+    cloud = Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))
+    recorded = _cut(job, scene, [cloud], ("object", 1))
 
     (deliverable,) = recorded.deliverables
     assert deliverable.label == "object+neighbour-1"
@@ -143,6 +151,20 @@ def test_touching_objects_are_delivered_together_and_say_so(job: Job):
     assert any("touch" in n for n in deliverable.notes)
     expected = _expected(scene, 1) | _expected(scene, 2)
     assert len(_colours_of(deliverable.files[0].resolve(job))) == expected.sum()
+
+
+def test_a_touching_neighbour_not_asked_for_stays_out_of_the_cut_but_is_noted(job: Job):
+    scene = two_objects(gap=0.0)
+
+    recorded = _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))])
+
+    (deliverable,) = recorded.deliverables
+    assert (deliverable.label, deliverable.method) == ("object", "box")
+    (note,) = deliverable.notes
+    assert note.startswith("object and neighbour-1 touch")
+    assert note.endswith("what of neighbour-1 is inside object's box stays in its cut")
+    colours = _colours_of(deliverable.files[0].resolve(job))
+    assert (colours[:, 0] == 220).sum() == _expected(scene, 1).sum()
 
 
 # --- cutting meshes -------------------------------------------------------------------------

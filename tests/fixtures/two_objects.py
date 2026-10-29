@@ -30,6 +30,9 @@ RED = (220, 40, 40)
 BLUE = (40, 40, 220)
 FLOOR_GREY = (120, 120, 120)
 FLOOR_BAND = 0.005
+TOP_DENSITY = 2.5
+# Plan cells for these scenes: a few top points per cell (the default suits dense clouds).
+CELLS_ACROSS = 128
 SFM = SfmIdentity(node="ConvertSfMFormat/" + "c" * 40, sha256="3" * 64)
 
 
@@ -39,7 +42,8 @@ def _rotation(deg: float) -> np.ndarray:
 
 
 def box_surface(size: np.ndarray, centre_xy: np.ndarray, spacing: float, lift: float = 0.0):
-    """Points on the four sides and the top of a yawed box standing at `lift` above z = 0."""
+    """Points on the four sides and the top of a yawed box standing at `lift` above z = 0;
+    the top is sampled more finely, as a reconstruction seen from above is denser there."""
     hx, hy, h = size[0] / 2, size[1] / 2, size[2]
     pts = []
     xs = np.arange(-hx, hx + 1e-9, spacing)
@@ -51,7 +55,8 @@ def box_surface(size: np.ndarray, centre_xy: np.ndarray, spacing: float, lift: f
     for y in (-hy, hy):
         xx, zz = np.meshgrid(xs, zs)
         pts.append(np.stack([xx.ravel(), np.full(xx.size, y), zz.ravel()], 1))
-    xx, yy = np.meshgrid(xs, ys)
+    fine = spacing / TOP_DENSITY
+    xx, yy = np.meshgrid(np.arange(-hx, hx + 1e-9, fine), np.arange(-hy, hy + 1e-9, fine))
     pts.append(np.stack([xx.ravel(), yy.ravel(), np.full(xx.size, lift + h)], 1))
     local = np.concatenate(pts)
     return local @ _rotation(YAW_DEG).T + np.array([centre_xy[0], centre_xy[1], 0.0])

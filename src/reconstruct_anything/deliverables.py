@@ -11,14 +11,18 @@ their boxes. When they do overlap, the cut is a plane along the floor normal, wh
 plan view, through the gap between their footprints:
 
 - Every point of every source that is above the floor and inside either box is placed on a plan
-  grid. Cells inside only one target's box are that target's footprint; cells inside both are
-  unclaimed. Cells with fewer than `min_cell_points` points are ignored (stray points).
+  grid (`cells_across` cells across the pair's boxes). Cells inside only one target's box are
+  that target's footprint; cells inside both are unclaimed. A cell counts only with at least
+  `min_cell_points` points and `min_cell_share` of the median occupied cell's: dense clouds
+  have floaters in the gaps.
 - For each line direction (every `angle_step_deg`, then refined around the best), the line must
   have one footprint wholly on each side; among the unclaimed cells between the two footprints
   it goes through the widest empty strip. The direction with the widest strip wins (the lowest
   angle on a tie), so the choice depends only on the sources and the frame, and it is recorded.
-- A strip narrower than `min_gap_cells` cells is no clear gap: the targets touch. They are then
-  delivered together as one combined cut, which says which targets it holds.
+- A strip narrower than `min_gap_cells` cells is no clear gap: the targets touch. Two requested
+  targets that touch are delivered together as one combined cut, which says which targets it
+  holds. A target that was not requested and touches a requested one gets no line: what of it
+  is inside the requested target's box stays in that cut, and a note says so.
 
 The same lines apply to every source, so a cloud and a mesh of one target are cut alike.
 
@@ -66,6 +70,7 @@ Method = Literal["box", "line", "combined"]
 DELIVERABLES_DIR = "deliverables"
 _STAGING = ".staging"
 _STAGING_MAX_AGE_S = 24 * 3600
+_ANGLE_CHUNK = 32
 _GREY = np.array([170, 170, 170], dtype=np.uint8)
 _BACKGROUND = (30, 30, 30)
 _TINTS = ((70, 110, 230), (60, 200, 90), (230, 160, 40), (200, 70, 200), (60, 200, 210))
@@ -84,9 +89,12 @@ class CutParams(BaseModel):
     min_floor_cut: float = Field(default=0.01, ge=0)
     # Each target box grows by this share of its extent on every side.
     margin: float = Field(default=0.0, ge=0, le=1)
-    # Plan grid: this many cells across the larger side of all targets' boxes.
-    cells_across: int = Field(default=256, ge=16, le=4096)
+    # Plan grid: this many cells across the larger side of the two targets' boxes.
+    cells_across: int = Field(default=400, ge=16, le=4096)
+    # A cell counts when it holds at least this many points and this share of the median
+    # occupied cell's: dense clouds have floaters in the gaps, meshes few points per cell.
     min_cell_points: PositiveInt = 3
+    min_cell_share: float = Field(default=0.1, ge=0, le=1)
     # Narrowest strip between two footprints that counts as a gap, in cells.
     min_gap_cells: float = Field(default=2.0, gt=0)
     angle_step_deg: float = Field(default=1.0, gt=0, le=15)
@@ -318,13 +326,11 @@ class Gap:
     width: float
 
 
-def _cells(plan: np.ndarray, origin: np.ndarray, cell: float, minimum: int) -> np.ndarray:
-    """Centres of the plan cells holding at least `minimum` points."""
+def _cell_counts(plan: np.ndarray, origin: np.ndarray, cell: float):
     if not len(plan):
-        return np.empty((0, 2))
+        return np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.int64)
     index = np.floor((plan - origin) / cell).astype(np.int64)
-    cells, counts = np.unique(index, axis=0, return_counts=True)
-    return origin + (cells[counts >= minimum] + 0.5) * cell
+    return np.unique(index, axis=0, return_counts=True)
 
 
 def _widest(
@@ -332,20 +338,25 @@ def _widest(
 ) -> tuple[float, float, float] | None:
     """(width, offset, angle) of the widest empty strip between footprints `a` (below the
     line) and `b`, over `angles_deg`; None when no direction has them apart."""
-    theta = np.radians(angles_deg)
-    normals = np.stack([np.cos(theta), np.sin(theta)], axis=1)
-    top_a = (a @ normals.T).max(axis=0)
-    bottom_b = (b @ normals.T).min(axis=0)
-    projected = shared @ normals.T
     best = None
-    for k in np.flatnonzero(top_a < bottom_b):
-        s = projected[:, k]
-        inner = np.sort(s[(s > top_a[k]) & (s < bottom_b[k])])
-        stops = np.concatenate([[top_a[k]], inner, [bottom_b[k]]])
-        widths = np.diff(stops)
-        j = int(np.argmax(widths))
-        if best is None or widths[j] > best[0]:
-            best = (float(widths[j]), float((stops[j] + stops[j + 1]) / 2), float(angles_deg[k]))
+    for start in range(0, len(angles_deg), _ANGLE_CHUNK):
+        chunk = angles_deg[start : start + _ANGLE_CHUNK]
+        theta = np.radians(chunk)
+        normals = np.stack([np.cos(theta), np.sin(theta)], axis=1)
+        top_a = (a @ normals.T).max(axis=0)
+        bottom_b = (b @ normals.T).min(axis=0)
+        apart = np.flatnonzero(top_a < bottom_b)
+        if not len(apart):
+            continue
+        projected = shared @ normals[apart].T
+        for column, k in enumerate(apart):
+            s = projected[:, column]
+            inner = np.sort(s[(s > top_a[k]) & (s < bottom_b[k])])
+            stops = np.concatenate([[top_a[k]], inner, [bottom_b[k]]])
+            widths = np.diff(stops)
+            j = int(np.argmax(widths))
+            if best is None or widths[j] > best[0]:
+                best = (float(widths[j]), float((stops[j] + stops[j + 1]) / 2), float(chunk[k]))
     return best
 
 
@@ -364,9 +375,10 @@ def find_gap(
     if not len(plan_a) or not len(plan_b):
         return None
     origin = np.min([p.min(axis=0) for p in stack], axis=0)
-    a = _cells(plan_a, origin, cell, params.min_cell_points)
-    b = _cells(plan_b, origin, cell, params.min_cell_points)
-    shared = _cells(plan_shared, origin, cell, params.min_cell_points)
+    counted = [_cell_counts(p, origin, cell) for p in (plan_a, plan_b, plan_shared)]
+    everything = np.concatenate([counts for _, counts in counted])
+    minimum = max(params.min_cell_points, params.min_cell_share * float(np.median(everything)))
+    a, b, shared = (origin + (cells[counts >= minimum] + 0.5) * cell for cells, counts in counted)
     if not len(a) or not len(b):
         return None
     coarse = _widest(a, b, shared, np.arange(0.0, 360.0, params.angle_step_deg))
@@ -418,22 +430,31 @@ def _merge(a: Unit, b: Unit) -> Unit:
 
 
 def plan_units(
-    frame: ObjectFrame, local: np.ndarray, heights: np.ndarray, params: CutParams
-) -> tuple[list[Unit], float]:
-    """Every target as a unit, touching targets merged, with the lines between overlapping
-    units; and the plan cell size. `local` is the reference points in axis coordinates."""
-    boxes = target_boxes(frame, params)
-    cut = floor_cut(frame, params)
-    above = heights > cut
-    lows = np.array([b.low for b in boxes.values()])
-    highs = np.array([b.high for b in boxes.values()])
-    cell = float((highs[:, :2].max(axis=0) - lows[:, :2].min(axis=0)).max()) / params.cells_across
-    units = [Unit(frozenset({t}), (boxes[t],)) for t in frame_targets(frame)]
-    gaps: dict[tuple[frozenset[Target], frozenset[Target]], Gap | None] = {}
+    frame: ObjectFrame,
+    requested: Sequence[Target],
+    local: np.ndarray,
+    heights: np.ndarray,
+    params: CutParams,
+) -> list[Unit]:
+    """Every target as a unit, with requested targets that touch merged, and the lines
+    between overlapping units that a requested unit needs. `local` is the reference points in
+    axis coordinates.
 
-    def gap_between(u: Unit, v: Unit) -> Gap | None:
+    An unrequested target that touches a requested one gets no line: what of it is inside the
+    requested target's box stays with that target, and a note says so.
+    """
+    boxes = target_boxes(frame, params)
+    above = heights > floor_cut(frame, params)
+    wanted = set(requested)
+    units = [Unit(frozenset({t}), (boxes[t],)) for t in frame_targets(frame)]
+    gaps: dict[tuple[frozenset[Target], frozenset[Target]], tuple[Gap | None, float]] = {}
+
+    def gap_between(u: Unit, v: Unit) -> tuple[Gap | None, float]:
         key = (u.targets, v.targets)
         if key not in gaps:
+            low = np.minimum(u.region().low, v.region().low)[:2]
+            high = np.maximum(u.region().high, v.region().high)[:2]
+            cell = float((high - low).max()) / params.cells_across
             in_u, in_v = u.contains(local) & above, v.contains(local) & above
             plan = local[:, :2]
             found = find_gap(
@@ -443,40 +464,58 @@ def plan_units(
                 cell=cell,
                 params=params,
             )
-            gaps[key] = found
+            gaps[key] = (found, cell)
         return gaps[key]
+
+    def clear(gap: Gap | None, cell: float) -> bool:
+        return gap is not None and gap.width >= params.min_gap_cells * cell
+
+    def touch_note(u: Unit, v: Unit, gap: Gap | None, cell: float, after: str) -> str:
+        width = "no gap" if gap is None else f"a gap of only {gap.width:.3g}"
+        return (
+            f"{u.label} and {v.label} touch ({width} between their plan-view footprints, "
+            f"under {params.min_gap_cells:g} cells of {cell:.3g}): {after}"
+        )
 
     merged = True
     while merged:
         merged = False
         for i, u in enumerate(units):
             for v in units[i + 1 :]:
-                if not u.overlaps(v):
+                if not (u.targets & wanted and v.targets & wanted) or not u.overlaps(v):
                     continue
-                gap = gap_between(u, v)
-                if gap is None or gap.width < params.min_gap_cells * cell:
-                    width = "no gap" if gap is None else f"a gap of only {gap.width:.3g}"
-                    combined = _merge(u, v)
-                    combined.notes.extend(
-                        [
-                            *u.notes,
-                            *v.notes,
-                            f"{u.label} and {v.label} touch ({width} between their plan-view "
-                            f"footprints, under {params.min_gap_cells:g} cells of "
-                            f"{cell:.3g}): cut together",
-                        ]
-                    )
-                    units = [w for w in units if w is not u and w is not v] + [combined]
-                    merged = True
-                    break
+                gap, cell = gap_between(u, v)
+                if clear(gap, cell):
+                    continue
+                combined = _merge(u, v)
+                combined.notes.extend(
+                    [*u.notes, *v.notes, touch_note(u, v, gap, cell, "cut together")]
+                )
+                units = [w for w in units if w is not u and w is not v] + [combined]
+                merged = True
+                break
             if merged:
                 break
     units.sort(key=lambda w: _rank(_ordered(w.targets)[0]))
     for i, u in enumerate(units):
         for v in units[i + 1 :]:
-            if not u.overlaps(v):
+            if not (u.targets & wanted or v.targets & wanted) or not u.overlaps(v):
                 continue
-            gap = gap_between(u, v)
+            gap, cell = gap_between(u, v)
+            if not clear(gap, cell):
+                # Only one of them is requested (requested pairs that touch were merged).
+                inside = u if u.targets & wanted else v
+                other = v if inside is u else u
+                inside.notes.append(
+                    touch_note(
+                        u,
+                        v,
+                        gap,
+                        cell,
+                        f"what of {other.label} is inside {inside.label}'s box stays in its cut",
+                    )
+                )
+                continue
             assert gap is not None
             line = SeparatingLine(
                 first=u.label,
@@ -488,7 +527,7 @@ def plan_units(
             )
             u.lines.append((line, _Side(gap.normal, gap.offset, below=True)))
             v.lines.append((line, _Side(gap.normal, gap.offset, below=False)))
-    return units, cell
+    return units
 
 
 # --- sources --------------------------------------------------------------------------------
@@ -892,7 +931,7 @@ def prepare_cut(
     )
     ref_local = reference @ axes.T
     ref_heights = frame.floor.heights(reference)
-    units, cell = plan_units(frame, ref_local, ref_heights, params)
+    units = plan_units(frame, requested, ref_local, ref_heights, params)
     wanted = [u for u in units if u.targets & set(requested)]
 
     root = deliverables_dir(job.paths)
@@ -918,7 +957,7 @@ def prepare_cut(
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    notes = [f"plan cells of {cell:.4g} model units; floor removed up to {cut:.4g}"]
+    notes = [f"floor removed up to {cut:.4g} above the floor"]
     return PreparedCut(
         staging=staging,
         frame=frame,
