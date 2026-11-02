@@ -75,6 +75,14 @@ ledger of experiments, recorded approvals, and the final **Report**.
   token budget and an image budget are recorded and reported but advisory (the server cannot see
   the agent's token spend). The Job also holds an "ask before runs estimated above N hours"
   threshold and a plateau length (default 3).
+- Default hard limits (20 iterations, 8 wall-clock hours, 4 GPU-hours) apply unless the user
+  approves others. Creating a Job whose every hard limit is at or below its default needs no
+  question. Limits above the defaults, or none, are the user's to approve (decided 2026-11-03),
+  asked as other approvals are (6, Approvals); not approved, the Job is still created, with each
+  raised limit at its default. A second open (not ended) Job over the same photos also needs
+  approval, since it would bring a fresh budget; not approved, it is refused and the agent
+  continues in the open Job, on which the decline is recorded. No tool raises the limits of an
+  existing Job. Each decision is recorded with the question shown, so the Report lists it.
 - All Job state lives on disk under a job directory. A Job is resumable from a fresh agent session.
 
 ### 3.2 Capture
@@ -211,7 +219,9 @@ per-node caching); estimates cover only the stages that re-run.
 
 Hard rules, enforced by the server:
 
-1. A run whose estimate exceeds the remaining budget requires a recorded approval.
+1. A run whose estimate exceeds the remaining budget requires a recorded approval. The budget
+   itself is the user's: hard limits above the defaults, and a second open Job over the same
+   photos, need the user's approval when the Job is created (3.1).
 2. **No blind full runs**: an S3 run requires an evaluated S2 in the same lineage whose dense
    settings differ only in resolution or camera subset — unless the agent records an override
    reason.
@@ -244,8 +254,16 @@ whether it held), approvals, and capture advice.
 The server computes everything deterministic over all the data at no token cost. The agent sees:
 
 1. **Numbers** (always): stage metrics and deltas from the parent.
-2. **One summary image** (default): a contact sheet of fixed-view renders.
+2. **One summary image**: a contact sheet of fixed-view renders, once per Object Frame and solve.
 3. **Targeted images** (on request): reprojection overlays, close-ups, source photos.
+
+The default tier follows the stage (decided 2026-11-03). For an experiment whose stage builds no
+surface (the camera solve, S1) the default is numbers only (tier 1). For any experiment that
+produced a mesh or dense cloud (S2, S3, S4, Meshroom or OpenMVS) the default adds the summary
+image (tier 2), because numbers alone rarely show whether a surface holds the object. An explicit
+tier always wins. While an engine run is live, rendering is refused unless the agent accepts the
+risk of rendering on the GPU beside it; a default tier 2 then falls back to tier 1 with a note
+saying so, rather than failing.
 
 Images are always downscaled and composited server-side. Usage counts against the Job's image
 budget.
@@ -302,8 +320,9 @@ hypotheses, stopping), so every client gets the same behaviour.
 
 **Tools**, by area (names indicative; inputs defined in the plan):
 
-- **Job** — create job; open (resume) job, reattaching to any run in flight; job status (budget
-  used/remaining, best experiment, ledger summary); request approval.
+- **Job** — create job (asking the user before limits above the defaults or a second open Job
+  over the same photos, 3.1); open (resume) job, reattaching to any run in flight; job status
+  (budget used/remaining, best experiment, ledger summary); request approval.
 - **Capture** — inspect capture; sample images; record scene assessment; create selection; create
   mask set (with a composited spot-check of overlays).
 - **Engine** — search catalogue (unknown names return nearest valid matches); list / describe
@@ -313,8 +332,8 @@ hypotheses, stopping), so every client gets the same behaviour.
 - **Experimentation** — start experiment (enforces hard rules, returns immediately); wait for
   experiment (with timeout: progress, current node, log excerpt); cancel; list experiments
   (lineage tree with hypotheses and headline metrics).
-- **Evaluation** — propose / adjust / accept object frame; get evidence (tier 1 default, tier 2 on
-  request); get reprojection; render view; compare experiments; set goals; record goal verdict.
+- **Evaluation** — propose / adjust / accept object frame; get evidence (default tier by stage,
+  5.1); get reprojection; render view; compare experiments; set goals; record goal verdict.
 - **Report** — write report (structured content, rendered to Markdown in the job directory).
 
 Rules for every tool:

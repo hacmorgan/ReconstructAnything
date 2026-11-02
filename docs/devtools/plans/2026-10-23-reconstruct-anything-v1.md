@@ -67,6 +67,19 @@ engine behind the Runner port and makes the fused Meshroom dense cloud a first-c
 numbered 32 to keep existing task ids stable but runs before Task 27, so the agent surface,
 playbook, end-to-end runs and coverage include it.
 
+- **Decisions (2026-11-03)**, the user: "Happy with recommendations for 2 and 3".
+  - **Job limits are the user's**: `create_job` with every hard limit at or below the defaults
+    creates silently. Limits above them, or unlimited, are asked through the approvals dialog
+    (or relayed: nothing is created until `create_job` is called again with the verbatim reply,
+    the decision and the returned `request` token). Not approved, each raised limit falls back to
+    its default. A second open job over the same photos also needs approval; not approved, it is
+    refused and the decline is recorded on the open job. No tool raises an existing job's
+    limits. Spec 3.1 and 4.3.
+  - **Default evidence tier by stage**: `get_evidence` defaults to tier 1 for S1 and tier 2 for
+    a run that built a mesh or dense cloud; an explicit tier wins; a default tier 2 falls back to
+    tier 1 with a note while rendering is refused (a live run). Spec 5.1 updated, so it and this
+    plan agree.
+
 ## Phase 0 — scaffold and spikes
 
 ### Task 1: Project scaffold
@@ -639,7 +652,8 @@ agent.
 **Verify**: `uv run pytest tests/evaluation/test_evidence.py tests/evaluation/test_goals.py -x`
 
 **Acceptance Criteria**:
-- [ ] Tier 1 (numbers) by default; tier 2/3 only on request
+- [ ] Tier 1 (numbers) by default; tier 2/3 only on request (the MCP tool's default follows the
+  stage since 2026-11-03: spec 5.1)
 - [ ] Every bundle records what was sampled and why
 - [ ] Comparing two experiments gives metric deltas and same-view render pairs
 - [ ] Goals: presence and completeness verdicts with evidence references; dimensional goals evaluate to cannot-evaluate

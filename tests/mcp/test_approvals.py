@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import pytest
-from mcp.types import ElicitResult
+from dialog import MODES, User
 from mcp_client import McpClient
 from pruning_job import queue
 
@@ -10,35 +10,11 @@ from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, build_server
 
 HYPOTHESIS = {"change": "baseline", "expectation": "every camera registers"}
-# The in-process client negotiates 2026-07-28 (input-required) in auto mode; Claude Code's
-# initialize handshake negotiates 2025-11-25, where the dialog is sent mid-call.
-MODES = ["auto", "legacy"]
 
 
 @pytest.fixture
 def services(engine_services: Services) -> Services:
     return engine_services
-
-
-class User:
-    """Answers the dialog as told, and remembers what it was shown."""
-
-    def __init__(self, action: str = "accept", content: dict | None = None, before=None) -> None:
-        self.action = action
-        self.content = content if content is not None else {"approve": True, "comment": ""}
-        self.before = before
-        self.shown: list[str] = []
-        self.schemas: list[dict] = []
-
-    async def __call__(self, context, params) -> ElicitResult:
-        self.shown.append(params.message)
-        self.schemas.append(params.requested_schema)
-        if self.before is not None:
-            self.before()
-            self.before = None
-        if self.action == "accept":
-            return ElicitResult(action="accept", content=self.content)
-        return ElicitResult(action=self.action)
 
 
 def _client(services: Services, user: User | None, mode: str = "auto") -> McpClient:

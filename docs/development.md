@@ -57,7 +57,8 @@ claude mcp add reconstruct-anything -- \
 `--jobs-root` overrides its jobs root. Tools are stateless and take a job id; every tool that
 changes a job takes a `reason`, recorded in the job's ledger. Tool groups:
 
-- Job: `create_job`, `list_jobs`, `open_job`, `get_job_status`.
+- Job: `create_job` (asks the user before limits above the defaults or a second open job over
+  the same photos), `list_jobs`, `open_job`, `get_job_status`.
 - Capture: `inspect_capture`, `sample_images`, `record_scene_assessment`, `create_selection`,
   `create_mask_set`.
 - Engine: `search_catalogue`, `list_recipes`, `describe_recipe`, `propose_experiment`.
@@ -66,7 +67,8 @@ changes a job takes a `reason`, recorded in the job's ledger. Tool groups:
   `cancel_experiment`, `withdraw_experiment`, `rerun_from_record`, `list_experiments`,
   `describe_experiment`.
 - Evaluation: `propose_object_frame`, `adjust_object_frame`, `accept_object_frame`,
-  `list_object_frames`, `get_evidence` (tier 1, numbers only, by default), `record_evaluation`,
+  `list_object_frames`, `get_evidence` (by default numbers only for S1, plus the fixed-view
+  sheet for a run that built a surface), `record_evaluation`,
   `get_reprojection`, `render_view`, `compare_experiments`, `show_render_pair`,
   `compare_engines`, `set_goals`, `check_goals`, `record_goal_verdict`.
 - Approvals: `request_approval` (an elicitation dialog where the client supports it),
@@ -113,9 +115,19 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
     refused ("supports elicitation"). With an eliciting client an experiment is left awaiting
     approval only when the job changed while the dialog was open; the refusal comes before any
     state check, so it holds then too (tested in `tests/mcp/test_approvals.py`).
-13. Optional: repeat step 7 from a background subagent to see whether the dialog reaches the
+13. Limits dialog: copy the photos to a second folder under `/tmp/ra-live-check` (so no open
+    job covers it) and ask the agent to create a job over it with `max_iterations` 50 and no
+    GPU-hour limit. Check the dialog names the folder, each limit against its default
+    ("iterations: 50 (default 20), above the default", "GPU-hours: unlimited (default 4)") and
+    the agent's reason. Decline: the job is still created, with `limits: defaults` and a note in
+    the result, and its ledger ends with `approval.recorded`, actor `user`, `decision:
+    declined`. Then ask for another job over the first folder with default limits: the dialog
+    asks about a second open job and names the step-5 job. Decline: no job is created, the
+    result points at the step-5 job, and the decline is in that job's ledger. A job with every
+    limit at or below its default over a folder with no open job must create without a dialog.
+14. Optional: repeat step 7 from a background subagent to see whether the dialog reaches the
     user there (undocumented; a cancel must still block the run).
-14. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
+15. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
     `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
 
 ## Storage commands

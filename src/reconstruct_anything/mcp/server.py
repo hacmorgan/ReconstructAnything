@@ -27,6 +27,7 @@ from ..render.renderer import Renderer
 from ..storage import StoragePolicy, load_policy
 from . import (
     approvals,
+    job_creation,
     prompts,
     tools_capture,
     tools_engine,
@@ -44,10 +45,12 @@ stages) on a folder of photos. The server owns facts, execution and records; eve
 is yours. Tools are stateless: pass the job id to each. Every tool that changes a job takes a \
 `reason`, recorded verbatim in the job's ledger. Image-returning tools report the job's image \
 budget. Proposing an experiment never runs it; starting one enforces the hard rules and returns \
-at once, then wait with a timeout. Evidence is numbers first (tier 1); images only on request. \
-Approvals are the user's: request_approval asks them in a dialog where the client supports \
-it. Cut per-object deliverables before end_job, which prunes and writes the report. The \
-`reconstruct` prompt holds the full playbook. Resources: recipes://library, \
+at once, then wait with a timeout. get_evidence defaults to numbers (tier 1) for a camera \
+solve and adds one fixed-view sheet (tier 2) for a run that built a surface; other images only \
+on request. Approvals are the user's: request_approval asks them in a dialog where the client \
+supports it, and create_job asks before limits above the defaults or a second open job over \
+the same photos. Cut per-object deliverables before end_job, which prunes and writes the \
+report. The `reconstruct` prompt holds the full playbook. Resources: recipes://library, \
 recipes://{recipe_id}, jobs://{job_id}/ledger and jobs://{job_id}/report."""
 
 
@@ -79,6 +82,7 @@ def build_server(services: Services) -> MCPServer:
         instructions=INSTRUCTIONS,
     )
     groups = (
+        job_creation,
         tools_job,
         tools_capture,
         tools_engine,

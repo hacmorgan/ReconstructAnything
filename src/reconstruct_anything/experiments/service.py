@@ -59,9 +59,9 @@ from ..engine.recipes import RecipeLibrary, load_recipe_library
 from ..engine.stages import DenseEngine, Stage, stage_of
 from ..evaluation.object_frame import ObjectFrame, meshing_bounds
 from ..evaluation.outputs import SFM_JSON_NODE
-from ..job import Actor, BudgetLimits, Job, JobRecord
+from ..job import Actor, BudgetLimits, Job, JobRecord, JobStateError
 from ..storage import StoragePolicy
-from ..storage.retention import refuse_if_ended
+from ..storage.retention import refuse_if_ended, retention
 from .cost_model import (
     DEFAULT_VRAM_MARGIN_BYTES,
     CostModel,
@@ -141,6 +141,19 @@ def job_records(jobs_root: Path, data_path: Path | None = None) -> tuple[JobReco
         except (OSError, ValueError):
             continue
         if wanted is None or record.data_path == wanted:
+            found.append(record)
+    return tuple(found)
+
+
+def open_job_records(jobs_root: Path, data_path: Path) -> tuple[JobRecord, ...]:
+    """The jobs over the capture at `data_path` that have not ended, oldest first."""
+    found = []
+    for record in job_records(jobs_root, data_path):
+        try:
+            job = Job.open(jobs_root.expanduser(), record.id, read_only=True)
+        except (OSError, ValueError, JobStateError):
+            continue
+        if retention(job).ended is None:
             found.append(record)
     return tuple(found)
 

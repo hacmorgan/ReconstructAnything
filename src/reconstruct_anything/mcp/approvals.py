@@ -236,7 +236,7 @@ def register(server: MCPServer, services: Services) -> None:
             changed = requested.request.projected != asked.projected
             # Only an approval is tied to what was shown; any other answer blocks the run, so
             # it is recorded against the new request, which withdraws the experiment.
-            if not unsupported and changed and _outcome(answer)[0] == "approved":
+            if not unsupported and changed and outcome(answer)[0] == "approved":
                 return {
                     "experiment": asked.experiment,
                     "state": requested.state,
@@ -266,7 +266,7 @@ def register(server: MCPServer, services: Services) -> None:
                 "then": "record their reply, verbatim, with record_relayed_approval "
                 "(decision approved only if they clearly approved)",
             }
-        decision, user_answer = _outcome(answer)
+        decision, user_answer = outcome(answer)
         approval_kwargs: dict[str, Any] = {
             "decision": decision,
             "source": "user (elicited)",
@@ -357,7 +357,7 @@ def register(server: MCPServer, services: Services) -> None:
         }
 
 
-def _outcome(answer: ElicitationResult[ApprovalAnswer]) -> tuple[Decision, str]:
+def outcome(answer: ElicitationResult[ApprovalAnswer]) -> tuple[Decision, str]:
     if isinstance(answer, AcceptedElicitation):
         comment = answer.data.comment.strip()
         if answer.data.approve:

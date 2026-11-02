@@ -38,27 +38,40 @@ repeat must be deliberate), as does a re-run of a pruned experiment (`rerun_from
 
 Look at numbers before pictures.
 
-1. **Numbers** (`get_evidence`, the default tier 1): stage metrics, deltas from the parent,
-   on-object shares, reprojection scores, the failure. Free; read them for every experiment.
-2. **One fixed-view sheet** (`get_evidence` with tier 2): when the numbers cannot answer the
-   question (thin parts, reflective parts, whether the target is the thing that got denser).
-   Once per frame and solve; `rerender` only if the sheet itself is in doubt.
+1. **Numbers** (`get_evidence` tier 1): stage metrics, deltas from the parent, on-object
+   shares, reprojection scores, the failure. Free; read them for every experiment.
+2. **One fixed-view sheet** (`get_evidence` tier 2): the numbers plus one sheet of mesh and
+   points. Once per frame and solve; `rerender` only if the sheet itself is in doubt.
 3. **Targeted images** (on request): `get_reprojection` for "present in the photo, missing in
    the model", `render_view` for a chosen view, `show_render_pair` after `compare_experiments`
    has shown the numbers. Ask for one to settle a specific doubt, and say which in the reason.
 
-The server's spec once made one summary image the default; this server is numbers-first. Each
-image costs one from the job's image budget.
+`get_evidence`'s default tier follows the stage: tier 1 for a camera solve (S1), which builds no
+surface, and tier 2 for any run that built a mesh or dense cloud (S2, S3, S4, Meshroom or
+OpenMVS), since numbers alone rarely show whether a surface holds the object. Pass `tier`
+to choose otherwise (tier 1 when the numbers already answer the question). While an engine run
+is live a default sheet is not rendered (unless `gpu_while_running`): you get tier 1 with a
+note, and can ask for the sheet once the run ends. Each image costs one from the job's image
+budget.
 
 ## Budgets
 
 - **Hard limits** (iterations, wall clock, GPU hours) are enforced by the server: a start whose
   estimate exceeds what remains is refused without a recorded approval.
+- **Limits above the defaults are the user's.** `create_job` with every hard limit at or below
+  its default (20 iterations, 8 wall-clock hours, 4 GPU-hours) creates the job at once. Asking
+  for more, or for none (null), asks the user, as `request_approval` does; not approved, the
+  job is still created with the default limits, and the result says so. Ask for more only when
+  the user's goals call for it, and say why in the reason: the user sees it. A second job over
+  photos that already have an open job also needs approval; declined, it is refused, so
+  continue in the open job (`open_job`). Without a dialog, `create_job` creates nothing and
+  returns the question: relay it, then call `create_job` again with the same arguments plus
+  `user_answer` (verbatim), `decision` and the `request` it gave.
 - **The image budget** is advisory: every image-returning tool reports `images_used` and
   `images_remaining`. Plan your images; at zero, stop asking for them unless the user agrees.
 - **The token budget** is advisory and the server does not measure tokens, so it cannot
-  tell you what you have spent: keep calls lean (tier 1 first, no repeated images, no
-  re-reading what you already have).
+  tell you what you have spent: keep calls lean (no repeated images, tier 1 where the numbers
+  answer the question, no re-reading what you already have).
 
 ## Proceed or ask
 

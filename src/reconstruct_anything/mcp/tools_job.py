@@ -1,6 +1,7 @@
-"""Job tools: create, list, open (reattaching to runs in flight) and status (spec 6).
+"""Job tools: list, open (reattaching to runs in flight) and status (spec 6).
 
-Requesting approval is in `approvals`, beside the elicitation it needs.
+Creating a job is in `job_creation` and requesting approval in `approvals`, beside the
+elicitation they need.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -20,8 +20,8 @@ from ..capture.masking import MASK_SETS
 from ..deliverables import latest_deliverables
 from ..experiments import ExperimentState, list_experiments
 from ..experiments.runner import RunProgress
-from ..experiments.service import DEFAULT_LIMITS, CaptureState, job_records
-from ..job import BudgetLimits, Job
+from ..experiments.service import CaptureState, job_records
+from ..job import Job
 from ..storage.retention import retention
 from .services import Services, tool_errors
 
@@ -135,70 +135,6 @@ def job_status(job: Job) -> dict[str, Any]:
 
 
 def register(server: MCPServer, services: Services) -> None:
-    @server.tool(structured_output=False)
-    @tool_errors
-    def create_job(
-        images: Annotated[
-            str, Field(description="The absolute path of the folder of photos to reconstruct.")
-        ],
-        prompt: Annotated[str, Field(min_length=1, description="The user's request, verbatim.")],
-        reason: Reason,
-        name: Annotated[str | None, Field(description="Short name for the job id.")] = None,
-        goals: Annotated[
-            tuple[str, ...], Field(description="The user's stated goals, in their words.")
-        ] = (),
-        max_iterations: Annotated[int | None, Field(ge=0)] = DEFAULT_LIMITS.max_iterations,
-        max_wall_clock_hours: Annotated[float | None, Field(ge=0)] = (
-            DEFAULT_LIMITS.max_wall_clock.total_seconds() / 3600
-            if DEFAULT_LIMITS.max_wall_clock
-            else None
-        ),
-        max_gpu_hours: Annotated[float | None, Field(ge=0)] = DEFAULT_LIMITS.max_gpu_hours,
-        token_budget: Annotated[int | None, Field(ge=0, description="Advisory.")] = None,
-        image_budget: Annotated[int | None, Field(ge=0, description="Advisory.")] = None,
-        ask_threshold_hours: Annotated[
-            float | None, Field(ge=0, description="Ask before runs estimated above this.")
-        ] = None,
-        plateau_length: Annotated[int, Field(ge=1)] = 3,
-    ) -> dict[str, Any]:
-        """Create a job over a folder of photos and prepare its capture: inspect it, make
-        working copies and record the 'all' selection. Hard limits (iterations, wall clock,
-        GPU hours) are enforced by the server; the token and image budgets are advisory."""
-        folder = Path(images).expanduser()
-        if not folder.is_absolute():
-            raise ToolError(
-                f"images must be an absolute path (the server runs in {Path.cwd()}, so "
-                f"{images!r} would mean {Path.cwd() / folder}); give the folder's full path"
-            )
-        earlier = [r.id for r in job_records(services.jobs_root, folder)]
-        limits = BudgetLimits(
-            max_iterations=max_iterations,
-            max_wall_clock=(
-                None if max_wall_clock_hours is None else timedelta(hours=max_wall_clock_hours)
-            ),
-            max_gpu_hours=max_gpu_hours,
-            token_budget=token_budget,
-            image_budget=image_budget,
-        )
-        job, capture = services.experiments.create_job_with_capture(
-            folder,
-            prompt=prompt,
-            limits=limits,
-            name=name,
-            goals=goals,
-            ask_threshold_hours=ask_threshold_hours,
-            plateau_length=plateau_length,
-            actor="agent",
-            reason=reason,
-        )
-        return {
-            "job": job.id,
-            "directory": str(job.paths.root),
-            "budget": budget_lines(job),
-            "capture": capture_summary(capture),
-            "earlier_jobs_over_this_folder": earlier,
-        }
-
     @server.tool(structured_output=False, annotations=READ_ONLY)
     @tool_errors
     def list_jobs(

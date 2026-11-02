@@ -1,10 +1,12 @@
 """Evaluation tools: object frames, evidence, reprojection, renders, comparison and goals (spec 6).
 
-Evidence is numbers-first: `get_evidence` defaults to tier 1 (metrics and deltas from the parent,
-reprojection scores, artefacts with their hashes, the failure), computed over all the data at no
-image cost. Images come only on request, one budgeted image per call: the fixed-view sheet
-(`get_evidence` tier 2), a reprojection sample (`get_reprojection`), chosen views
-(`render_view`), a same-view pair of two experiments (`show_render_pair`).
+Evidence is numbers-first: tier 1 (metrics and deltas from the parent, reprojection scores,
+artefacts with their hashes, the failure) is computed over all the data at no image cost.
+`get_evidence` defaults to it for a camera solve (S1), and to tier 2, which adds the fixed-view
+sheet (one budgeted image, once per frame and solve), for a run that built a mesh or dense cloud;
+a default tier 2 falls back to tier 1, with a note, when rendering is refused (a live run). Other
+images come only on request, one budgeted image per call: a reprojection sample
+(`get_reprojection`), chosen views (`render_view`), a same-view pair (`show_render_pair`).
 
 Collecting an experiment's numbers locates its outputs from its run plan, measures on-object
 shares against the accepted Object Frame when it is of the same solve, and, for a Meshroom run
@@ -298,6 +300,13 @@ def _fused(evidence: Evidence | None) -> Artefact | None:
     return next((a for a in evidence.artefacts if a.role == "fused_dense_cloud"), None)
 
 
+def built_surface(located: Located, evidence: Evidence) -> bool:
+    """Whether the run made a mesh or a dense cloud (fused, Meshroom's or OpenMVS's)."""
+    outputs = located.outputs
+    made = (outputs.mesh, outputs.textured_mesh, outputs.dense_cloud_abc, outputs.dense_cloud_ply)
+    return any(p is not None for p in made) or _fused(evidence) is not None
+
+
 def load_points(
     job: Job, located: Located, evidence: Evidence | None, source: PointsSource
 ) -> tuple[PointCloud, str]:
@@ -349,6 +358,19 @@ def view_frame(job: Job, located: Located, frame: ObjectFrame | None) -> ViewFra
 def register(server: MCPServer, services: Services) -> None:
     install = services.experiments.install
 
+    def render_refusal(gpu_while_running: bool) -> str | None:
+        """Why a render would be refused now (no renderer, or a live run), if it would."""
+        if services.renderer is None:
+            return "this server has no renderer, so it cannot draw images"
+        live = live_engine_jobs(services.jobs_root)
+        if live and services.software_renderer is None and not gpu_while_running:
+            return (
+                f"an engine run is live (job {', '.join(live)}); rendering on the GPU beside it "
+                "can run the run out of GPU memory. Wait for it (wait_for_experiment), or call "
+                "again with gpu_while_running=true to accept that risk"
+            )
+        return None
+
     @contextmanager
     def renderer(job: Job, gpu_while_running: bool) -> Iterator[tuple[SceneRenderer, str]]:
         """A renderer for one call, and where it draws.
@@ -358,19 +380,15 @@ def register(server: MCPServer, services: Services) -> None:
         beside a running DepthMap can run it out of GPU memory on a small card). The GPU lock
         is held shared while drawing on the GPU, so a segmenter never overlaps it.
         """
-        if services.renderer is None:
-            raise ToolError("this server has no renderer, so it cannot draw images")
+        refused = render_refusal(gpu_while_running)
+        if refused is not None:
+            raise ToolError(refused)
+        assert services.renderer is not None
         live = live_engine_jobs(services.jobs_root)
         if live and services.software_renderer is not None:
             with services.software_renderer() as made:
                 yield made, f"software (an engine run is live: job {', '.join(live)})"
             return
-        if live and not gpu_while_running:
-            raise ToolError(
-                f"an engine run is live (job {', '.join(live)}); rendering on the GPU beside it "
-                "can run the run out of GPU memory. Wait for it (wait_for_experiment), or call "
-                "again with gpu_while_running=true to accept that risk"
-            )
         fd = try_gpu_lock(job.paths.gpu_lock_file, exclusive=False)
         if fd is None:
             raise ToolError(
@@ -559,13 +577,15 @@ def register(server: MCPServer, services: Services) -> None:
         experiment: ExperimentId,
         reason: Reason,
         tier: Annotated[
-            Tier,
+            Tier | None,
             Field(
-                description="1: numbers only (default, no image). 2: also the fixed-view "
-                "sheet of mesh and points (one image, rendered if not yet shown on the "
-                "current frame). 3: also list targeted images already taken."
+                description="1: numbers only (no image). 2: also the fixed-view sheet of mesh "
+                "and points (one image, rendered if not yet shown on the current frame). 3: "
+                "also list targeted images already taken. Default: 2 for a run that built a "
+                "surface (a mesh or dense cloud: S2-S4, either engine), 1 for a camera solve "
+                "(S1); a default 2 falls back to 1 when rendering is refused."
             ),
-        ] = 1,
+        ] = None,
         refresh: Annotated[
             bool, Field(description="Measure the outputs again even if nothing changed.")
         ] = False,
@@ -585,12 +605,17 @@ def register(server: MCPServer, services: Services) -> None:
         """An experiment's evidence, numbers first: stage metrics and their deltas from the
         parent, reprojection scores, artefacts (mesh, dense and fused clouds) and the failure,
         computed over all the data. Collected (and ledgered) when first asked or when the
-        accepted frame changes. Images only at tier 2."""
+        accepted frame changes. By default a run that built a surface also brings its
+        fixed-view sheet (tier 2, once per frame and solve); a camera solve brings numbers
+        only."""
         job = services.job(job_id)
         located = locate(job, experiment)
         evidence, notes = current_evidence(
             job, located, reason, refresh=refresh, fuse=fuse_depth_maps
         )
+        defaulted = tier is None
+        if tier is None:
+            tier = 2 if built_surface(located, evidence) else 1
         if tier < 2:
             return {**evidence_summary(job, evidence, tier), "notes": notes}
         frame = frame_of(job, located, None)
@@ -602,6 +627,10 @@ def register(server: MCPServer, services: Services) -> None:
                 "sent. Pass rerender=true to see them again (one image)"
             )
             return {**evidence_summary(job, evidence, tier), "notes": notes}
+        refused = render_refusal(gpu_while_running) if defaulted else None
+        if refused is not None:
+            notes.append(f"numbers only (tier 1), not the default sheet (tier 2): {refused}")
+            return {**evidence_summary(job, evidence, 1), "notes": notes}
         mesh = points = None
         sources = []
         if located.outputs.mesh is not None:

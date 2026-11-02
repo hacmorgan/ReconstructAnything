@@ -44,10 +44,14 @@ def test_the_playbook_covers(section: str) -> None:
     assert section in playbook()
 
 
-def test_the_playbook_says_numbers_first_and_how_to_ask() -> None:
+def test_the_playbook_says_the_evidence_default_and_how_to_ask() -> None:
     text = playbook()
-    # Evidence tiers: numbers first (the implemented default), images on request.
-    assert "`get_evidence`, the default tier 1" in text
+    # Spec 5.1: the default tier follows the stage, and falls back while a run is live.
+    assert "tier 1 for a camera solve (S1)" in text
+    assert "tier 2 for any run that built a mesh or dense cloud" in text
+    assert "While an engine run\nis live" in text
+    # Limits above the defaults, and a second open job, are the user's.
+    assert "Limits above the defaults are the user's" in text and "`request` it gave" in text
     # Spec 4.3: the hard rules, then the advisory ones.
     for rule in (
         "Over budget needs approval",
@@ -96,5 +100,10 @@ def test_every_tool_the_playbook_names_exists(client: McpClient) -> None:
         "approved",
         "dense_engine",
         "openmvs",
+        "tier",
+        "gpu_while_running",
+        "user_answer",
+        "decision",
+        "request",
     }
     assert named - not_tools <= tools, sorted(named - not_tools - tools)

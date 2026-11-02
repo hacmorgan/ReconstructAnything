@@ -9,6 +9,7 @@ from reconstruct_anything.experiments import get_experiment
 from reconstruct_anything.experiments.service import DEFAULT_LIMITS
 from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, build_server
+from reconstruct_anything.storage.retention import JOB_ENDED
 
 MUTATING = {
     "create_job",
@@ -148,10 +149,17 @@ def test_an_unknown_job_names_the_known_ones(client: McpClient, job_id: str) -> 
     assert job_id in text and "list_jobs" in text
 
 
+def _end(jobs_root: Path, job_id: str) -> None:
+    job = Job.open(jobs_root, job_id)
+    with job.locked():
+        job.log_event("agent", JOB_ENDED, "done", {"outcome": "satisfied", "best": None})
+
+
 def test_list_jobs_filters_by_capture(
-    client: McpClient, make_job, capture: Path, tmp_path: Path
+    client: McpClient, make_job, capture: Path, tmp_path: Path, jobs_root: Path
 ) -> None:
     first = make_job(name="one")
+    _end(jobs_root, first)  # else a second job over the capture needs the user's approval
     second = make_job(name="two")
 
     listed = client.ok("list_jobs")
@@ -212,12 +220,13 @@ def test_open_job_records_the_end_of_a_run_that_finished_while_no_server_watched
 
 
 def test_images_must_be_an_absolute_path_and_earlier_jobs_are_named(
-    client: McpClient, make_job, capture: Path
+    client: McpClient, make_job, capture: Path, jobs_root: Path
 ) -> None:
     text = client.error("create_job", images="capture", prompt="p", reason="r")
     assert "absolute path" in text and str(Path.cwd() / "capture") in text
 
     first = make_job(name="first")
+    _end(jobs_root, first)
     again = client.ok("create_job", images=str(capture), prompt="p", reason="r")
     assert again["earlier_jobs_over_this_folder"] == [first]
 

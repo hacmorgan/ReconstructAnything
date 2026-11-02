@@ -66,7 +66,7 @@ def test_evidence_is_numbers_first_and_collected_once(
     preview = _ran(client, job_id, stage="S2", parent=sparse)
 
     result = client.call(
-        "get_evidence", job_id=job_id, experiment=preview, reason="did the preview mesh?"
+        "get_evidence", job_id=job_id, experiment=preview, reason="did the preview mesh?", tier=1
     )
 
     assert not result.is_error, text_of(result)
@@ -84,11 +84,11 @@ def test_evidence_is_numbers_first_and_collected_once(
         "did the preview mesh?",
     )
 
-    again = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="again")
+    again = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="again", tier=1)
     assert again["evidence"] == evidence["evidence"]
     assert len(_job(jobs_root, job_id).ledger.entries()) == len(entries)
     refreshed = client.ok(
-        "get_evidence", job_id=job_id, experiment=preview, reason="r", refresh=True
+        "get_evidence", job_id=job_id, experiment=preview, reason="r", refresh=True, tier=1
     )
     assert refreshed["evidence"] > evidence["evidence"]
 
@@ -164,6 +164,62 @@ def test_tier_2_shows_the_fixed_views_once(
     )
     assert len(images_of(rerendered)) == 1
     assert [r["id"] for r in parsed(text_of(rerendered))["renders"]] == ["render-1", "render-2"]
+
+
+def test_the_default_tier_is_numbers_for_a_solve_and_the_sheet_for_a_surface(
+    client: McpClient, job_id: str, no_fusion
+) -> None:
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+
+    solve = client.call("get_evidence", job_id=job_id, experiment=sparse, reason="r")
+    surface = client.call("get_evidence", job_id=job_id, experiment=preview, reason="r")
+
+    assert images_of(solve) == [] and parsed(text_of(solve))["tier"] == 1
+    assert len(images_of(surface)) == 1
+    details = parsed(text_of(surface))
+    assert details["tier"] == 2 and _used(details) == (1, 19)
+    (render,) = details["renders"]
+    assert render["sources"] == ["mesh:meshroom"]
+    # Once per frame and solve, as an explicit tier 2.
+    again = client.call("get_evidence", job_id=job_id, experiment=preview, reason="r")
+    assert images_of(again) == []
+    assert any("already shown" in n for n in parsed(text_of(again))["notes"])
+
+
+def test_an_explicit_tier_overrides_the_default(client: McpClient, job_id: str, no_fusion) -> None:
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+
+    numbers = client.call("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    sheet = client.call("get_evidence", job_id=job_id, experiment=sparse, reason="r", tier=2)
+
+    assert images_of(numbers) == [] and parsed(text_of(numbers))["tier"] == 1
+    assert len(images_of(sheet)) == 1
+
+
+def test_a_default_sheet_falls_back_to_numbers_while_a_run_is_live(
+    client: McpClient, job_id: str, jobs_root: Path, no_fusion
+) -> None:
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    held = try_run_lock(_job(jobs_root, job_id).paths.run_lock_file)
+    assert held is not None
+    try:
+        result = client.call("get_evidence", job_id=job_id, experiment=preview, reason="r")
+        risked = client.call(
+            "get_evidence", job_id=job_id, experiment=preview, reason="r", gpu_while_running=True
+        )
+    finally:
+        os.close(held)
+
+    assert not result.is_error, text_of(result)
+    assert images_of(result) == []
+    details = parsed(text_of(result))
+    assert details["tier"] == 1 and "renders" not in details
+    (note,) = [n for n in details["notes"] if "not the default sheet" in n]
+    assert f"an engine run is live (job {job_id})" in note
+    assert len(images_of(risked)) == 1
 
 
 def test_object_frames_are_proposed_adjusted_and_accepted(
@@ -477,8 +533,8 @@ def test_a_missing_fused_cloud_is_made_when_fusion_becomes_possible(
     monkeypatch.setattr(tools_evaluation, "fuse_run", broken)
     sparse = _ran(client, job_id)
     preview = _ran(client, job_id, stage="S2", parent=sparse)
-    first = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r")
-    again = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r")
+    first = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    again = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
     assert again["evidence"] == first["evidence"]
     assert again["notes"] == ["no fused dense cloud: DepthMapFilter_1 is ERROR (test)"]
 
