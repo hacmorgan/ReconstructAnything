@@ -105,5 +105,6 @@ def test_every_tool_the_playbook_names_exists(client: McpClient) -> None:
         "user_answer",
         "decision",
         "request",
+        "limits",
     }
     assert named - not_tools <= tools, sorted(named - not_tools - tools)

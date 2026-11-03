@@ -48,8 +48,8 @@ budget. Proposing an experiment never runs it; starting one enforces the hard ru
 at once, then wait with a timeout. get_evidence defaults to numbers (tier 1) for a camera \
 solve and adds one fixed-view sheet (tier 2) for a run that built a surface; other images only \
 on request. Approvals are the user's: request_approval asks them in a dialog where the client \
-supports it, and create_job asks before limits above the defaults or a second open job over \
-the same photos. Cut per-object deliverables before end_job, which prunes and writes the \
+supports it, and create_job asks before limits above the defaults or a fresh budget over \
+photos another job covers. Cut per-object deliverables before end_job, which prunes and writes the \
 report. The `reconstruct` prompt holds the full playbook. Resources: recipes://library, \
 recipes://{recipe_id}, jobs://{job_id}/ledger and jobs://{job_id}/report."""
 

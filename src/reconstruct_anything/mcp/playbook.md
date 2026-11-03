@@ -61,10 +61,12 @@ budget.
 - **Limits above the defaults are the user's.** `create_job` with every hard limit at or below
   its default (20 iterations, 8 wall-clock hours, 4 GPU-hours) creates the job at once. Asking
   for more, or for none (null), asks the user, as `request_approval` does; not approved, the
-  job is still created with the default limits, and the result says so. Ask for more only when
-  the user's goals call for it, and say why in the reason: the user sees it. A second job over
-  photos that already have an open job also needs approval; declined, it is refused, so
-  continue in the open job (`open_job`). Without a dialog, `create_job` creates nothing and
+  job is still created, with each raised limit at its default (`limits` in the result gives
+  each one). Ask for more only when the user's goals call for it, and say why in the reason:
+  the user sees it. A second job over photos that already have an open job also needs
+  approval; declined, it is refused, so continue in the open job (`open_job`). So does a fresh
+  job after the last one over the photos ended with a hard limit used up or a declined
+  approval: ending a job is not a way to a new budget. Without a dialog, `create_job` creates nothing and
   returns the question: relay it, then call `create_job` again with the same arguments plus
   `user_answer` (verbatim), `decision` and the `request` it gave.
 - **The image budget** is advisory: every image-returning tool reports `images_used` and

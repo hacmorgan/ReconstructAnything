@@ -119,8 +119,8 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
     job covers it) and ask the agent to create a job over it with `max_iterations` 50 and no
     GPU-hour limit. Check the dialog names the folder, each limit against its default
     ("iterations: 50 (default 20), above the default", "GPU-hours: unlimited (default 4)") and
-    the agent's reason. Decline: the job is still created, with `limits: defaults` and a note in
-    the result, and its ledger ends with `approval.recorded`, actor `user`, `decision:
+    the agent's reason. Decline: the job is still created, with `raised_limits: "each raised
+    limit at its default"`, the resulting `limits` and a note in the result, and its ledger ends with `approval.recorded`, actor `user`, `decision:
     declined`. Then ask for another job over the first folder with default limits: the dialog
     asks about a second open job and names the step-5 job. Decline: no job is created, the
     result points at the step-5 job, and the decline is in that job's ledger. A job with every

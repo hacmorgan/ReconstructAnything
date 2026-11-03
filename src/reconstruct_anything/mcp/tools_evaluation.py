@@ -17,6 +17,7 @@ measured against changes, or on request.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -101,6 +102,10 @@ FrameVersion = Annotated[
 Geometry = Literal["mesh", "points", "both"]
 PointsSource = Literal["auto", "fused", "dense", "sparse"]
 WORST_SHOWN = 3
+logger = logging.getLogger(__name__)
+SEGMENTER_ON_GPU = (
+    "a segmenter holds the GPU (a mask set being refined); call again once the mask set is made"
+)
 GpuWhileRunning = Annotated[
     bool,
     Field(
@@ -301,9 +306,10 @@ def _fused(evidence: Evidence | None) -> Artefact | None:
 
 
 def built_surface(located: Located, evidence: Evidence) -> bool:
-    """Whether the run made a mesh or a dense cloud (fused, Meshroom's or OpenMVS's)."""
+    """Whether the run made a surface the fixed-view sheet can draw: a mesh, OpenMVS's dense
+    cloud or the fused cloud. Meshroom's densePointCloud.abc is not drawn, so it does not count."""
     outputs = located.outputs
-    made = (outputs.mesh, outputs.textured_mesh, outputs.dense_cloud_abc, outputs.dense_cloud_ply)
+    made = (outputs.mesh, outputs.textured_mesh, outputs.dense_cloud_ply)
     return any(p is not None for p in made) or _fused(evidence) is not None
 
 
@@ -358,17 +364,24 @@ def view_frame(job: Job, located: Located, frame: ObjectFrame | None) -> ViewFra
 def register(server: MCPServer, services: Services) -> None:
     install = services.experiments.install
 
-    def render_refusal(gpu_while_running: bool) -> str | None:
-        """Why a render would be refused now (no renderer, or a live run), if it would."""
+    def render_refusal(job: Job, gpu_while_running: bool) -> str | None:
+        """Why a render would be refused now (no renderer, a live run, a segmenter on the GPU),
+        if it would. The GPU lock is only probed: `renderer` takes it to draw."""
         if services.renderer is None:
             return "this server has no renderer, so it cannot draw images"
         live = live_engine_jobs(services.jobs_root)
-        if live and services.software_renderer is None and not gpu_while_running:
+        if live and services.software_renderer is not None:
+            return None
+        if live and not gpu_while_running:
             return (
                 f"an engine run is live (job {', '.join(live)}); rendering on the GPU beside it "
                 "can run the run out of GPU memory. Wait for it (wait_for_experiment), or call "
                 "again with gpu_while_running=true to accept that risk"
             )
+        fd = try_gpu_lock(job.paths.gpu_lock_file, exclusive=False)
+        if fd is None:
+            return SEGMENTER_ON_GPU
+        os.close(fd)
         return None
 
     @contextmanager
@@ -380,7 +393,7 @@ def register(server: MCPServer, services: Services) -> None:
         beside a running DepthMap can run it out of GPU memory on a small card). The GPU lock
         is held shared while drawing on the GPU, so a segmenter never overlaps it.
         """
-        refused = render_refusal(gpu_while_running)
+        refused = render_refusal(job, gpu_while_running)
         if refused is not None:
             raise ToolError(refused)
         assert services.renderer is not None
@@ -391,10 +404,7 @@ def register(server: MCPServer, services: Services) -> None:
             return
         fd = try_gpu_lock(job.paths.gpu_lock_file, exclusive=False)
         if fd is None:
-            raise ToolError(
-                "a segmenter holds the GPU (a mask set being refined); call again once the "
-                "mask set is made"
-            )
+            raise ToolError(SEGMENTER_ON_GPU)
         try:
             with services.renderer() as made:
                 yield (
@@ -627,30 +637,44 @@ def register(server: MCPServer, services: Services) -> None:
                 "sent. Pass rerender=true to see them again (one image)"
             )
             return {**evidence_summary(job, evidence, tier), "notes": notes}
-        refused = render_refusal(gpu_while_running) if defaulted else None
-        if refused is not None:
-            notes.append(f"numbers only (tier 1), not the default sheet (tier 2): {refused}")
-            return {**evidence_summary(job, evidence, 1), "notes": notes}
-        mesh = points = None
-        sources = []
-        if located.outputs.mesh is not None:
-            mesh, key = load_mesh(located)
-            sources.append(key)
-        dense = _fused(evidence) is not None or located.outputs.dense_cloud_ply is not None
-        if located.outputs.mesh is None or dense:
-            points, key = load_points(job, located, evidence, "auto")
-            sources.append(key)
-        with renderer(job, gpu_while_running) as (drawing, rendered_on):
-            sheet = render_view_sheet(
-                job,
-                drawing,
-                view_frame(job, located, frame),
-                mesh=mesh,
-                points=points,
-                experiment=experiment,
-                max_side=max_side,
-                reason=reason,
-            )
+
+        def draw() -> tuple[Any, list[str], str]:
+            mesh = points = None
+            sources = []
+            if located.outputs.mesh is not None:
+                mesh, key = load_mesh(located)
+                sources.append(key)
+            dense = _fused(evidence) is not None or located.outputs.dense_cloud_ply is not None
+            if located.outputs.mesh is None or dense:
+                points, key = load_points(job, located, evidence, "auto")
+                sources.append(key)
+            with renderer(job, gpu_while_running) as (drawing, rendered_on):
+                sheet = render_view_sheet(
+                    job,
+                    drawing,
+                    view_frame(job, located, frame),
+                    mesh=mesh,
+                    points=points,
+                    experiment=experiment,
+                    max_side=max_side,
+                    reason=reason,
+                )
+            return sheet, sources, rendered_on
+
+        if not defaulted:
+            sheet, sources, rendered_on = draw()
+        else:
+            # Asked for no tier, the agent still gets the numbers when the sheet cannot be made.
+            why = render_refusal(job, gpu_while_running)
+            if why is None:
+                try:
+                    sheet, sources, rendered_on = draw()
+                except Exception as err:
+                    logger.warning("default fixed-view sheet not made: %s", err, exc_info=True)
+                    why = str(err) or type(err).__name__
+            if why is not None:
+                notes.append(f"numbers only (tier 1), not the default sheet (tier 2): {why}")
+                return {**evidence_summary(job, evidence, 1), "notes": notes}
         evidence = attach_views(
             job, experiment, sheet, frame_version=version, sources=sources, reason=reason
         )

@@ -21,12 +21,14 @@ here); every other domain call here takes the lock itself, so none is called und
 
 from __future__ import annotations
 
+import fcntl
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -145,17 +147,69 @@ def job_records(jobs_root: Path, data_path: Path | None = None) -> tuple[JobReco
     return tuple(found)
 
 
-def open_job_records(jobs_root: Path, data_path: Path) -> tuple[JobRecord, ...]:
-    """The jobs over the capture at `data_path` that have not ended, oldest first."""
+class FolderJob(BaseModel):
+    """A job over a capture, as a new job over the same capture must consider it."""
+
+    model_config = _MODEL_CONFIG
+
+    record: JobRecord
+    # "unreadable": job.json names the capture but the job could not be opened or its ledger
+    # read, so whether it ended is unknown.
+    state: Literal["open", "ended", "unreadable"]
+    # Hard limits with nothing left (BudgetLimits field names' budget-line names).
+    used_up: tuple[str, ...] = ()
+    # The subject of the job's last approval, when that was a decline.
+    last_declined: str | None = None
+
+
+def _used_up(job: Job) -> tuple[str, ...]:
+    return tuple(
+        line.name
+        for line in job.record.budget.summary()
+        if line.hard
+        and line.remaining is not None
+        and line.remaining <= (timedelta(0) if isinstance(line.remaining, timedelta) else 0)
+    )
+
+
+def folder_jobs(jobs_root: Path, data_path: Path) -> tuple[FolderJob, ...]:
+    """The jobs over the capture at `data_path`, oldest first, with what a new job needs to
+    know of each. A job.json that cannot be parsed names no capture, so it is not among them."""
     found = []
     for record in job_records(jobs_root, data_path):
         try:
             job = Job.open(jobs_root.expanduser(), record.id, read_only=True)
+            ended = retention(job).ended is not None
         except (OSError, ValueError, JobStateError):
+            found.append(FolderJob(record=record, state="unreadable"))
             continue
-        if retention(job).ended is None:
-            found.append(record)
+        approvals = job.record.approvals
+        declined = (
+            approvals[-1].subject if approvals and approvals[-1].decision == "declined" else None
+        )
+        found.append(
+            FolderJob(
+                record=job.record,
+                state="ended" if ended else "open",
+                used_up=_used_up(job),
+                last_declined=declined,
+            )
+        )
     return tuple(found)
+
+
+@contextmanager
+def creation_lock(jobs_root: Path) -> Iterator[None]:
+    """Held while a new job's checks against the jobs over its capture, and its creation, run,
+    so two creations over one capture cannot both pass the checks."""
+    root = jobs_root.expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".create.lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def find_jobs(jobs_root: Path, data_path: Path) -> tuple[str, ...]:

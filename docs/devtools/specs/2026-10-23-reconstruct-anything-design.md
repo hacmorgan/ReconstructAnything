@@ -79,10 +79,15 @@ ledger of experiments, recorded approvals, and the final **Report**.
   approves others. Creating a Job whose every hard limit is at or below its default needs no
   question. Limits above the defaults, or none, are the user's to approve (decided 2026-11-03),
   asked as other approvals are (6, Approvals); not approved, the Job is still created, with each
-  raised limit at its default. A second open (not ended) Job over the same photos also needs
-  approval, since it would bring a fresh budget; not approved, it is refused and the agent
-  continues in the open Job, on which the decline is recorded. No tool raises the limits of an
-  existing Job. Each decision is recorded with the question shown, so the Report lists it.
+  raised limit at its default. A new Job also needs approval when it would bring a fresh budget
+  round an existing one: a second open Job over the same photos (one not ended, or whose records
+  cannot be read, which counts as open and is named), or a Job after the most recent one over
+  them ended with a hard limit used up or with a declined approval as its last decision. Not
+  approved, it is refused and the decline is recorded on that Job (the open one, else the ended
+  one). No tool raises the limits of an existing Job. Each decision is recorded with the question
+  shown, so the Report lists it; a new Job starts within the defaults and gets raised limits only
+  after their approval is recorded. The checks and the creation hold a creation lock, so two
+  creations over the same photos cannot both pass them.
 - All Job state lives on disk under a job directory. A Job is resumable from a fresh agent session.
 
 ### 3.2 Capture

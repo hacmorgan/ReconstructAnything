@@ -72,9 +72,10 @@ playbook, end-to-end runs and coverage include it.
     creates silently. Limits above them, or unlimited, are asked through the approvals dialog
     (or relayed: nothing is created until `create_job` is called again with the verbatim reply,
     the decision and the returned `request` token). Not approved, each raised limit falls back to
-    its default. A second open job over the same photos also needs approval; not approved, it is
-    refused and the decline is recorded on the open job. No tool raises an existing job's
-    limits. Spec 3.1 and 4.3.
+    its default. A second open job over the same photos also needs approval, as does a fresh
+    job after the last one over them ended with a hard limit used up or a declined approval;
+    not approved, it is refused and the decline is recorded on that job. No tool raises an
+    existing job's limits. Spec 3.1 and 4.3.
   - **Default evidence tier by stage**: `get_evidence` defaults to tier 1 for S1 and tier 2 for
     a run that built a mesh or dense cloud; an explicit tier wins; a default tier 2 falls back to
     tier 1 with a note while rendering is refused (a live run). Spec 5.1 updated, so it and this

@@ -2,6 +2,7 @@ import os
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from splat import SplatRenderer
 
 from reconstruct_anything.evaluation.dense_cloud import FusedOutput, FusionError, write_ply
 from reconstruct_anything.evaluation.evidence import latest_evidence
+from reconstruct_anything.evaluation.outputs import RunOutputs
 from reconstruct_anything.experiments import ExperimentState, get_experiment
 from reconstruct_anything.experiments._procs import try_gpu_lock, try_run_lock
 from reconstruct_anything.job import Job
@@ -220,6 +222,57 @@ def test_a_default_sheet_falls_back_to_numbers_while_a_run_is_live(
     (note,) = [n for n in details["notes"] if "not the default sheet" in n]
     assert f"an engine run is live (job {job_id})" in note
     assert len(images_of(risked)) == 1
+
+
+def test_a_default_sheet_falls_back_to_numbers_while_a_segmenter_holds_the_gpu(
+    client: McpClient, job_id: str, jobs_root: Path, no_fusion
+) -> None:
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    held = try_gpu_lock(_job(jobs_root, job_id).paths.gpu_lock_file, exclusive=True)
+    assert held is not None
+    try:
+        result = client.call("get_evidence", job_id=job_id, experiment=preview, reason="r")
+    finally:
+        os.close(held)
+
+    assert not result.is_error, text_of(result)
+    details = parsed(text_of(result))
+    assert details["tier"] == 1 and images_of(result) == []
+    assert any("not the default sheet" in n and "segmenter" in n for n in details["notes"])
+
+
+def test_a_default_sheet_falls_back_to_numbers_when_the_mesh_cannot_be_read(
+    client: McpClient, job_id: str, jobs_root: Path, no_fusion
+) -> None:
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    numbers = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    (mesh,) = [a for a in numbers["artefacts"] if a["key"] == "mesh:meshroom"]
+    path = Path(mesh["path"])
+    path = path if path.is_absolute() else jobs_root / job_id / path
+    path.chmod(0)
+
+    result = client.call("get_evidence", job_id=job_id, experiment=preview, reason="r")
+
+    assert not result.is_error, text_of(result)
+    details = parsed(text_of(result))
+    assert details["tier"] == 1 and images_of(result) == []
+    assert any("not the default sheet" in n for n in details["notes"])
+    explicit = client.call("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=2)
+    path.chmod(0o644)
+    assert explicit.is_error
+
+
+def test_only_what_the_sheet_can_draw_counts_as_a_surface(tmp_path: Path) -> None:
+    def surface(**outputs) -> bool:
+        located = SimpleNamespace(outputs=RunOutputs(**outputs))
+        return tools_evaluation.built_surface(located, SimpleNamespace(artefacts=()))
+
+    assert not surface(dense_cloud_abc=tmp_path / "densePointCloud.abc")
+    assert surface(mesh=tmp_path / "mesh.obj")
+    assert surface(textured_mesh=tmp_path / "texturedMesh.obj")
+    assert surface(dense_cloud_ply=tmp_path / "scene_dense.ply")
 
 
 def test_object_frames_are_proposed_adjusted_and_accepted(
