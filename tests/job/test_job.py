@@ -86,13 +86,23 @@ def test_name_overrides_data_folder_in_id(jobs_root: Path) -> None:
     assert job.id.endswith("-my-run-v2")
 
 
-def test_creating_over_an_existing_job_fails(jobs_root: Path) -> None:
+def test_jobs_created_in_the_same_second_get_distinct_ids(jobs_root: Path) -> None:
     def fixed() -> datetime:
         return datetime(2026, 1, 1, tzinfo=UTC)
 
-    Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), clock=fixed)
-    with pytest.raises(FileExistsError):
-        Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), clock=fixed)
+    jobs = [Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), clock=fixed) for _ in "abc"]
+
+    assert [j.id for j in jobs] == [
+        "20260101-000000-x",
+        "20260101-000000-x-2",
+        "20260101-000000-x-3",
+    ]
+    assert Job.open(jobs_root, jobs[2].id, clock=fixed).record.id == jobs[2].id
+    long_name = "n" * 40
+    first = Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), name=long_name, clock=fixed)
+    second = Job.create(jobs_root, prompt="p", data_path=Path("/d/x"), name=long_name, clock=fixed)
+    assert second.id == first.id + "-2"
+    assert Job.open(jobs_root, second.id).record.id == second.id
 
 
 def test_open_unknown_job_fails(jobs_root: Path) -> None:

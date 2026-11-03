@@ -1,4 +1,5 @@
 import fcntl
+import itertools
 import os
 import re
 import tempfile
@@ -25,7 +26,8 @@ from .ledger import (
 
 ApprovalSource = Literal["user (elicited)", "relayed by agent"]
 
-_JOB_ID = re.compile(r"\d{8}-\d{6}-[a-z0-9-]{1,40}")
+# The slug is at most 40 characters, then "-<n>" when the id was taken in the same second.
+_JOB_ID = re.compile(r"\d{8}-\d{6}-[a-z0-9-]{1,40}(-\d{1,6})?")
 _MODEL_CONFIG = ConfigDict(
     frozen=True, extra="forbid", ser_json_timedelta="float", revalidate_instances="always"
 )
@@ -262,8 +264,17 @@ class Job:
             ask_threshold_hours=ask_threshold_hours,
             plateau_length=plateau_length,
         )
-        paths = JobPaths(_canonical_root(jobs_root) / record.id)
-        paths.root.mkdir(parents=True)  # FileExistsError if the job already exists
+        root = _canonical_root(jobs_root)
+        root.mkdir(parents=True, exist_ok=True)
+        base = record.id
+        for n in itertools.count(2):
+            try:
+                # The atomic claim of the id: a job created in the same second takes the next.
+                (root / record.id).mkdir()
+                break
+            except FileExistsError:
+                record = record.model_copy(update={"id": f"{base}-{n}"})
+        paths = JobPaths(root / record.id)
         job = cls(record, paths, clock)
         details = record.model_dump(mode="json", exclude={"ledger_seq"})
         entry = job.ledger.append(actor, "job.created", reason, details=details)

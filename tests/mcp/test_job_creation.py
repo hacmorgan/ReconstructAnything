@@ -1,5 +1,6 @@
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -414,7 +415,7 @@ def test_a_relayed_answer_to_a_combined_question(
     created = _ok(
         client,
         capture,
-        name="again",  # job ids are to the second: the first job's would be taken
+        name="again",
         max_iterations=60,
         decision="approved",
         user_answer="Yes, both.",
@@ -531,3 +532,19 @@ def test_parallel_creations_over_the_same_photos_make_one_job(
     other = [r for r in results.values() if not r["created"]]
     assert len(made) == 1 and len(other) == 1
     assert "create_job again" in other[0]["why"]
+
+
+def test_two_unnamed_jobs_over_the_same_photos_in_one_second(
+    services: Services, capture: Path, jobs_root: Path, monkeypatch
+) -> None:
+    from reconstruct_anything.job import job as job_module
+
+    fixed = datetime(2026, 11, 3, 12, 0, 0, tzinfo=UTC)
+    make = job_module.make_job_id
+    monkeypatch.setattr(job_module, "make_job_id", lambda _, *args: make(fixed, *args))
+
+    first = _ok(_client(services, None), capture)["job"]
+    second = _ok(_client(services, User()), capture)["job"]
+
+    assert second == first + "-2"
+    assert _jobs(jobs_root) == [first, second]
