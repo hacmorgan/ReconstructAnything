@@ -8,8 +8,11 @@ it); a pane without that exact mark is never touched, so a pane id tmux has reus
 else's pane is safe. `JOB_MARK` names the job it shows. A pane we split but could not mark is
 killed at once; extra marked panes are killed on the next show, so there is only ever one.
 
-The pane goes beside the caller, at least `PANE_MIN_WIDTH` columns wide (the view's legible
-width), or below it when that would leave the caller narrower than `CALLER_MIN_WIDTH`.
+The pane goes beside the caller, at least the view's `MIN_WIDTH` columns wide, or below it, at
+least the view's `MIN_HEIGHT` rows tall, when that would leave the caller narrower than
+`CALLER_MIN_WIDTH`. A caller too small to give the view that and keep `CALLER_MIN_HEIGHT` rows
+gets no pane. A pane id tmux prints is used as a target only when it looks like `%<digits>`:
+an empty `-t` would mean tmux's current pane, which may not be ours.
 
 Opening is serialised per tmux window by an flock, since tool calls run in parallel. A zoomed
 window gets no new pane (a split would unzoom it). A pane or server that is gone means open
@@ -25,6 +28,7 @@ import fcntl
 import hashlib
 import logging
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -36,15 +40,17 @@ from pathlib import Path
 
 from ..experiments._procs import proc_stat
 from .tmux import Tmux, TmuxResult
+from .view import MIN_HEIGHT, MIN_WIDTH
 
 logger = logging.getLogger(__name__)
 
 PANE_MARK = "@reconstruct-anything-pane"
 JOB_MARK = "@reconstruct-anything-job"
 PANE_SHARE = 0.34
-PANE_MIN_WIDTH = 60
 CALLER_MIN_WIDTH = 80
-PANE_HEIGHT = "40%"
+CALLER_MIN_HEIGHT = 10
+PANE_HEIGHT_SHARE = 0.4
+_PANE_ID = re.compile(r"%\d+")
 # Room for the caller query and the lock, then a split, its marks and a cleanup kill at the
 # 2 s tmux timeout each; a tmux that answers takes milliseconds, so this bounds only a slow one.
 DEADLINE_SECONDS = 8.0
@@ -125,6 +131,7 @@ class _Caller:
     window: str
     zoomed: bool
     width: int
+    height: int
     cwd: str | None
 
 
@@ -268,18 +275,28 @@ class PaneHost:
                 "-p",
                 "-t",
                 self._caller,
-                "#{pane_id} #{window_id} #{window_zoomed_flag} #{pane_width} #{pane_pid}",
+                "#{pane_id} #{window_id} #{window_zoomed_flag} #{pane_width} #{pane_height}"
+                " #{pane_pid}",
                 deadline=deadline,
             ),
             f"find pane {self._caller}",
         )
         fields = result.stdout.split()
-        if len(fields) != 5 or fields[0] != self._caller or not fields[3].isdigit():
+        if (
+            len(fields) != 6
+            or fields[0] != self._caller
+            or not fields[3].isdigit()
+            or not fields[4].isdigit()
+        ):
             logger.info("no progress pane: pane %s is gone", self._caller)
             raise _GiveUp
-        _, window, zoomed, width, pane_pid = fields
+        _, window, zoomed, width, height, pane_pid = fields
         return _Caller(
-            window=window, zoomed=zoomed == "1", width=int(width), cwd=_working_directory(pane_pid)
+            window=window,
+            zoomed=zoomed == "1",
+            width=int(width),
+            height=int(height),
+            cwd=_working_directory(pane_pid),
         )
 
     def _find_ours(self, window: str, deadline: float) -> list[_OurPane]:
@@ -300,7 +317,7 @@ class PaneHost:
         panes = []
         for line in result.stdout.splitlines():
             fields = line.split(" ", 4)
-            if len(fields) == 5 and fields[3] == self._mark:
+            if len(fields) == 5 and fields[3] == self._mark and _PANE_ID.fullmatch(fields[0]):
                 panes.append(
                     _OurPane(
                         pane_id=fields[0], window=fields[1], dead=fields[2] != "0", job=fields[4]
@@ -318,11 +335,20 @@ class PaneHost:
     def _split(self, job_id: str, caller: _Caller, deadline: float) -> None:
         # The split, the marks, and killing the pane if the marks fail.
         self._require_time_to_answer(deadline, "open the pane", calls=3)
-        side = max(PANE_MIN_WIDTH, round(caller.width * PANE_SHARE))
+        side = max(MIN_WIDTH, round(caller.width * PANE_SHARE))
         if caller.width - side - 1 >= CALLER_MIN_WIDTH:
             size = ["-h", "-l", str(side)]
         else:
-            size = ["-v", "-l", PANE_HEIGHT]
+            rows = max(MIN_HEIGHT, round(caller.height * PANE_HEIGHT_SHARE))
+            if caller.height - rows - 1 < CALLER_MIN_HEIGHT:
+                logger.info(
+                    "no progress pane: pane %s is too small (%d rows) to give the view %d rows",
+                    self._caller,
+                    caller.height,
+                    rows,
+                )
+                raise _GiveUp
+            size = ["-v", "-l", str(rows)]
         directory = ["-c", caller.cwd.replace("#", "##")] if caller.cwd is not None else []
         result = self._run(
             *("split-window", *size, "-d", "-P", "-F", "#{pane_id}"),
@@ -334,6 +360,9 @@ class PaneHost:
             logger.warning("progress pane: tmux did not answer a split; a pane may have opened")
             raise _GiveUp
         pane = self._check(result, "open the pane").stdout.strip()
+        if not _PANE_ID.fullmatch(pane):
+            logger.warning("progress pane: tmux printed no usable pane id for the split (%r)", pane)
+            raise _GiveUp
         try:
             self._set_marks(pane, job_id, deadline, mark_owner=True)
         except _GiveUp:

@@ -17,9 +17,6 @@ from reconstruct_anything.watch.tmux import Tmux
 
 GB = 10**9
 
-# The developer's own tmux server runs where these tests run. Tests may only reach a private
-# server: `-L ra-test-*` (tests/watch/tmux_server.py) or a socket under pytest's temp dir.
-
 
 @pytest.fixture(autouse=True)
 def no_inherited_tmux(monkeypatch: pytest.MonkeyPatch) -> None:

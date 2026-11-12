@@ -318,7 +318,7 @@ def fake_tmux(tmp_path: Path, split: str) -> Tmux:
         "#!/bin/sh\n"
         'for arg in "$@"; do\n'
         "  case $arg in\n"
-        f'    display-message) echo "%0 @0 0 200 {os.getpid()}"; exit 0;;\n'
+        f'    display-message) echo "%0 @0 0 200 50 {os.getpid()}"; exit 0;;\n'
         "    list-panes) exit 0;;\n"
         f"    split-window) {split};;\n"
         "  esac\n"
@@ -478,7 +478,7 @@ def test_a_pane_that_cannot_be_marked_is_killed(tmp_path, caplog):
         "#!/bin/sh\n"
         'for arg in "$@"; do\n'
         "  case $arg in\n"
-        f'    display-message) echo "%0 @0 0 200 {os.getpid()}"; exit 0;;\n'
+        f'    display-message) echo "%0 @0 0 200 50 {os.getpid()}"; exit 0;;\n'
         "    list-panes) exit 0;;\n"
         "    split-window) echo %7; exit 0;;\n"
         "    set-option) echo 'invalid option' >&2; exit 1;;\n"
@@ -617,3 +617,87 @@ def test_an_unreadable_working_directory_is_logged_for_debugging(caplog):
     with caplog.at_level(logging.DEBUG, logger="reconstruct_anything.watch.pane"):
         assert pane_module._working_directory("0") is None
     assert "no working directory for pid 0" in caplog.text
+
+
+def recording_tmux(tmp_path: Path, split: str) -> tuple[Tmux, Path]:
+    """Like `fake_tmux`, but every call's arguments are appended to a log file."""
+    log = tmp_path / "calls"
+    script = tmp_path / "tmux"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> {log}\n'
+        'for arg in "$@"; do\n'
+        "  case $arg in\n"
+        f'    display-message) echo "%0 @0 0 200 50 {os.getpid()}"; exit 0;;\n'
+        "    list-panes) exit 0;;\n"
+        f"    split-window) {split};;\n"
+        "  esac\n"
+        "done\n"
+    )
+    script.chmod(0o755)
+    tmux = Tmux(
+        socket=None, server_args=("-L", "ra-test-fake"), timeout=0.3, executable=str(script)
+    )
+    return tmux, log
+
+
+@pytest.mark.parametrize("split", ["exit 0", "echo '  '; exit 0", "echo '%7x'; exit 0", "echo 7"])
+def test_a_split_that_prints_no_pane_id_marks_and_kills_nothing(tmp_path, caplog, split):
+    tmux, log = recording_tmux(tmp_path, split)
+    with caplog.at_level(logging.WARNING):
+        PaneHost(tmux, "%0", stub, lock_dir=tmp_path).show("job-a")
+    commands = log.read_text()
+    assert "split-window" in commands
+    assert "set-option" not in commands and "kill-pane" not in commands
+    assert records_at(caplog, logging.WARNING, "pane id")
+
+
+def test_a_split_that_prints_no_pane_id_leaves_other_panes_alone(tmux_server, tmp_path):
+    calls = []
+    real = Tmux.run
+
+    def empty_split(self, *args, deadline):
+        calls.append(args)
+        if "split-window" in args:
+            return pane_module.TmuxResult(ok=True, stdout="")
+        return real(self, *args, deadline=deadline)
+
+    before = tmux_server.panes()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Tmux, "run", empty_split)
+        host(tmux_server, tmp_path).show("job-a")
+
+    assert not [c for c in calls if "set-option" in c or "kill-pane" in c]
+    assert tmux_server.panes() == before
+
+
+def test_a_listed_pane_id_that_is_not_an_id_is_never_a_target(tmp_path):
+    tmux, log = recording_tmux(tmp_path, "echo %7; exit 0")
+    script = Path(tmux.executable)
+    script.write_text(
+        script.read_text().replace(
+            "list-panes) exit 0;;",
+            f'list-panes) echo " @0 0 {os.getpid()} job-a"; exit 0;;',
+        )
+    )
+    PaneHost(tmux, "%0", stub, lock_dir=tmp_path).close()
+    assert "kill-pane" not in log.read_text()
+
+
+@pytest.mark.parametrize("tmux_server", [(120, 40)], indirect=True)
+def test_a_vertical_pane_is_at_least_the_views_minimum_height(tmux_server, tmp_path):
+    host(tmux_server, tmp_path).show("job-a")
+
+    (pane,) = ours(tmux_server)
+    assert pane["pane_width"] == "120" and int(pane["pane_top"]) > 0
+    assert int(tmux_server("display-message", "-p", "-t", pane["pane_id"], "#{pane_height}")) == 20
+
+
+@pytest.mark.parametrize("tmux_server", [(100, 25)], indirect=True)
+def test_a_caller_too_small_for_the_view_gets_no_pane(tmux_server, tmp_path, caplog):
+    with caplog.at_level(logging.INFO):
+        host(tmux_server, tmp_path).show("job-a")
+
+    assert len(tmux_server.panes()) == 1
+    assert records_at(caplog, logging.INFO, "too small")
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
