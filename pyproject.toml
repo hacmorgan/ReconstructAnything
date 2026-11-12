@@ -12,6 +12,7 @@ dependencies = [
     "pillow>=11",
     "pydantic>=2.7",
     "pyyaml>=6.0.3",
+    "rich>=13.9",
     "trimesh>=5",
 ]
 
