@@ -4,6 +4,7 @@ that it never writes."""
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from experiment_helpers import GB, RUN, config, estimate, propose, tree_digest
@@ -22,8 +23,10 @@ from reconstruct_anything.experiments import (
     request_approval,
     start_experiment,
 )
+from reconstruct_anything.experiments.experiment import APPROVAL_RECORDED, APPROVAL_REQUESTED
 from reconstruct_anything.job import RELAYED_QUESTION, Approval, BudgetLimits
 from reconstruct_anything.storage.prune import end_job
+from reconstruct_anything.watch import snapshot as snapshot_module
 from reconstruct_anything.watch.snapshot import (
     SnapshotUnavailable,
     read_gpu,
@@ -302,3 +305,118 @@ def test_the_viewer_does_not_import_the_mcp_package():
         " for m in sys.modules))"
     )
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def test_a_request_made_while_the_snapshot_reads_is_drawn(fresh_job, library, images, monkeypatch):
+    # request_approval lands between the experiments' fold and the ledger read: a fold older than
+    # the entries must not break the snapshot.
+    record = propose(fresh_job, config(library, images))
+    real = snapshot_module.list_experiments
+
+    def racing(job):
+        folded = real(job)
+        request_approval(fresh_job, record.id, estimate(hours=2), reason="ask")
+        return folded
+
+    monkeypatch.setattr(snapshot_module, "list_experiments", racing)
+    snapshot = snap(fresh_job)
+    assert snapshot.experiments[0].id == record.id
+    assert snapshot.waiting_on is not None
+
+
+def test_a_request_the_fold_has_not_seen_reads_without_its_estimate(
+    fresh_job, library, images, monkeypatch
+):
+    record = propose(fresh_job, config(library, images))
+    stale = snapshot_module.list_experiments(fresh_job)
+    request_approval(fresh_job, record.id, estimate(hours=2), reason="ask")
+    monkeypatch.setattr(snapshot_module, "list_experiments", lambda job: stale)
+
+    assert snap(fresh_job).waiting_on == f"your answer: start experiment {record.id}"
+
+
+def test_a_request_for_an_experiment_the_fold_lacks_falls_back_to_the_last_action(
+    fresh_job, library, images, monkeypatch
+):
+    awaiting(fresh_job, library, images)
+    monkeypatch.setattr(snapshot_module, "list_experiments", lambda job: ())
+
+    snapshot = snap(fresh_job)
+    assert snapshot.waiting_on.startswith(f"agent: last action {APPROVAL_REQUESTED}")
+    assert snapshot.experiments == ()
+
+
+def test_an_approval_for_an_experiment_the_fold_lacks_falls_back_to_the_last_action(
+    fresh_job, library, images, monkeypatch
+):
+    experiment_id = awaiting(fresh_job, library, images)
+    decide(fresh_job, experiment_id, "approved")
+    monkeypatch.setattr(snapshot_module, "list_experiments", lambda job: ())
+
+    assert snap(fresh_job).waiting_on.startswith(f"agent: last action {APPROVAL_RECORDED}")
+
+
+def test_a_request_entry_without_an_experiment_falls_back_to_the_last_action(
+    fresh_job, monkeypatch
+):
+    # The fold refuses such an entry; the derivation must not rely on that.
+    fresh_job.log_event("agent", APPROVAL_REQUESTED, "odd", {"subject": "?"})
+    monkeypatch.setattr(snapshot_module, "list_experiments", lambda job: ())
+    assert snap(fresh_job).waiting_on.startswith(f"agent: last action {APPROVAL_REQUESTED}")
+
+
+@pytest.mark.parametrize("error", [KeyError("x"), IndexError("x"), StopIteration()])
+def test_a_lookup_error_while_deriving_is_unavailable(fresh_job, monkeypatch, error):
+    def broken(job):
+        raise error
+
+    monkeypatch.setattr(snapshot_module, "list_experiments", broken)
+    with pytest.raises(SnapshotUnavailable):
+        snap(fresh_job)
+
+
+def test_a_corrupt_run_plan_is_unavailable_and_a_missing_one_is_no_progress(running_job):
+    run_dir = get_experiment(running_job.job, running_job.experiment).run.run_dir
+    plan = Path(run_dir) / "run.json"
+    original = plan.read_bytes()
+    try:
+        plan.write_text('{"experiment": ')
+        with pytest.raises(SnapshotUnavailable):
+            snap(running_job.job)
+        plan.unlink()
+        run = snap(running_job.job).run
+        assert (run.nodes_total, run.current_node) == (0, None)
+    finally:
+        plan.write_bytes(original)
+
+
+def test_a_corrupt_engine_file_is_unavailable(running_job):
+    run_dir = get_experiment(running_job.job, running_job.experiment).run.run_dir
+    engine = Path(run_dir) / "engine.json"
+    original = engine.read_bytes()
+    try:
+        engine.write_text("{")
+        with pytest.raises(SnapshotUnavailable):
+            snap(running_job.job)
+    finally:
+        engine.write_bytes(original)
+
+
+def test_read_gpu_logs_a_failing_driver_once(monkeypatch, tmp_path, caplog):
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text("#!/bin/sh\necho 'driver mismatch' >&2\nexit 9\n")
+    smi.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(snapshot_module, "_gpu_failure_logged", False)
+    with caplog.at_level("WARNING"):
+        assert read_gpu() is None
+        assert read_gpu() is None
+    assert len([r for r in caplog.records if "nvidia-smi failed" in r.message]) == 1
+
+
+def test_read_gpu_without_nvidia_smi_logs_nothing(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(snapshot_module, "_gpu_failure_logged", False)
+    with caplog.at_level("WARNING"):
+        assert read_gpu() is None
+    assert caplog.records == []

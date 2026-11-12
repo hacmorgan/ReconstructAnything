@@ -57,8 +57,8 @@ def _watch(args: argparse.Namespace) -> int:
     from .watch.app import default_job, run_watch
 
     if args.job is None:
-        path = default_job(load_policy(args.config).jobs_root)
-        problem = "no job to watch"
+        path, unreadable = default_job(load_policy(args.config).jobs_root)
+        problem = "no job to watch" + (f" ({unreadable} unreadable)" if unreadable else "")
     else:
         path, problem = _resolve_job(args.job, args.config)
     if path is None:

@@ -147,6 +147,16 @@ def test_cli_watch_without_job_and_no_open_job_is_one(tmp_path, capsys, monkeypa
     assert "no job to watch" in capsys.readouterr().err
 
 
+def test_cli_watch_says_how_many_jobs_could_not_be_read(tmp_path, capsys, monkeypatch):
+    from reconstruct_anything.watch.app import DefaultJob
+
+    monkeypatch.setattr(
+        "reconstruct_anything.watch.app.default_job", lambda root: DefaultJob(None, 2)
+    )
+    assert main(["watch", "--config", str(_config(tmp_path))]) == 1
+    assert "no job to watch (2 unreadable)" in capsys.readouterr().err
+
+
 def _config(tmp_path: Path) -> Path:
     path = tmp_path / "config.toml"
     path.write_text(f'[storage]\nhot_root = "{tmp_path / "hot"}"\n')

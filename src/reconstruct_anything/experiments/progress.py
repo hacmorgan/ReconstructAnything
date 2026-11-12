@@ -2,16 +2,21 @@
 
 `read_progress` is shared by the runner (which reports it to the agent) and `peek_run` (which the
 viewer polls). Reading never writes, signals or takes a lock: unlike `MeshroomRunner.status`, it
-cannot record a run's end or stop a run, so a viewer cannot change an outcome.
+cannot record a run's end or stop a run, so a viewer cannot change an outcome. `peek_run` also
+never imports code a run names (the plan's free-space probe): it measures free space itself, and
+it raises `ValueError` for a run file that is present but unreadable, so the viewer skips that
+tick rather than drawing a run with no progress.
 """
 
 from __future__ import annotations
 
 import socket
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
+from ..storage.policy import disk_free
 from ._procs import process_alive
 from .experiment import Experiment, ExperimentState, Failure, RunResult
 from .node_status import EXCERPT_LINES, SUCCESS, NodeStatus, node_status, tail
@@ -53,7 +58,9 @@ def read_progress(
     *,
     failure: Failure | None = None,
     result: RunResult | None = None,
+    free_space: Callable[[Path], int | None] | None = None,
 ) -> RunProgress:
+    """`free_space` measures the hot root; by default the plan's own probe."""
     statuses = node_statuses(plan)
     cached_starts = dict(plan.cached_starts)
     computed = [
@@ -88,7 +95,7 @@ def read_progress(
         computed=tuple(computed),
         log_excerpt=excerpt,
         elapsed_seconds=elapsed,
-        free_bytes=free_space_function(plan.free_space_probe)(Path(plan.hot_root)),
+        free_bytes=(free_space or free_space_function(plan.free_space_probe))(Path(plan.hot_root)),
         failure=failure,
         result=result,
     )
@@ -96,17 +103,41 @@ def read_progress(
 
 def peek_run(experiment: Experiment, hostname: str | None = None) -> LiveRun:
     """The progress of a RUNNING experiment and whether its engine is still alive, from its run
-    files alone. Not-running experiments, and runs whose files are unreadable, give Nones."""
+    files alone. Not-running experiments, and runs whose files are not written yet, give Nones;
+    a run file that is there but unreadable raises `ValueError`."""
     run = experiment.run
     if experiment.state != ExperimentState.RUNNING or run is None:
         return LiveRun(progress=None, engine_alive=None, elsewhere=None)
     if run.host != (hostname if hostname is not None else socket.gethostname()):
         return LiveRun(progress=None, engine_alive=None, elsewhere=run.host)
     run_dir = Path(run.run_dir)
-    plan = read_model(run_dir / PLAN_FILE, RunPlan)
-    engine = read_model(run_dir / ENGINE_FILE, EngineInfo)
+    plan = _read_present(run_dir / PLAN_FILE, RunPlan)
+    engine = _read_present(run_dir / ENGINE_FILE, EngineInfo)
     alive = (
         None if engine is None else process_alive(engine.pid, engine.start_ticks, engine.boot_id)
     )
-    progress = read_progress(experiment, run_dir, plan, ExperimentState.RUNNING) if plan else None
+    progress = (
+        None
+        if plan is None
+        else read_progress(
+            experiment, run_dir, plan, ExperimentState.RUNNING, free_space=_free_bytes
+        )
+    )
     return LiveRun(progress=progress, engine_alive=alive, elsewhere=None)
+
+
+def _read_present[M: BaseModel](path: Path, model: type[M]) -> M | None:
+    """The file's model, None if it is missing; a file that does not hold one raises
+    `ValueError` (unlike `read_model`, which the runner relies on to treat it as missing)."""
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None
+    return model.model_validate_json(text)
+
+
+def _free_bytes(path: Path) -> int | None:
+    try:
+        return disk_free(path)
+    except OSError:
+        return None

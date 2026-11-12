@@ -4,11 +4,16 @@ Against the fake engine of `test_meshroom_runner`: a live run, then one whose en
 without anyone recording it.
 """
 
+from pathlib import Path
+
+import pytest
 from experiment_helpers import lock_is_free, tree_digest
 from test_meshroom_runner import queue
 
 from reconstruct_anything.experiments import ExperimentState, get_experiment
-from reconstruct_anything.experiments.progress import peek_run
+from reconstruct_anything.experiments import progress as progress_module
+from reconstruct_anything.experiments.progress import peek_run, read_progress
+from reconstruct_anything.experiments.supervisor import PLAN_FILE, RunPlan
 
 
 def peek(running_job, **kwargs):
@@ -55,3 +60,29 @@ def test_peek_of_an_experiment_that_is_not_running(
     experiment_id = queue(job, library, images, small_policy)
     live = peek_run(get_experiment(job, experiment_id))
     assert (live.progress, live.engine_alive, live.elsewhere) == (None, None, None)
+
+
+def test_peek_never_imports_the_runs_free_space_probe(running_job, monkeypatch):
+    # The fake runner's plan names a probe module; the viewer must not import job-named code.
+    monkeypatch.setattr(
+        progress_module, "free_space_function", lambda probe: pytest.fail(f"imported {probe}")
+    )
+    monkeypatch.setattr(progress_module, "disk_free", lambda path: 123)
+    assert peek(running_job).progress.free_bytes == 123
+
+
+def test_peek_with_an_unmeasurable_disk_has_no_free_space(running_job, monkeypatch):
+    def broken(path):
+        raise OSError("stale mount")
+
+    monkeypatch.setattr(progress_module, "disk_free", broken)
+    assert peek(running_job).progress.free_bytes is None
+
+
+def test_the_runners_progress_still_uses_the_probe(running_job, free_file, monkeypatch):
+    monkeypatch.setattr(progress_module, "disk_free", lambda path: pytest.fail("not the probe"))
+    experiment = get_experiment(running_job.job, running_job.experiment)
+    run_dir = Path(experiment.run.run_dir)
+    plan = RunPlan.model_validate_json((run_dir / PLAN_FILE).read_text())
+    progress = read_progress(experiment, run_dir, plan, ExperimentState.RUNNING)
+    assert progress.free_bytes == int(free_file.read_text())

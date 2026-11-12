@@ -8,18 +8,21 @@ job. Any read that fails this tick (a file replaced mid-read, a ledger line half
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
 from ..experiments import ExperimentState, list_experiments
 from ..experiments.experiment import APPROVAL_RECORDED, APPROVAL_REQUESTED, Experiment
 from ..experiments.progress import peek_run
 from ..job import RELAYED_QUESTION, Job, JobStateError, LedgerEntry
 from ..storage.retention import JOB_ENDED
+
+logger = logging.getLogger(__name__)
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 LOG_TAIL_LINES = 2
@@ -91,7 +94,13 @@ class Snapshot(BaseModel):
     taken_at: datetime
 
 
+_gpu_failure_logged = False
+
+
 def read_gpu() -> GpuReading | None:
+    """The GPU's figures, or None without one. A failing driver (not merely a missing
+    `nvidia-smi`) is logged once, so a broken GPU is not mistaken for no GPU."""
+    global _gpu_failure_logged
     try:
         out = subprocess.run(
             [
@@ -105,7 +114,12 @@ def read_gpu() -> GpuReading | None:
             check=True,
         ).stdout
         utilisation, used, total = (int(part) for part in out.splitlines()[0].split(","))
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+    except FileNotFoundError:
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as err:
+        if not _gpu_failure_logged:
+            _gpu_failure_logged = True
+            logger.warning("watch: no GPU figures, nvidia-smi failed (%s)", err)
         return None
     return GpuReading(
         utilisation_pct=utilisation, vram_used_bytes=used * MIB, vram_total_bytes=total * MIB
@@ -115,14 +129,17 @@ def read_gpu() -> GpuReading | None:
 def take_snapshot(job_dir: Path, *, now: datetime, gpu: GpuReading | None) -> Snapshot:
     try:
         return _snapshot(job_dir, now, gpu)
-    except (OSError, ValueError, ValidationError, JobStateError) as err:
+    # KeyError, IndexError and StopIteration: a backstop for a ledger entry the experiments'
+    # fold has not caught up with; the derivations below tolerate the known cases.
+    except (OSError, ValueError, KeyError, IndexError, StopIteration, JobStateError) as err:
         raise SnapshotUnavailable(f"{job_dir}: {type(err).__name__}: {err}") from err
 
 
 def _snapshot(job_dir: Path, now: datetime, gpu: GpuReading | None) -> Snapshot:
     job = Job.open_dir(job_dir, read_only=True)
-    experiments = list_experiments(job)
+    # Entries first: the fold reads the ledger again, later, so it sees every entry they hold.
     entries = job.ledger.entries()
+    experiments = list_experiments(job)
     live = next((e for e in experiments if e.state == ExperimentState.RUNNING), None)
     run = None if live is None else _run_view(live)
     return Snapshot(
@@ -219,17 +236,17 @@ def _waiting_on(
         if not answered:
             if latest.action == RELAYED_QUESTION:
                 return "answer the agent in chat"
-            experiment = _by_id(experiments, latest.details["experiment"])
-            return (
-                f"your answer: start experiment {experiment.id} "
-                f"({_expected_hours(experiment):.1f} h expected)"
-            )
+            experiment = _by_id(experiments, latest.details.get("experiment"))
+            if experiment is not None:
+                hours = _expected_hours(experiment)
+                expected = "" if hours is None else f" ({hours:.1f} h expected)"
+                return f"your answer: start experiment {experiment.id}{expected}"
     decisions = [
         e for e in entries if e.action == APPROVAL_RECORDED and e.details.get("experiment")
     ]
     if decisions and decisions[-1].details.get("decision") == "approved":
-        experiment = _by_id(experiments, decisions[-1].details["experiment"])
-        if experiment.state == ExperimentState.AWAITING_APPROVAL:
+        experiment = _by_id(experiments, decisions[-1].details.get("experiment"))
+        if experiment is not None and experiment.state == ExperimentState.AWAITING_APPROVAL:
             return f"approved; agent to start experiment {experiment.id}"
     if not entries:
         return None
@@ -250,14 +267,15 @@ def _age(seconds: float) -> str:
 
 def _subject(entry: LedgerEntry) -> str | None:
     if entry.action == APPROVAL_REQUESTED:
-        return f"start experiment {entry.details['experiment']}"
+        experiment = entry.details.get("experiment")
+        return None if experiment is None else f"start experiment {experiment}"
     return entry.details.get("subject")
 
 
-def _by_id(experiments: tuple[Experiment, ...], experiment_id: int) -> Experiment:
-    return next(e for e in experiments if e.id == experiment_id)
+def _by_id(experiments: tuple[Experiment, ...], experiment_id: object) -> Experiment | None:
+    return next((e for e in experiments if e.id == experiment_id), None)
 
 
-def _expected_hours(experiment: Experiment) -> float:
-    request = experiment.requests[-1]
-    return request.estimate.time_seconds.expected / 3600
+def _expected_hours(experiment: Experiment) -> float | None:
+    request = experiment.request
+    return None if request is None else request.estimate.time_seconds.expected / 3600
