@@ -7,7 +7,10 @@ import threading
 import time
 from pathlib import Path
 
-from reconstruct_anything.watch.pane import PANE_MARK, PaneHost, watch_command
+import pytest
+
+from reconstruct_anything.watch import pane as pane_module
+from reconstruct_anything.watch.pane import JOB_MARK, PANE_MARK, PaneHost, watch_command
 from reconstruct_anything.watch.tmux import Tmux
 
 
@@ -315,7 +318,7 @@ def fake_tmux(tmp_path: Path, split: str) -> Tmux:
         "#!/bin/sh\n"
         'for arg in "$@"; do\n'
         "  case $arg in\n"
-        f'    display-message) echo "%0 @0 0 {os.getpid()}"; exit 0;;\n'
+        f'    display-message) echo "%0 @0 0 200 {os.getpid()}"; exit 0;;\n'
         "    list-panes) exit 0;;\n"
         f"    split-window) {split};;\n"
         "  esac\n"
@@ -405,3 +408,212 @@ def test_tmux_failures_are_classified(tmp_path):
 
     missing = ask(Tmux(server_args=("-L", "ra-test-fake"), executable=str(tmp_path / "absent")))
     assert not missing.ok and not missing.gone and not missing.timed_out and missing.error
+
+
+def test_relative_paths_reach_the_pane_absolute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    command = watch_command(Path("jobs"), Path("conf/config.toml"))("job-a")
+
+    assert command[1:3] == ["--config", str(tmp_path / "conf" / "config.toml")]
+    assert command[command.index("--job") + 1] == str(tmp_path / "jobs" / "job-a")
+
+
+def test_a_wide_caller_gets_a_side_pane_of_a_third(tmux_server, tmp_path):
+    host(tmux_server, tmp_path).show("job-a")
+
+    (pane,) = ours(tmux_server)
+    assert pane["pane_width"] == "68"
+    assert int(pane["pane_left"]) > 0 and pane["pane_top"] == "0"
+
+
+@pytest.mark.parametrize("tmux_server", [(160, 50)], indirect=True)
+def test_a_side_pane_is_never_narrower_than_the_view_needs(tmux_server, tmp_path):
+    host(tmux_server, tmp_path).show("job-a")
+
+    (pane,) = ours(tmux_server)
+    assert pane["pane_width"] == "60"
+    assert int(pane["pane_left"]) > 0 and pane["pane_top"] == "0"
+
+
+@pytest.mark.parametrize("tmux_server", [(120, 50)], indirect=True)
+def test_a_narrow_caller_gets_the_pane_below(tmux_server, tmp_path):
+    host(tmux_server, tmp_path).show("job-a")
+
+    (pane,) = ours(tmux_server)
+    assert pane["pane_width"] == "120"
+    assert pane["pane_left"] == "0" and int(pane["pane_top"]) > 0
+
+
+def records_at(caplog, level: int, text: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.levelno == level and text in r.getMessage()]
+
+
+def test_a_refused_split_is_a_warning(tmp_path, caplog):
+    tmux = fake_tmux(tmp_path, "echo 'no space for new pane' >&2; exit 1")
+    with caplog.at_level(logging.INFO):
+        PaneHost(tmux, "%0", stub, lock_dir=tmp_path).show("job-a")
+    assert records_at(caplog, logging.WARNING, "could not open the pane")
+
+
+def test_a_gone_caller_is_only_info(tmux_server, tmp_path, caplog):
+    with caplog.at_level(logging.INFO):
+        PaneHost(tmux_server.tmux(), "%999", stub, lock_dir=tmp_path).show("job-a")
+    assert records_at(caplog, logging.INFO, "pane %999 is gone")
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_a_zoomed_window_is_only_info(tmux_server, tmp_path, caplog):
+    tmux_server("split-window", "-d", "-t", tmux_server.caller, "sleep", "600")
+    tmux_server("resize-pane", "-Z", "-t", tmux_server.caller)
+    with caplog.at_level(logging.INFO):
+        host(tmux_server, tmp_path).show("job-a")
+    assert records_at(caplog, logging.INFO, "is zoomed")
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_a_pane_that_cannot_be_marked_is_killed(tmp_path, caplog):
+    killed = tmp_path / "killed"
+    script = tmp_path / "tmux"
+    script.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        "  case $arg in\n"
+        f'    display-message) echo "%0 @0 0 200 {os.getpid()}"; exit 0;;\n'
+        "    list-panes) exit 0;;\n"
+        "    split-window) echo %7; exit 0;;\n"
+        "    set-option) echo 'invalid option' >&2; exit 1;;\n"
+        f'    kill-pane) echo "$@" > {killed}; exit 0;;\n'
+        "  esac\n"
+        "done\n"
+    )
+    script.chmod(0o755)
+    tmux = Tmux(server_args=("-L", "ra-test-fake"), timeout=0.3, executable=str(script))
+    with caplog.at_level(logging.WARNING):
+        PaneHost(tmux, "%0", stub, lock_dir=tmp_path).show("job-a")
+    assert killed.read_text().split()[-3:] == ["kill-pane", "-t", "%7"]
+    assert "closed the pane %7 it could not mark" in caplog.text
+
+
+def test_a_split_needs_time_for_its_marks_and_cleanup(tmux_server, tmp_path, caplog):
+    # 2.5 s left covers one 1 s tmux call, not the split, the marks and a cleanup kill.
+    tight = PaneHost(
+        tmux_server.tmux(timeout=1.0),
+        tmux_server.caller,
+        stub,
+        lock_dir=tmp_path,
+        deadline_seconds=2.5,
+    )
+    with caplog.at_level(logging.WARNING):
+        tight.show("job-a")
+    assert len(tmux_server.panes()) == 1
+    assert "too little time left to open the pane" in caplog.text
+
+
+def test_show_closes_extra_marked_panes(tmux_server, tmp_path):
+    pane_host = host(tmux_server, tmp_path)
+    pane_host.show("job-a")
+    extra = tmux_server("split-window", "-d", "-P", "-F", "#{pane_id}", "sleep", "600")
+    tmux_server("set-option", "-p", "-t", extra, PANE_MARK, str(os.getpid()))
+    tmux_server("set-option", "-p", "-t", extra, JOB_MARK, "job-a")
+    assert len(ours(tmux_server)) == 2
+
+    pane_host.show("job-a")
+
+    assert len(ours(tmux_server)) == 1
+    assert len(tmux_server.panes()) == 2
+
+
+def test_a_pane_moved_to_another_window_is_still_found(tmux_server, tmp_path):
+    pane_host = host(tmux_server, tmp_path)
+    pane_host.show("job-a")
+    (pane,) = ours(tmux_server)
+    tmux_server("break-pane", "-d", "-s", pane["pane_id"])
+
+    pane_host.show("job-a")
+    (moved,) = ours(tmux_server)
+    assert moved["pane_id"] == pane["pane_id"]
+    assert moved["window_id"] != tmux_server.panes()[0]["window_id"]
+
+    pane_host.close()
+    assert ours(tmux_server) == []
+
+
+def test_our_pane_closes_when_the_viewer_exits_under_a_global_remain_on_exit(tmux_server, tmp_path):
+    tmux_server("set-option", "-g", "remain-on-exit", "on")
+    host(tmux_server, tmp_path).show("job-a")
+    (pane,) = ours(tmux_server)
+    assert tmux_server("show-options", "-p", "-v", "-t", pane["pane_id"], "remain-on-exit") == "off"
+
+    os.kill(int(pane["pane_pid"]), 15)
+    for _ in range(200):
+        if not ours(tmux_server):
+            return
+        time.sleep(0.01)
+    raise AssertionError("the dead viewer's pane stayed")
+
+
+def test_a_zoomed_window_still_switches_the_job_in_place(tmux_server, tmp_path):
+    pane_host = host(tmux_server, tmp_path)
+    pane_host.show("job-a")
+    (first,) = ours(tmux_server)
+    tmux_server("resize-pane", "-Z", "-t", tmux_server.caller)
+
+    pane_host.show("job-b")
+
+    (again,) = ours(tmux_server)
+    assert again["pane_id"] == first["pane_id"]
+    assert again[JOB_MARK] == "job-b" and "job-b" in again["pane_start_command"]
+    zoomed = tmux_server("display-message", "-p", "-t", tmux_server.caller, "#{window_zoomed_flag}")
+    assert zoomed == "1"
+
+
+def test_tmux_socket_with_a_comma_is_kept_whole(tmp_path, monkeypatch):
+    seen = []
+
+    class Recording:
+        def __init__(self, socket):
+            seen.append(socket)
+
+        def run(self, *args, deadline):
+            return pane_module.TmuxResult(ok=False, error="stop here")
+
+    monkeypatch.setattr(pane_module, "Tmux", Recording)
+    environ = {"TMUX": "/tmp/ra-test-a,b/sock,123,0", "TMUX_PANE": "%0"}
+    assert PaneHost.from_environment(stub, environ=environ, pid=os.getpid()) is None
+    assert seen == ["/tmp/ra-test-a,b/sock"]
+
+
+def test_the_lock_falls_back_to_a_private_per_user_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(pane_module.tempfile, "gettempdir", lambda: str(tmp_path))
+    lock_dir = pane_module._lock_dir({})
+
+    assert lock_dir == tmp_path / f"ra-{os.getuid()}"
+    assert lock_dir.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_shared_fallback_lock_directory_is_refused(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(pane_module.tempfile, "gettempdir", lambda: str(tmp_path))
+    shared = tmp_path / f"ra-{os.getuid()}"
+    shared.mkdir()
+    shared.chmod(0o777)
+    with caplog.at_level(logging.WARNING):
+        assert pane_module._lock_dir({}) is None
+    assert "not private" in caplog.text
+
+
+def test_a_symlinked_fallback_lock_directory_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(pane_module.tempfile, "gettempdir", lambda: str(tmp_path))
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    (tmp_path / f"ra-{os.getuid()}").symlink_to(target)
+    assert pane_module._lock_dir({}) is None
+
+
+def test_the_runtime_directory_is_the_lock_directory(tmp_path):
+    assert pane_module._lock_dir({"XDG_RUNTIME_DIR": str(tmp_path)}) == tmp_path
+
+
+def test_an_unreadable_working_directory_is_logged_for_debugging(caplog):
+    with caplog.at_level(logging.DEBUG, logger="reconstruct_anything.watch.pane"):
+        assert pane_module._working_directory("0") is None
+    assert "no working directory for pid 0" in caplog.text

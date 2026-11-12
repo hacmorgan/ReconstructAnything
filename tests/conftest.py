@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from experiment_helpers import working_images
 from PIL import Image
+from private_tmux import PRIVATE_TMUX_PREFIX
 
 from reconstruct_anything.capture import load_image_set, prepare_working_copies
 from reconstruct_anything.engine.recipes import RecipeLibrary, load_recipe_library
@@ -18,7 +19,6 @@ GB = 10**9
 
 # The developer's own tmux server runs where these tests run. Tests may only reach a private
 # server: `-L ra-test-*` (tests/watch/tmux_server.py) or a socket under pytest's temp dir.
-PRIVATE_TMUX_PREFIX = "ra-test-"
 
 
 @pytest.fixture(autouse=True)

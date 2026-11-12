@@ -3,13 +3,18 @@
 `PaneHost.show(job)` opens a pane running the watch view beside the caller's pane, without taking
 focus, or reuses it: the same job is left alone, another job replaces the view in the same pane.
 `close()` kills it. The pane is found again on every call, never remembered, by the pane
-option `PANE_MARK` holding this server's pid; a pane without that exact mark is never touched, so
-a pane id tmux has reused for someone else's pane is safe. `JOB_MARK` names the job it shows.
+option `PANE_MARK` holding this server's pid, anywhere in the caller's session (the user may move
+it); a pane without that exact mark is never touched, so a pane id tmux has reused for someone
+else's pane is safe. `JOB_MARK` names the job it shows. A pane we split but could not mark is
+killed at once; extra marked panes are killed on the next show, so there is only ever one.
+
+The pane goes beside the caller, at least `PANE_MIN_WIDTH` columns wide (the view's legible
+width), or below it when that would leave the caller narrower than `CALLER_MIN_WIDTH`.
 
 Opening is serialised per tmux window by an flock, since tool calls run in parallel. A zoomed
-window gets no pane (a split would unzoom it). A pane or server that is gone means open afresh; a
-dead marked pane (remain-on-exit) is respawned in place, so dead panes never pile up; a tmux that
-does not answer means skip this time, since it may already have a pane. Failures are
+window gets no new pane (a split would unzoom it). A pane or server that is gone means open
+afresh; a dead marked pane (remain-on-exit) is respawned in place, so dead panes never pile up; a
+tmux that does not answer means skip this time, since it may already have a pane. Failures are
 logged and never raised: the pane is a convenience, never a reason for a tool call to fail.
 """
 
@@ -20,11 +25,12 @@ import fcntl
 import hashlib
 import logging
 import os
+import stat
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,19 +41,31 @@ logger = logging.getLogger(__name__)
 
 PANE_MARK = "@reconstruct-anything-pane"
 JOB_MARK = "@reconstruct-anything-job"
-PANE_WIDTH = "34%"
-DEADLINE_SECONDS = 5.0
+PANE_SHARE = 0.34
+PANE_MIN_WIDTH = 60
+CALLER_MIN_WIDTH = 80
+PANE_HEIGHT = "40%"
+# Room for the caller query and the lock, then a split, its marks and a cleanup kill at the
+# 2 s tmux timeout each; a tmux that answers takes milliseconds, so this bounds only a slow one.
+DEADLINE_SECONDS = 8.0
 _LOCK_POLL_SECONDS = 0.02
+
+
+def watch_executable() -> Path:
+    """This environment's own CLI, the pane's program."""
+    return Path(sys.executable).parent / "reconstruct-anything"
 
 
 def watch_command(jobs_root: Path, config: Path | None) -> Callable[[str], list[str]]:
     """The pane's command for a job: this environment's own CLI, run directly with no shell, so
-    the pane closes when the viewer exits."""
-    executable = str(Path(sys.executable).parent / "reconstruct-anything")
-    root = jobs_root.expanduser()
+    the pane closes when the viewer exits. Paths are made absolute: the pane starts in the
+    caller's directory, not this process's."""
+    executable = str(watch_executable())
+    root = jobs_root.expanduser().absolute()
+    config_file = None if config is None else config.expanduser().absolute()
 
     def command(job_id: str) -> list[str]:
-        options = ["--config", str(config)] if config is not None else []
+        options = ["--config", str(config_file)] if config_file is not None else []
         return [
             executable,
             *options,
@@ -78,13 +96,42 @@ def _descends_from(pid: int, ancestor: int) -> bool:
 def _working_directory(pid: str) -> str | None:
     try:
         return os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
+    except OSError as error:
+        logger.debug("progress pane: no working directory for pid %s (%s)", pid, error)
         return None
+
+
+def _lock_dir(environ: Mapping[str, str]) -> Path | None:
+    """The user's runtime directory, else a private per-user directory under the temp dir; None
+    when that is not ours alone, since another user could hold the lock there."""
+    runtime = environ.get("XDG_RUNTIME_DIR", "")
+    if os.path.isabs(runtime):
+        return Path(runtime)
+    path = Path(tempfile.gettempdir()) / f"ra-{os.getuid()}"
+    try:
+        path.mkdir(mode=0o700, exist_ok=True)
+        info = os.lstat(path)
+    except OSError as error:
+        logger.warning("no progress pane: could not make the lock directory %s (%s)", path, error)
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        logger.warning("no progress pane: the lock directory %s is not private to this user", path)
+        return None
+    return path
+
+
+@dataclass(frozen=True)
+class _Caller:
+    window: str
+    zoomed: bool
+    width: int
+    cwd: str | None
 
 
 @dataclass(frozen=True)
 class _OurPane:
     pane_id: str
+    window: str
     dead: bool
     job: str
 
@@ -121,7 +168,8 @@ class PaneHost:
         """A host for the pane this process runs in, or None outside tmux or when `$TMUX_PANE`
         was inherited from another process tree (the process does not descend from the pane)."""
         pid = os.getpid() if pid is None else pid
-        socket = environ.get("TMUX", "").split(",")[0]
+        # $TMUX is "socket,server pid,session"; the socket path may itself hold a comma.
+        socket = environ.get("TMUX", "").rsplit(",", 2)[0]
         caller = environ.get("TMUX_PANE", "")
         if not socket or not caller:
             return None
@@ -148,32 +196,46 @@ class PaneHost:
                 "no progress pane: $TMUX_PANE %s was inherited from another terminal", caller
             )
             return None
-        runtime = environ.get("XDG_RUNTIME_DIR", "")
-        lock_dir = Path(runtime) if os.path.isabs(runtime) else Path(tempfile.gettempdir())
+        lock_dir = _lock_dir(environ)
+        if lock_dir is None:
+            return None
         return cls(tmux, caller, command, lock_dir)
 
     def show(self, job_id: str) -> None:
         """Show `job_id` in the pane, opening it if needed. Never raises for tmux trouble."""
         deadline = time.monotonic() + self._deadline_seconds
         try:
-            window, cwd = self._caller_window(deadline)
-            with self._window_lock(window, deadline):
-                panes = self._find_ours(window, deadline)
+            caller = self._caller_window(deadline)
+            with self._window_lock(caller.window, deadline):
+                panes = self._find_ours(caller.window, deadline)
                 if not panes:
-                    self._split(job_id, cwd, deadline)
+                    if caller.zoomed:
+                        logger.info(
+                            "no progress pane: the window of pane %s is zoomed", self._caller
+                        )
+                        return
+                    self._split(job_id, caller, deadline)
                     return
-                pane = panes[0]
+                pane, *extras = panes
+                for extra in extras:
+                    # Killing a pane in a zoomed window unzooms it; it can wait for a later show.
+                    if not (caller.zoomed and extra.window == caller.window):
+                        with suppress(_GiveUp):
+                            self._check(
+                                self._run("kill-pane", "-t", extra.pane_id, deadline=deadline),
+                                f"close the extra pane {extra.pane_id}",
+                            )
                 if pane.dead or pane.job != job_id:
                     self._respawn(pane.pane_id, job_id, deadline)
         except _GiveUp:
             pass
 
     def close(self) -> None:
-        """Kill every pane in this window carrying our exact mark, live or dead."""
+        """Kill every pane in the caller's session carrying our exact mark, live or dead."""
         deadline = time.monotonic() + self._deadline_seconds
         try:
-            window, _ = self._caller_window(deadline, refuse_zoomed=False)
-            for pane in self._find_ours(window, deadline):
+            caller = self._caller_window(deadline)
+            for pane in self._find_ours(caller.window, deadline):
                 self._check(
                     self._run("kill-pane", "-t", pane.pane_id, deadline=deadline),
                     f"close pane {pane.pane_id}",
@@ -191,69 +253,79 @@ class PaneHost:
             logger.warning(
                 "progress pane: tmux did not answer, could not %s (%s)", purpose, result.error
             )
-        else:
+        elif result.gone:
             logger.info("progress pane: could not %s (%s)", purpose, result.error)
+        else:
+            logger.warning("progress pane: could not %s (%s)", purpose, result.error)
         raise _GiveUp
 
-    def _caller_window(
-        self, deadline: float, *, refuse_zoomed: bool = True
-    ) -> tuple[str, str | None]:
-        """The caller's window id and working directory; gives up when the caller is gone (tmux
-        answers for another pane then) or, if asked, when the window is zoomed."""
+    def _caller_window(self, deadline: float) -> _Caller:
+        """The caller's window, zoom, width and working directory; gives up when the caller is
+        gone (tmux answers for another pane then)."""
         result = self._check(
             self._run(
                 "display-message",
                 "-p",
                 "-t",
                 self._caller,
-                "#{pane_id} #{window_id} #{window_zoomed_flag} #{pane_pid}",
+                "#{pane_id} #{window_id} #{window_zoomed_flag} #{pane_width} #{pane_pid}",
                 deadline=deadline,
             ),
             f"find pane {self._caller}",
         )
         fields = result.stdout.split()
-        if len(fields) != 4 or fields[0] != self._caller:
+        if len(fields) != 5 or fields[0] != self._caller or not fields[3].isdigit():
             logger.info("no progress pane: pane %s is gone", self._caller)
             raise _GiveUp
-        _, window, zoomed, pane_pid = fields
-        if refuse_zoomed and zoomed == "1":
-            logger.info("no progress pane: the window of pane %s is zoomed", self._caller)
-            raise _GiveUp
-        return window, _working_directory(pane_pid)
+        _, window, zoomed, width, pane_pid = fields
+        return _Caller(
+            window=window, zoomed=zoomed == "1", width=int(width), cwd=_working_directory(pane_pid)
+        )
 
     def _find_ours(self, window: str, deadline: float) -> list[_OurPane]:
-        """The window's panes carrying our mark, live ones first. A dead one (remain-on-exit kept
-        it after the viewer exited) is still ours to respawn or kill, so none pile up."""
+        """The panes of the window's session carrying our mark, live ones first. A dead one
+        (remain-on-exit kept it after the viewer exited) is still ours to respawn or kill."""
         result = self._check(
             self._run(
                 "list-panes",
+                "-s",
                 "-t",
                 window,
                 "-F",
-                f"#{{pane_id}} #{{pane_dead}} #{{{PANE_MARK}}} #{{{JOB_MARK}}}",
+                f"#{{pane_id}} #{{window_id}} #{{pane_dead}} #{{{PANE_MARK}}} #{{{JOB_MARK}}}",
                 deadline=deadline,
             ),
-            f"list the panes of window {window}",
+            f"list the panes of the session of window {window}",
         )
         panes = []
         for line in result.stdout.splitlines():
-            fields = line.split(" ", 3)
-            if len(fields) == 4 and fields[2] == self._mark:
-                panes.append(_OurPane(pane_id=fields[0], dead=fields[1] != "0", job=fields[3]))
+            fields = line.split(" ", 4)
+            if len(fields) == 5 and fields[3] == self._mark:
+                panes.append(
+                    _OurPane(
+                        pane_id=fields[0], window=fields[1], dead=fields[2] != "0", job=fields[4]
+                    )
+                )
         return sorted(panes, key=lambda pane: pane.dead)
 
-    def _require_time_to_answer(self, deadline: float, purpose: str) -> None:
-        """Give up unless tmux has its full per-call timeout left: a split that times out may
-        still act, leaving an unmarked second pane."""
-        if deadline - time.monotonic() < self._tmux.timeout:
+    def _require_time_to_answer(self, deadline: float, purpose: str, *, calls: int) -> None:
+        """Give up unless tmux has its full per-call timeout left for each of `calls`: a split
+        that times out may still act, and a pane we cannot mark must still be killed."""
+        if deadline - time.monotonic() < calls * self._tmux.timeout:
             logger.warning("progress pane: too little time left to %s", purpose)
             raise _GiveUp
 
-    def _split(self, job_id: str, cwd: str | None, deadline: float) -> None:
-        self._require_time_to_answer(deadline, "open the pane")
-        directory = ["-c", cwd.replace("#", "##")] if cwd is not None else []
+    def _split(self, job_id: str, caller: _Caller, deadline: float) -> None:
+        # The split, the marks, and killing the pane if the marks fail.
+        self._require_time_to_answer(deadline, "open the pane", calls=3)
+        side = max(PANE_MIN_WIDTH, round(caller.width * PANE_SHARE))
+        if caller.width - side - 1 >= CALLER_MIN_WIDTH:
+            size = ["-h", "-l", str(side)]
+        else:
+            size = ["-v", "-l", PANE_HEIGHT]
+        directory = ["-c", caller.cwd.replace("#", "##")] if caller.cwd is not None else []
         result = self._run(
-            *("split-window", "-h", "-d", "-l", PANE_WIDTH, "-P", "-F", "#{pane_id}"),
+            *("split-window", *size, "-d", "-P", "-F", "#{pane_id}"),
             *("-t", self._caller, *directory),
             *self._command(job_id),
             deadline=deadline,
@@ -262,10 +334,20 @@ class PaneHost:
             logger.warning("progress pane: tmux did not answer a split; a pane may have opened")
             raise _GiveUp
         pane = self._check(result, "open the pane").stdout.strip()
-        self._set_marks(pane, job_id, deadline, mark_owner=True)
+        try:
+            self._set_marks(pane, job_id, deadline, mark_owner=True)
+        except _GiveUp:
+            # Unmarked, it could never be found again; we split it a moment ago, so it is ours.
+            killed = self._run("kill-pane", "-t", pane, deadline=deadline)
+            logger.warning(
+                "progress pane: closed the pane %s it could not mark%s",
+                pane,
+                "" if killed.ok else f", or tried to ({killed.error})",
+            )
+            raise
 
     def _respawn(self, pane: str, job_id: str, deadline: float) -> None:
-        self._require_time_to_answer(deadline, f"show job {job_id} in pane {pane}")
+        self._require_time_to_answer(deadline, f"show job {job_id} in pane {pane}", calls=2)
         self._check(
             self._run("respawn-pane", "-k", "-t", pane, *self._command(job_id), deadline=deadline),
             f"show job {job_id} in pane {pane}",
@@ -273,12 +355,14 @@ class PaneHost:
         self._set_marks(pane, job_id, deadline, mark_owner=False)
 
     def _set_marks(self, pane: str, job_id: str, deadline: float, *, mark_owner: bool) -> None:
+        """Mark the pane in one tmux call. remain-on-exit off: a viewer that exits must close
+        its pane, even under a global remain-on-exit."""
         marks = [(PANE_MARK, self._mark)] if mark_owner else []
-        for option, value in [*marks, (JOB_MARK, job_id)]:
-            self._check(
-                self._run("set-option", "-p", "-t", pane, option, value, deadline=deadline),
-                f"mark pane {pane}",
-            )
+        commands: list[str] = []
+        for option, value in [*marks, (JOB_MARK, job_id), ("remain-on-exit", "off")]:
+            commands += [*([";"] if commands else []), "set-option", "-p", "-t", pane]
+            commands += [option, value]
+        self._check(self._run(*commands, deadline=deadline), f"mark pane {pane}")
 
     @contextmanager
     def _window_lock(self, window: str, deadline: float) -> Iterator[None]:

@@ -16,10 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from private_tmux import PRIVATE_TMUX_PREFIX
 
 from reconstruct_anything.watch.tmux import Tmux
-
-PRIVATE_PREFIX = "ra-test-"
 
 
 def _private_env() -> dict[str, str]:
@@ -51,6 +50,10 @@ class TmuxServer:
     def panes(self) -> list[dict[str, str]]:
         fields = (
             "pane_id",
+            "window_id",
+            "pane_width",
+            "pane_left",
+            "pane_top",
             "pane_active",
             "pane_dead",
             "pane_pid",
@@ -59,22 +62,26 @@ class TmuxServer:
         )
         marks = ("@reconstruct-anything-pane", "@reconstruct-anything-job")
         fmt = "\t".join(f"#{{{f}}}" for f in (*fields, *marks))
-        out = self("list-panes", "-t", self.caller, "-F", fmt)
+        out = self("list-panes", "-s", "-t", self.caller, "-F", fmt)
         names = (*fields, *marks)
         return [dict(zip(names, line.split("\t"), strict=True)) for line in out.splitlines()]
 
 
 @pytest.fixture
-def tmux_server(tmp_path: Path):
+def tmux_server(request: pytest.FixtureRequest, tmp_path: Path):
+    """A private server with one session; parametrize indirectly with (columns, rows) to size
+    it (default 200x50)."""
     if shutil.which("tmux") is None:
         pytest.skip("tmux is not installed")
-    name = f"{PRIVATE_PREFIX}{uuid.uuid4().hex[:12]}"
+    columns, rows = getattr(request, "param", (200, 50))
+    name = f"{PRIVATE_TMUX_PREFIX}{uuid.uuid4().hex[:12]}"
     # A '#' in the caller's directory checks it reaches split-window -c undoubled.
     cwd = tmp_path / "caller#dir"
     cwd.mkdir()
     base = ["tmux", "-L", name, "-f", "/dev/null"]
     subprocess.run(
-        [*base, "new-session", "-d", "-x", "200", "-y", "50", "-c", str(cwd), "sleep", "3600"],
+        [*base, "new-session", "-d", "-x", str(columns), "-y", str(rows), "-c", str(cwd)]
+        + ["sleep", "3600"],
         env=_private_env(),
         check=True,
         timeout=10,
