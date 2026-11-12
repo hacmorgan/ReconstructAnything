@@ -38,7 +38,7 @@ def test_an_approval_in_the_dialog_lets_the_run_start(
     services: Services, over_budget, jobs_root: Path, mode: str
 ) -> None:
     job_id, experiment = over_budget
-    user = User(content={"approve": True, "comment": "go ahead"})
+    user = User(content={"comment": "go ahead"})
     client = _client(services, user, mode)
 
     answer = client.ok(
@@ -55,7 +55,7 @@ def test_an_approval_in_the_dialog_lets_the_run_start(
     assert f"Start experiment {experiment}" in shown and "exceeds the job's gpu_hours" in shown
     assert "the sparse run is over the GPU budget" in shown
     assert "of 0 GPU-hours" in shown and "unlimited" not in shown.split("GPU-hours")[0]
-    assert set(user.schemas[0]["properties"]) == {"approve", "comment"}
+    assert set(user.schemas[0]["properties"]) == {"comment"}
     job = _job(jobs_root, job_id)
     entry = job.ledger.entries()[-1]
     assert (entry.action, entry.actor, entry.reason) == (
@@ -77,12 +77,8 @@ def test_an_approval_in_the_dialog_lets_the_run_start(
     [
         (User(action="decline"), "declined in the dialog"),
         (User(action="cancel"), "cancelled the dialog, or it was dismissed unanswered"),
-        (
-            User(content={"approve": False, "comment": "too long"}),
-            "accepted the dialog without ticking approve: too long",
-        ),
     ],
-    ids=["declined", "cancelled", "unticked"],
+    ids=["declined", "cancelled"],
 )
 def test_anything_but_an_approve_blocks_the_run(
     services: Services, over_budget, jobs_root: Path, mode: str, user: User, said: str
@@ -197,7 +193,7 @@ def test_a_relayed_answer_needs_a_recorded_request(services: Services, over_budg
 def test_a_general_question_is_approved_in_the_dialog(
     services: Services, job_id: str, jobs_root: Path
 ) -> None:
-    user = User(content={"approve": True, "comment": ""})
+    user = User(content={"comment": ""})
 
     answer = _client(services, user).ok(
         "request_approval",
@@ -344,7 +340,7 @@ def test_an_approval_for_one_experiment_does_not_start_another(
     assert get_experiment(_job(jobs_root, job_id), other).state == ExperimentState.PROPOSED
 
 
-def test_an_untouched_form_counts_as_a_decline(
+def test_accepting_an_untouched_form_approves(
     services: Services, over_budget, jobs_root: Path
 ) -> None:
     job_id, experiment = over_budget
@@ -353,4 +349,4 @@ def test_an_untouched_form_counts_as_a_decline(
         "request_approval", job_id=job_id, experiment=experiment, reason="r"
     )
 
-    assert answer["decision"] == "declined" and answer["state"] == "withdrawn"
+    assert (answer["decision"], answer["user_answer"]) == ("approved", "approved in the dialog")

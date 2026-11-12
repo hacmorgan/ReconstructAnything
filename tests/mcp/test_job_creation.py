@@ -28,10 +28,6 @@ NOT_APPROVED = {
         User(action="cancel"),
         "cancelled the dialog, or it was dismissed unanswered",
     ),
-    "unticked": (
-        User(content={"approve": False, "comment": "keep it small"}),
-        "accepted the dialog without ticking approve: keep it small",
-    ),
 }
 
 
@@ -100,14 +96,14 @@ def test_limits_above_the_defaults_are_the_users_to_approve(
     services: Services, capture: Path, jobs_root: Path, mode: str, asked
 ) -> None:
     limits, line, granted = asked
-    user = User(content={"approve": True, "comment": "fine, take your time"})
+    user = User(content={"comment": "fine, take your time"})
 
     created = _ok(_client(services, user, mode), capture, **limits)
 
     (shown,) = user.shown
     assert str(capture) in shown and line in shown and REASON in shown
     assert "each raised limit at its default" in shown  # what a decline means
-    assert set(user.schemas[0]["properties"]) == {"approve", "comment"}
+    assert set(user.schemas[0]["properties"]) == {"comment"}
     assert created["raised_limits"] == "approved"
     assert created["limits"] == _limits(created) == {**DEFAULT_HARD, **granted}
     approval = created["approval"]
@@ -376,7 +372,7 @@ def test_a_relayed_answer_is_refused_when_the_client_can_show_the_dialog(
 def test_the_report_lists_job_approvals_with_experiment_ones(
     services: Services, capture: Path, jobs_root: Path
 ) -> None:
-    user = User(content={"approve": True, "comment": "ok"})
+    user = User(content={"comment": "ok"})
     created = _ok(_client(services, user), capture, max_iterations=30)
     job_id = created["job"]
     _client(services, User(action="decline")).ok(

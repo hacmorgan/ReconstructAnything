@@ -3,7 +3,7 @@
 A job whose hard limits are all at or below `DEFAULT_LIMITS` is created without asking, unless
 the jobs already over its photos make it a way round their budget. Otherwise the user is asked,
 as `approvals` asks: in a dialog where the client supports elicitation (either protocol
-generation), and only an accept with approve ticked counts.
+generation), and only accepting the dialog counts.
 
 - **Limits above the defaults, or unlimited**: approved, the job gets the requested limits;
   otherwise it is still created, with each raised limit at its default, and the result says so.

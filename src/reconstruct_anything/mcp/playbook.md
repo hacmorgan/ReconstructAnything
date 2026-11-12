@@ -98,8 +98,8 @@ when:
 Otherwise proceed, and put why in the reason. An easy capture should finish without a question.
 
 **How approvals work.** Where the client supports it, `request_approval` shows the user a
-dialog you cannot answer; only an approve counts. A decline, a cancelled or dismissed dialog,
-or an accept left unticked withdraws the experiment: do not ask again for the same thing;
+dialog you cannot answer; only accepting it approves. A decline, or a cancelled or dismissed
+dialog, withdraws the experiment: do not ask again for the same thing;
 propose something else or ask what they would accept. Cite the evidence the user should look
 at (`evidence`), since it is stored with their answer.
 

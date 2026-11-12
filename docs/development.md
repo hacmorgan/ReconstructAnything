@@ -94,28 +94,26 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
    with the server (the MCP lines of the debug log; 2025-11-25 is expected).
 5. Ask the agent to create a job over the photo folder with `max_gpu_hours` 0, then propose an
    S1 experiment. `propose_experiment` notes that starting it needs an approval.
-6. Smoke-test rendering from a server Claude Code launched: once an S1 run exists (step 11), or
+6. Smoke-test rendering from a server Claude Code launched: once an S1 run exists (step 10), or
    on any finished experiment, ask for `propose_object_frame`; an image must come back
    (`rendered_on: gpu`), which proves EGL works under Claude Code.
 7. Ask the agent to start the experiment: `start_experiment` is refused with `[budget]`; the
    agent calls `request_approval`. Check the dialog appears, its multi-line message is
    readable (experiment, estimate, "of 0 GPU-hours", "exceeds the job's gpu_hours limit"), with
-   an Approve tick box and a Comment field.
+   an optional Comment field and Accept / Decline.
 8. Press decline. The tool returns `declined`, state `withdrawn`, and `start_experiment` is
    refused; the ledger (`jobs://<job>/ledger`) ends with `approval.recorded`, actor `user`,
    `decision: declined`.
 9. Propose again, request approval, and dismiss or cancel the dialog: declined, start blocked.
-10. Propose again twice more: accept once with the box unticked, and once without touching the
-    form. Both must be recorded as declined and block the start.
-11. Propose again and approve (tick Approve, accept): `start_experiment` must then queue it, its
+10. Propose again and accept: `start_experiment` must then queue it, its
     `approval` naming the approval just recorded (an index into the job's approvals). This
     launches a real S1 run, so do it only while no other run is in progress; cancel it straight
     away with `cancel_experiment` unless it is needed for step 6.
-12. Ask the agent to call `record_relayed_approval` for a proposed experiment: it must be
+11. Ask the agent to call `record_relayed_approval` for a proposed experiment: it must be
     refused ("supports elicitation"). With an eliciting client an experiment is left awaiting
     approval only when the job changed while the dialog was open; the refusal comes before any
     state check, so it holds then too (tested in `tests/mcp/test_approvals.py`).
-13. Limits dialog: copy the photos to a second folder under `/tmp/ra-live-check` (so no open
+12. Limits dialog: copy the photos to a second folder under `/tmp/ra-live-check` (so no open
     job covers it) and ask the agent to create a job over it with `max_iterations` 50 and no
     GPU-hour limit. Check the dialog names the folder, each limit against its default
     ("iterations: 50 (default 20), above the default", "GPU-hours: unlimited (default 4)") and
@@ -125,9 +123,9 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
     asks about a second open job and names the step-5 job. Decline: no job is created, the
     result points at the step-5 job, and the decline is in that job's ledger. A job with every
     limit at or below its default over a folder with no open job must create without a dialog.
-14. Optional: repeat step 7 from a background subagent to see whether the dialog reaches the
+13. Optional: repeat step 7 from a background subagent to see whether the dialog reaches the
     user there (undocumented; a cancel must still block the run).
-15. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
+14. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
     `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
 
 ## Storage commands

@@ -2,9 +2,9 @@
 
 `request_approval` asks the user directly with an MCP elicitation dialog when the client
 declares form elicitation; the model cannot answer it, so the decision is recorded as the
-user's ("user (elicited)"). Only an accept with approval ticked approves: declining the dialog,
-cancelling it (or the client dismissing it unanswered) and an accept left unticked are all
-recorded as declines, and a decline withdraws the experiment, so it cannot start.
+user's ("user (elicited)"). Only accepting the dialog approves: declining it and cancelling it
+(or the client dismissing it unanswered) are recorded as declines, and a decline withdraws the
+experiment, so it cannot start.
 
 When the client does not support elicitation, the request is recorded and the question returned
 for the agent to relay in chat; the user's reply, verbatim, is then recorded with
@@ -50,7 +50,6 @@ Decision = Literal["approved", "declined"]
 RELAYED_QUESTION = "approval.question-relayed"
 DECLINED = "declined in the dialog"
 CANCELLED = "cancelled the dialog, or it was dismissed unanswered"
-UNTICKED = "accepted the dialog without ticking approve"
 
 OptionalExperiment = Annotated[
     int | None, Field(ge=1, description="The experiment to approve starting.")
@@ -72,9 +71,6 @@ Evidence = Annotated[
 class ApprovalAnswer(BaseModel):
     """The dialog's form: flat primitives only, as elicitation requires."""
 
-    approve: bool = Field(
-        default=False, title="Approve", description="Tick to approve; leave it to decline."
-    )
     comment: str = Field(default="", title="Comment", description="Anything to tell the agent.")
 
 
@@ -359,10 +355,7 @@ def register(server: MCPServer, services: Services) -> None:
 
 def outcome(answer: ElicitationResult[ApprovalAnswer]) -> tuple[Decision, str]:
     if isinstance(answer, AcceptedElicitation):
-        comment = answer.data.comment.strip()
-        if answer.data.approve:
-            return "approved", comment or "approved in the dialog"
-        return "declined", f"{UNTICKED}: {comment}" if comment else UNTICKED
+        return "approved", answer.data.comment.strip() or "approved in the dialog"
     return "declined", DECLINED if answer.action == "decline" else CANCELLED
 
 

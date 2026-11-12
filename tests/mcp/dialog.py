@@ -12,7 +12,7 @@ class User:
 
     def __init__(self, action: str = "accept", content: dict | None = None, before=None) -> None:
         self.action = action
-        self.content = content if content is not None else {"approve": True, "comment": ""}
+        self.content = content if content is not None else {"comment": ""}
         self.before = before
         self.shown: list[str] = []
         self.schemas: list[dict] = []
