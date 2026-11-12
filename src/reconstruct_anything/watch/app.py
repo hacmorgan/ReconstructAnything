@@ -63,6 +63,8 @@ def run_watch(
     gpu_read_at: float | None = None
     ended_seen_at: float | None = None
     shown = False
+    if server_pid is not None and not server_alive(server_pid):
+        return 0
     try:
         with Live(screen=True, auto_refresh=False, console=console) as live:
             while True:

@@ -7,7 +7,7 @@ from reconstruct_anything.watch.snapshot import (
     RunView,
     Snapshot,
 )
-from reconstruct_anything.watch.view import render_text
+from reconstruct_anything.watch.view import _run_rows, render_text
 
 NOW = datetime(2026, 11, 12, tzinfo=UTC)
 
@@ -82,6 +82,28 @@ def test_over_estimate_and_past_upper_bound():
     assert "past upper bound" in render_text(snap(run=run(elapsed=4000)), 80, 30)
 
 
+def test_past_upper_bound_is_marked_beyond_colour():
+    over = render_text(snap(run=run(elapsed=2000)), 80, 30)
+    past = render_text(snap(run=run(elapsed=4000)), 80, 30)
+    assert "! past upper bound" in past and "!" not in over
+
+
+def test_past_upper_bound_is_bold_red_and_over_estimate_yellow():
+    def style_of(elapsed, phrase):
+        text = _run_rows(run(elapsed=elapsed), None)[2]
+        (span,) = [s for s in text.spans if text.plain[s.start : s.end].endswith(phrase)]
+        return str(span.style)
+
+    assert style_of(4000, "past upper bound") == "bold red"
+    assert style_of(2000, "over estimate") == "yellow"
+
+
+def test_title_is_the_bare_job_id():
+    rows = render_text(snap(), 80, 30).splitlines()
+    assert rows[0].strip() == "job-abc"
+    assert render_text(snap(ended=True), 80, 30).splitlines()[0].strip() == "job-abc  job ended"
+
+
 def test_engine_exited_is_said_plainly():
     text = render_text(snap(run=run(engine_exited=True)), 80, 30)
     assert "engine exited; waiting for the server to record it" in text
@@ -134,3 +156,14 @@ def test_tiny_terminal_waiting_and_unlimited():
 
 def test_ended_job_says_ended():
     assert "job ended" in render_text(snap(ended=True), 80, 30)
+
+
+def test_tiny_terminal_says_what_the_run_is_doing():
+    assert "engine exited" in render_text(snap(run=run(engine_exited=True)), 50, 10)
+    assert "runs on enzo" in render_text(snap(run=run(elsewhere="enzo")), 50, 10)
+    assert "job ended" in render_text(snap(ended=True), 50, 10)
+
+
+def test_tiny_terminal_shortens_a_long_state_so_the_budget_survives():
+    text = render_text(snap(waiting_on="x" * 100), 40, 10)
+    assert "…" in text and "2/10" in text

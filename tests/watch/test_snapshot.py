@@ -6,13 +6,21 @@ import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from experiment_helpers import config, estimate, propose, tree_digest
+from experiment_helpers import GB, RUN, config, estimate, propose, tree_digest
 
+from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.experiments import (
+    Evaluation,
     ExperimentState,
+    Failure,
+    RunResult,
+    finish_run,
     get_experiment,
+    mark_running,
     record_approval_decision,
+    record_evaluation,
     request_approval,
+    start_experiment,
 )
 from reconstruct_anything.job import RELAYED_QUESTION, Approval, BudgetLimits
 from reconstruct_anything.storage.prune import end_job
@@ -155,11 +163,65 @@ def test_agent_idle_reports_the_last_action_and_its_age(fresh_job):
     assert waiting == f"agent: last action {last.action}, 7 min ago"
 
 
+@pytest.mark.parametrize(
+    ("elapsed", "age"),
+    [
+        (timedelta(seconds=45), "45s ago"),
+        (timedelta(minutes=59, seconds=59), "59 min ago"),
+        (timedelta(hours=5, minutes=30), "5 h ago"),
+        (timedelta(days=14, hours=3), "14 d ago"),
+        (timedelta(seconds=-30), "0s ago"),
+    ],
+)
+def test_the_agents_idle_age_is_humanised(fresh_job, elapsed, age):
+    last = fresh_job.ledger.entries()[-1]
+    waiting = snap(fresh_job, now=last.timestamp + elapsed).waiting_on
+    assert waiting == f"agent: last action {last.action}, {age}"
+
+
 def test_experiment_lines(fresh_job, library, images):
     experiment_id = awaiting(fresh_job, library, images)
     (line,) = snap(fresh_job).experiments
     assert (line.id, line.stage, line.state) == (experiment_id, "S1", "awaiting-approval")
     assert line.wall_seconds is None and line.note == ""
+
+
+def finished(job, library, images, policy, outcome, failure=None):
+    record = propose(job, config(library, images))
+    start_experiment(
+        job,
+        record.id,
+        estimate(),
+        policy=policy,
+        reason="testing",
+        free_space=lambda _: 500 * GB,
+        job_bytes=0,
+    )
+    mark_running(job, record.id, RUN)
+    result = RunResult(stage_reached=Stage.S1, wall_clock=timedelta(minutes=20), gpu_hours=0.3)
+    finish_run(job, record.id, outcome, result, failure=failure)
+    return record.id
+
+
+def test_a_failed_experiment_line_names_its_failure_class(fresh_job, library, images, policy):
+    failure = Failure(failure_class="out-of-gpu-memory", message="oom")
+    finished(fresh_job, library, images, policy, "failed", failure)
+    (line,) = snap(fresh_job).experiments
+    assert (line.state, line.note, line.wall_seconds) == ("failed", "out-of-gpu-memory", 1200.0)
+
+
+def test_an_evaluated_experiment_line_leads_with_its_first_metric(
+    fresh_job, library, images, policy
+):
+    experiment_id = finished(fresh_job, library, images, policy, "succeeded")
+    record_evaluation(
+        fresh_job,
+        experiment_id,
+        Evaluation(metrics={"cameras_registered_share": 0.95}),
+        reason="done",
+    )
+    (line,) = snap(fresh_job).experiments
+    assert (line.state, line.note) == ("evaluated", "cameras_registered_share 0.95")
 
 
 def test_ended_job_has_ended_at(fresh_job):

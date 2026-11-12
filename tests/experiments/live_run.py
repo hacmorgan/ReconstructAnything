@@ -5,6 +5,7 @@ Fixtures here are exposed by the conftests of `tests/experiments` and `tests/wat
 
 import os
 import signal
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -40,8 +41,10 @@ def running_job(job, library, images, small_policy, make_runner):  # noqa: F811
     def kill_engine() -> None:
         engine = engine_info(job, experiment_id)
         os.kill(engine.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
         while process_alive(engine.pid, engine.start_ticks, engine.boot_id):
-            pass
+            assert time.monotonic() < deadline, f"engine {engine.pid} survived SIGKILL"
+            time.sleep(0.01)
 
     return SimpleNamespace(
         job=job,

@@ -1,3 +1,6 @@
+import errno
+import fcntl
+import logging
 import os
 import sys
 import threading
@@ -275,3 +278,130 @@ def test_watch_command_passes_the_config(tmp_path):
     command = watch_command(tmp_path / "jobs", config)("job-a")
 
     assert command[1:4] == ["--config", str(config), "watch"]
+
+
+def test_too_little_time_left_gives_up_before_a_split(tmux_server, tmp_path, caplog):
+    # Under the tmux per-call timeout a split could act without answering, leaving a pane
+    # without its mark.
+    tight = PaneHost(
+        tmux_server.tmux(), tmux_server.caller, stub, lock_dir=tmp_path, deadline_seconds=1.0
+    )
+    object.__setattr__(tight._tmux, "timeout", 5.0)
+    with caplog.at_level("WARNING"):
+        tight.show("job-a")
+    assert len(tmux_server.panes()) == 1
+    assert "too little time" in caplog.text
+
+
+def test_too_little_time_left_gives_up_before_a_respawn(tmux_server, tmp_path, caplog):
+    host(tmux_server, tmp_path).show("job-a")
+    (first,) = ours(tmux_server)
+    tight = PaneHost(
+        tmux_server.tmux(), tmux_server.caller, stub, lock_dir=tmp_path, deadline_seconds=1.0
+    )
+    object.__setattr__(tight._tmux, "timeout", 5.0)
+    with caplog.at_level("WARNING"):
+        tight.show("job-b")
+    (still,) = ours(tmux_server)
+    assert still["pane_pid"] == first["pane_pid"]
+    assert "job-b" in caplog.text
+
+
+def fake_tmux(tmp_path: Path, split: str) -> Tmux:
+    """A tmux that describes a caller pane, lists no panes, and answers `split-window` with
+    `split` (a shell snippet)."""
+    script = tmp_path / "tmux"
+    script.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        "  case $arg in\n"
+        f'    display-message) echo "%0 @0 0 {os.getpid()}"; exit 0;;\n'
+        "    list-panes) exit 0;;\n"
+        f"    split-window) {split};;\n"
+        "  esac\n"
+        "done\n"
+    )
+    script.chmod(0o755)
+    return Tmux(
+        socket=None, server_args=("-L", "ra-test-fake"), timeout=0.3, executable=str(script)
+    )
+
+
+def test_a_split_that_times_out_is_logged_as_possibly_opened(tmp_path, caplog):
+    pane_host = PaneHost(fake_tmux(tmp_path, "exec sleep 10"), "%0", stub, lock_dir=tmp_path)
+    with caplog.at_level(logging.WARNING):
+        pane_host.show("job-a")
+    assert "a pane may have opened" in caplog.text
+
+
+def test_a_refused_split_is_logged_and_never_raised(tmp_path, caplog):
+    tmux = fake_tmux(tmp_path, "echo 'no space for new pane' >&2; exit 1")
+    pane_host = PaneHost(tmux, "%0", stub, lock_dir=tmp_path)
+    with caplog.at_level(logging.INFO):
+        pane_host.show("job-a")
+    assert "could not open the pane (no space for new pane)" in caplog.text
+
+
+def test_an_unusable_lock_directory_gives_no_pane(tmux_server, tmp_path, caplog):
+    pane_host = PaneHost(
+        tmux_server.tmux(), tmux_server.caller, stub, lock_dir=tmp_path / "missing"
+    )
+    with caplog.at_level(logging.WARNING):
+        pane_host.show("job-a")
+    assert len(tmux_server.panes()) == 1
+    assert "could not open the lock" in caplog.text
+
+
+def test_a_lock_held_past_the_deadline_gives_no_second_pane(tmux_server, tmp_path, caplog):
+    host(tmux_server, tmp_path).show("job-a")
+    (lock,) = tmp_path.glob("pane-*.lock")
+    descriptor = os.open(lock, os.O_RDWR)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    try:
+        impatient = PaneHost(
+            tmux_server.tmux(), tmux_server.caller, stub, lock_dir=tmp_path, deadline_seconds=0.5
+        )
+        with caplog.at_level(logging.WARNING):
+            impatient.show("job-b")
+    finally:
+        os.close(descriptor)
+    assert "held" in caplog.text and "too long" in caplog.text
+    (still,) = ours(tmux_server)
+    assert "job-a" in still["pane_start_command"]
+
+
+def test_an_unexpected_lock_error_gives_no_pane(tmux_server, tmp_path, monkeypatch, caplog):
+    def broken(descriptor, operation):
+        raise OSError(errno.EIO, "disk on fire")
+
+    monkeypatch.setattr(fcntl, "flock", broken)
+    with caplog.at_level(logging.WARNING):
+        host(tmux_server, tmp_path).show("job-a")
+    assert len(tmux_server.panes()) == 1
+    assert "could not lock" in caplog.text
+
+
+def test_from_environment_with_unreachable_tmux_is_none(tmp_path):
+    environ = {"TMUX": f"{tmp_path}/ra-test-nobody,1,0", "TMUX_PANE": "%0"}
+    assert PaneHost.from_environment(stub, environ=environ, pid=os.getpid()) is None
+
+
+def test_tmux_failures_are_classified(tmp_path):
+    def failing(stderr: str) -> Tmux:
+        script = tmp_path / "tmux"
+        script.write_text(f"#!/bin/sh\necho '{stderr}' >&2\nexit 1\n")
+        script.chmod(0o755)
+        return Tmux(server_args=("-L", "ra-test-fake"), executable=str(script))
+
+    def ask(tmux: Tmux):
+        return tmux.run("list-panes", deadline=time.monotonic() + 5)
+
+    refused = ask(failing("error connecting to /tmp/x (Connection refused)"))
+    assert refused.gone and not refused.ok
+    denied = ask(failing("error connecting to /tmp/x (Permission denied)"))
+    assert not denied.gone and "Permission denied" in denied.error
+    assert ask(failing("no server running on /tmp/x")).gone
+    assert not ask(failing("some other failure")).gone
+
+    missing = ask(Tmux(server_args=("-L", "ra-test-fake"), executable=str(tmp_path / "absent")))
+    assert not missing.ok and not missing.gone and not missing.timed_out and missing.error

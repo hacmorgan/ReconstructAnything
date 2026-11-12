@@ -242,7 +242,15 @@ class PaneHost:
                 panes.append(_OurPane(pane_id=fields[0], dead=fields[1] != "0", job=fields[3]))
         return sorted(panes, key=lambda pane: pane.dead)
 
+    def _require_time_to_answer(self, deadline: float, purpose: str) -> None:
+        """Give up unless tmux has its full per-call timeout left: a split that times out may
+        still act, leaving an unmarked second pane."""
+        if deadline - time.monotonic() < self._tmux.timeout:
+            logger.warning("progress pane: too little time left to %s", purpose)
+            raise _GiveUp
+
     def _split(self, job_id: str, cwd: str | None, deadline: float) -> None:
+        self._require_time_to_answer(deadline, "open the pane")
         directory = ["-c", cwd.replace("#", "##")] if cwd is not None else []
         result = self._run(
             *("split-window", "-h", "-d", "-l", PANE_WIDTH, "-P", "-F", "#{pane_id}"),
@@ -257,6 +265,7 @@ class PaneHost:
         self._set_marks(pane, job_id, deadline, mark_owner=True)
 
     def _respawn(self, pane: str, job_id: str, deadline: float) -> None:
+        self._require_time_to_answer(deadline, f"show job {job_id} in pane {pane}")
         self._check(
             self._run("respawn-pane", "-k", "-t", pane, *self._command(job_id), deadline=deadline),
             f"show job {job_id} in pane {pane}",

@@ -71,8 +71,16 @@ def test_exits_when_server_pid_is_gone(fresh_job, fake_time, console, monkeypatc
     assert fake_time.slept == []
 
 
+def test_a_gone_server_never_enters_the_alternate_screen(
+    fresh_job, fake_time, console, monkeypatch
+):
+    monkeypatch.setattr(app, "server_alive", lambda pid: False)
+    assert watch(fresh_job.paths.root, fake_time, console, server_pid=999999) == 0
+    assert console.file.getvalue() == ""
+
+
 def test_keeps_running_while_server_is_alive(fresh_job, fake_time, console, monkeypatch):
-    alive = iter([True, True, False])
+    alive = iter([True, True, True, False])
     monkeypatch.setattr(app, "server_alive", lambda pid: next(alive))
     assert watch(fresh_job.paths.root, fake_time, console, server_pid=1) == 0
     assert len(fake_time.slept) == 2
@@ -160,6 +168,14 @@ def test_default_job_none_when_nothing_open(tmp_path, capture):
     assert default_job(root) is None
     job = Job.create(root, prompt="a", data_path=capture)
     end_job(job, best=None, outcome="satisfied", reason="done")
+    assert default_job(root) is None
+
+
+def test_default_job_skips_a_job_whose_ledger_cannot_be_read(tmp_path, capture):
+    root = tmp_path / "torn"
+    job = Job.create(root, prompt="a", data_path=capture)
+    with job.paths.ledger_file.open("a") as f:
+        f.write('{"seq": ')
     assert default_job(root) is None
 
 

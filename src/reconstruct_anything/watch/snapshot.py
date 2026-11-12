@@ -234,8 +234,18 @@ def _waiting_on(
     if not entries:
         return None
     last = entries[-1]
-    minutes = max(0, int((now - last.timestamp).total_seconds() // 60))
-    return f"agent: last action {last.action}, {minutes} min ago"
+    return f"agent: last action {last.action}, {_age((now - last.timestamp).total_seconds())}"
+
+
+def _age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s ago"
+    if seconds < 3600:
+        return f"{seconds // 60} min ago"
+    if seconds < 86400:
+        return f"{seconds // 3600} h ago"
+    return f"{seconds // 86400} d ago"
 
 
 def _subject(entry: LedgerEntry) -> str | None:

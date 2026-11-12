@@ -75,7 +75,7 @@ def _rows(snapshot: Snapshot, height: int) -> list[Text]:
 
 
 def _title(snapshot: Snapshot) -> Text:
-    title = Text(f"job {snapshot.job_id}", style="bold")
+    title = Text(snapshot.job_id, style="bold")
     if snapshot.ended_at is not None:
         title.append("  job ended", style="bold red")
     return title
@@ -115,7 +115,7 @@ def _run_rows(run: RunView, gpu: GpuReading | None) -> list[Text]:
     rows = [
         title,
         Text(f"node {run.nodes_done}/{run.nodes_total} {run.current_node or ''}".rstrip()),
-        Text(f"elapsed {_duration(run.elapsed_seconds)} · {_eta(run)}".rstrip(" ·")),
+        _timing(run),
         *(Text(line, style="dim") for line in run.log_tail),
     ]
     stats = []
@@ -129,15 +129,26 @@ def _run_rows(run: RunView, gpu: GpuReading | None) -> list[Text]:
     return rows
 
 
-def _eta(run: RunView) -> str:
+def _timing(run: RunView) -> Text:
+    row = Text(f"elapsed {_duration(run.elapsed_seconds)}")
+    eta, style = _eta(run)
+    if eta:
+        row.append(" · ")
+        row.append(eta, style=style)
+    return row
+
+
+def _eta(run: RunView) -> tuple[str, str]:
+    """The ETA text and its style. "past upper bound" leads with "!" so it stands out without
+    colour."""
     if run.expected_seconds is None:
-        return ""
+        return "", ""
     if run.upper_seconds is not None and run.elapsed_seconds >= run.upper_seconds:
-        return "past upper bound"
+        return "! past upper bound", "bold red"
     if run.elapsed_seconds >= run.expected_seconds:
-        return "over estimate"
+        return "over estimate", "yellow"
     minutes = max(1, round((run.expected_seconds - run.elapsed_seconds) / 60))
-    return f"ETA ~{minutes} min"
+    return f"ETA ~{minutes} min", ""
 
 
 def _waiting_rows(snapshot: Snapshot) -> list[Text]:
