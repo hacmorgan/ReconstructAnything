@@ -194,3 +194,51 @@ def test_serve_without_the_switch_builds_no_host(
     monkeypatch.setattr(server_module.MCPServer, "run", lambda self, transport: None)
 
     assert server_module.serve(config) == 0
+
+
+def test_serve_with_a_bad_switch_runs_without_a_pane(
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from reconstruct_anything.mcp import server as server_module
+
+    config = tmp_path / "config.toml"
+    config.write_text('[progress_pane]\nenabled = "no"\n', encoding="utf-8")
+    monkeypatch.setattr(server_module, "local_services", lambda *a, **k: services)
+    monkeypatch.setattr(
+        server_module.PaneHost,
+        "from_environment",
+        lambda command: pytest.fail("the switch is not valid"),
+    )
+    monkeypatch.setattr(server_module.MCPServer, "run", lambda self, transport: None)
+
+    with caplog.at_level(logging.WARNING):
+        assert server_module.serve(config) == 0
+    assert "progress_pane" in caplog.text and "enabled" in caplog.text
+
+
+def test_serve_without_the_watch_program_runs_without_a_pane(
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from reconstruct_anything.mcp import server as server_module
+
+    config = tmp_path / "config.toml"
+    config.write_text("[progress_pane]\nenabled = true\n", encoding="utf-8")
+    missing = tmp_path / "bin" / "reconstruct-anything"
+    monkeypatch.setattr(server_module, "local_services", lambda *a, **k: services)
+    monkeypatch.setattr(server_module, "watch_executable", lambda: missing)
+    monkeypatch.setattr(
+        server_module.PaneHost,
+        "from_environment",
+        lambda command: pytest.fail("the pane could not run"),
+    )
+    monkeypatch.setattr(server_module.MCPServer, "run", lambda self, transport: None)
+
+    with caplog.at_level(logging.WARNING):
+        assert server_module.serve(config) == 0
+    assert f"{missing} is not an executable program" in caplog.text

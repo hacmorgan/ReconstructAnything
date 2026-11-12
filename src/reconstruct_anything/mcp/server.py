@@ -12,6 +12,8 @@ Prompt: `reconstruct`, the playbook (`playbook.md`) with the task.
 from __future__ import annotations
 
 import json
+import logging
+import os
 from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
@@ -27,7 +29,7 @@ from ..experiments.service import ExperimentService
 from ..job import Job
 from ..render.renderer import Renderer
 from ..storage import StoragePolicy, load_policy
-from ..watch.pane import PaneHost, watch_command
+from ..watch.pane import PaneHost, watch_command, watch_executable
 from . import (
     approvals,
     job_creation,
@@ -41,6 +43,8 @@ from . import (
     tools_storage,
 )
 from .services import SegmenterFactory, Services
+
+logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """\
 ReconstructAnything runs photogrammetry (AliceVision through Meshroom, OpenMVS for dense \
@@ -144,9 +148,8 @@ def _register_resources(server: MCPServer, services: Services) -> None:
 def serve(config: Path | None = None, jobs_root: Path | None = None) -> int:
     """Serve the local engines over stdio until the client disconnects."""
     services = local_services(load_policy(config), jobs_root=jobs_root)
-    pane = None
-    if load_pane_enabled(config):
-        pane = PaneHost.from_environment(watch_command(services.jobs_root, config))
+    pane = _progress_pane(services.jobs_root, config)
+    if pane is not None:
         services = replace(services, progress_pane=pane)
     try:
         build_server(services).run("stdio")
@@ -154,3 +157,20 @@ def serve(config: Path | None = None, jobs_root: Path | None = None) -> int:
         if pane is not None:
             pane.close()
     return 0
+
+
+def _progress_pane(jobs_root: Path, config: Path | None) -> PaneHost | None:
+    """The pane host, or None when the pane is off, cannot run, or this is not tmux. A bad setting
+    is logged, not raised: the pane is never a reason for the server to fail."""
+    try:
+        enabled = load_pane_enabled(config)
+    except ValueError as err:
+        logger.warning("no progress pane: %s", err)
+        return None
+    if not enabled:
+        return None
+    executable = watch_executable()
+    if not os.access(executable, os.X_OK):
+        logger.warning("no progress pane: %s is not an executable program", executable)
+        return None
+    return PaneHost.from_environment(watch_command(jobs_root, config))
