@@ -32,6 +32,7 @@ flowchart LR
   over needs your approval in a Claude Code dialog.
 - **Evidence, not vibes.** Results are judged on numbers, renders from fixed views, reprojection
   against masks, and goals you set.
+- **Live progress.** Inside tmux, a pane beside Claude shows the run as it happens.
 - **Work is reused.** Experiments share a cache, so a new one only redoes the stages it changes.
 - **A choice of dense engine.** Meshroom or OpenMVS, compared side by side on the same camera
   solve.

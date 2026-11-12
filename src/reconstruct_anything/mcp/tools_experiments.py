@@ -230,6 +230,7 @@ def register(server: MCPServer, services: Services) -> None:
         record = started.experiment
         assert record.start is not None
         estimate = started.estimate.estimate
+        services.show_progress(job_id)
         return {
             "experiment": experiment,
             "state": started.progress.state,

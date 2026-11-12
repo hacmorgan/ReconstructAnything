@@ -12,6 +12,7 @@ Prompt: `reconstruct`, the playbook (`playbook.md`) with the task.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
@@ -19,12 +20,14 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 
 from ..capture.segmenter import DevicePolicy, SegmenterChoice, bundled_sam_checkpoint, sam_choice
+from ..config import load_pane_enabled
 from ..engine.meshroom_api import MeshroomInstall
 from ..engine.recipes import RecipeError
 from ..experiments.service import ExperimentService
 from ..job import Job
 from ..render.renderer import Renderer
 from ..storage import StoragePolicy, load_policy
+from ..watch.pane import PaneHost, watch_command
 from . import (
     approvals,
     job_creation,
@@ -141,5 +144,13 @@ def _register_resources(server: MCPServer, services: Services) -> None:
 def serve(config: Path | None = None, jobs_root: Path | None = None) -> int:
     """Serve the local engines over stdio until the client disconnects."""
     services = local_services(load_policy(config), jobs_root=jobs_root)
-    build_server(services).run("stdio")
+    pane = None
+    if load_pane_enabled(config):
+        pane = PaneHost.from_environment(watch_command(services.jobs_root, config))
+        services = replace(services, progress_pane=pane)
+    try:
+        build_server(services).run("stdio")
+    finally:
+        if pane is not None:
+            pane.close()
     return 0

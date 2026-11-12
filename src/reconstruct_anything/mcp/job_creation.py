@@ -498,7 +498,9 @@ def register(server: MCPServer, services: Services) -> None:
                 return dict(CHANGED)
             if approval is not None and asked.blocked and verdict != "approved":
                 return refused(asked, approval, reason)
-            return created(asked, verdict == "approved", approval, **options)
+            result = created(asked, verdict == "approved", approval, **options)
+        services.show_progress(result["job"])
+        return result
 
 
 _CHANGED_QUESTION = (

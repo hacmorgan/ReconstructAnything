@@ -33,6 +33,7 @@ from ..render.renderer import SceneRenderer
 from ..storage import StoragePolicy
 from ..storage.archive import ArchiveError
 from ..storage.prune import PruneRefusedError
+from ..watch.pane import PaneHost
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +74,22 @@ class Services:
     # Draws without the GPU (llvmpipe, a CPU stand-in), used while an engine run is live; None
     # when the server has none.
     software_renderer: RendererFactory | None = None
+    # The tmux pane showing a job's progress; None outside tmux or when switched off.
+    progress_pane: PaneHost | None = None
 
     @property
     def jobs_root(self) -> Path:
         return self.experiments.jobs_root
+
+    def show_progress(self, job_id: str) -> None:
+        """Show the job's progress pane; never raises, since the pane must not change a tool's
+        result."""
+        if self.progress_pane is None:
+            return
+        try:
+            self.progress_pane.show(job_id)
+        except Exception:
+            logger.warning("progress pane for job %s failed", job_id, exc_info=True)
 
     def job(self, job_id: str, *, read_only: bool = False) -> Job:
         """The job, opened afresh; a ToolError naming the known jobs if there is none.

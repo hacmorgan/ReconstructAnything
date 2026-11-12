@@ -125,8 +125,29 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
     limit at or below its default over a folder with no open job must create without a dialog.
 13. Optional: repeat step 7 from a background subagent to see whether the dialog reaches the
     user there (undocumented; a cancel must still block the run).
-14. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
+14. Progress pane: run step 5 and the step-10 start inside tmux on enzo, with Claude Code in a
+    pane. `create_job` opens a pane beside it without taking focus, showing the new job, and
+    `start_experiment` shows the run in the same pane; it updates during the run and keeps
+    updating while you switch tmux windows and back. Outside tmux nothing opens and no tool
+    result changes. Ask for `end_job`: the pane closes. Quit Claude Code with a pane open: it
+    closes with the server. Over plain ssh (no tmux),
+    `reconstruct-anything watch --job <id>` shows the same view.
+15. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
     `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
+
+## Progress pane
+
+When the MCP server runs inside tmux, `create_job` and `start_experiment` open a pane beside the
+agent's with the live progress view of the job (without taking focus); it closes when the job
+ends or the server exits. Outside tmux nothing opens. To turn it off, add this to the config
+file:
+
+```toml
+[progress_pane]
+enabled = false
+```
+
+The same view runs by hand, in any terminal: `reconstruct-anything watch [--job ID]`.
 
 ## Storage commands
 
