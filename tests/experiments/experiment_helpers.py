@@ -1,4 +1,6 @@
 import hashlib
+import subprocess
+import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -99,3 +101,31 @@ def recurate(job: Job, image: Path, data: bytes) -> None:
     )
     updated = manifest.model_copy(update={"copies": {**manifest.copies, image_id: copy}})
     write_atomic(job.paths.working_copies_file, updated.model_dump_json().encode())
+
+
+def tree_digest(root: Path) -> dict[str, str]:
+    """Every file under `root` -> sha256 of its bytes, to show nothing was written."""
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+_TRY_FLOCK = (
+    "import fcntl, os, sys\n"
+    "try:\n"
+    "    fd = os.open(sys.argv[1], os.O_RDWR)\n"
+    "except FileNotFoundError:\n"
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "except BlockingIOError:\n"
+    "    sys.exit(1)\n"
+)
+
+
+def lock_is_free(path: Path) -> bool:
+    """Whether nobody holds the lock at `path`, asked of a fresh process so the caller's own
+    descriptors do not count. A missing file is free, and is not created."""
+    return subprocess.run([sys.executable, "-c", _TRY_FLOCK, str(path)]).returncode == 0

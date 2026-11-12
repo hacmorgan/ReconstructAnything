@@ -89,7 +89,6 @@ from .failures import (
     remedies,
 )
 from .node_status import (
-    EXCERPT_LINES,
     FAILED_STATES,
     LOG_TAIL_LINES,
     SUCCESS,
@@ -103,6 +102,7 @@ from .node_status import (
     stage_leaves,
     tail,
 )
+from .progress import node_statuses, read_progress
 from .runner import (
     GpuHeldError,
     OrphanRun,
@@ -635,9 +635,6 @@ class MeshroomRunner:
 
     # --- reading a run ---
 
-    def _statuses(self, plan: RunPlan) -> dict[str, NodeStatus]:
-        return {n.name: node_status(n.name, n.node_type, Path(n.folder)) for n in plan.nodes}
-
     def _progress(
         self,
         experiment: Experiment,
@@ -648,44 +645,7 @@ class MeshroomRunner:
         failure: Failure | None = None,
         result: RunResult | None = None,
     ) -> RunProgress:
-        statuses = self._statuses(plan)
-        cached_starts = dict(plan.cached_starts)
-        computed = [
-            n.name
-            for n in plan.nodes
-            if n.name in plan.to_execute
-            or (n.name in cached_starts and statuses[n.name].start != cached_starts[n.name])
-        ]
-        cached = [n.name for n in plan.nodes if n.name in cached_starts and n.name not in computed]
-        current = next((n for n in computed if statuses[n].state == "RUNNING"), None)
-        excerpt = ""
-        if current is not None:
-            excerpt = statuses[current].log_tail(EXCERPT_LINES)
-        elif failure is not None and failure.node is not None:
-            excerpt = statuses[failure.node].log_tail(EXCERPT_LINES)
-        if not excerpt:
-            excerpt = tail(run_dir / COMPUTE_LOG, EXCERPT_LINES)
-        engine = read_model(run_dir / ENGINE_FILE, EngineInfo)
-        if result is not None:
-            elapsed = result.wall_clock.total_seconds()
-        elif engine is not None:
-            elapsed = max(0.0, (now() - engine.started_at).total_seconds())
-        else:
-            elapsed = 0.0
-        return RunProgress(
-            experiment=experiment.id,
-            state=state,
-            nodes_total=len(plan.to_execute),
-            nodes_done=sum(statuses[n].state == SUCCESS for n in plan.to_execute),
-            current_node=current,
-            cached=tuple(cached),
-            computed=tuple(computed),
-            log_excerpt=excerpt,
-            elapsed_seconds=elapsed,
-            free_bytes=free_space_function(plan.free_space_probe)(Path(plan.hot_root)),
-            failure=failure,
-            result=result,
-        )
+        return read_progress(experiment, run_dir, plan, state, failure=failure, result=result)
 
     def _recorded(self, experiment: Experiment) -> RunProgress:
         """A run that has ended, as the ledger recorded it."""
@@ -723,7 +683,7 @@ class MeshroomRunner:
             wall = max(now() - experiment.run.started_at, timedelta(0))
             result = RunResult(wall_clock=wall, gpu_hours=wall.total_seconds() / 3600)
             return self._record(job, experiment, "failed", result, failure)
-        statuses = self._statuses(plan)
+        statuses = node_statuses(plan)
         cancel = read_model(run_dir / CANCEL_FILE, CancelRequest)
         outcome = read_model(run_dir / OUTCOME_FILE, Outcome)
         returncode = outcome.returncode if outcome else None
