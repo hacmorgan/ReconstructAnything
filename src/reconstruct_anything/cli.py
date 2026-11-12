@@ -8,10 +8,13 @@ agent (spec 3.6).
     reconstruct-anything unpin   --job JOB N --reason TEXT
     reconstruct-anything archive --job JOB [--dry-run]
     reconstruct-anything restore --job JOB
+    reconstruct-anything watch   [--config FILE] [--job JOB] [--server-pid PID]
 
 `serve` runs the MCP server over stdio for an MCP client (Claude Code) to launch. JOB is a job
 directory, or a job id under the configured hot root. `prune` is a dry run unless
 `--apply` is given: deletion happens only on request. Every change is ledgered as the user's.
+`watch` is a read-only live view of a job (the newest open one without `--job`); it exits when the
+job ends, or when `--server-pid` is gone.
 """
 
 from __future__ import annotations
@@ -30,16 +33,38 @@ from .storage.retention import pin_experiment, retention, unpin_experiment
 DEFAULT_REASON = "requested from the command line"
 
 
+def _resolve_job(spec: str, config: Path | None) -> tuple[Path | None, str]:
+    """The job directory for `spec`, or None with what to tell the user."""
+    path = Path(spec).expanduser()
+    if (path / "job.json").is_file():
+        return path, ""
+    jobs_root = load_policy(config).jobs_root
+    if (jobs_root / spec / "job.json").is_file():
+        return jobs_root / spec, ""
+    return None, f"no job at {path} and no job {spec!r} under {jobs_root}"
+
+
 def open_job(spec: str, config: Path | None, *, read_only: bool = False) -> Job:
     """`read_only` for commands that change nothing: job.json is not rewritten even when the
     ledger is ahead of it."""
-    path = Path(spec).expanduser()
-    if (path / "job.json").is_file():
-        return Job.open_dir(path, read_only=read_only)
-    jobs_root = load_policy(config).jobs_root
-    if (jobs_root / spec / "job.json").is_file():
-        return Job.open_dir(jobs_root / spec, read_only=read_only)
-    raise SystemExit(f"no job at {path} and no job {spec!r} under {jobs_root}")
+    path, problem = _resolve_job(spec, config)
+    if path is None:
+        raise SystemExit(problem)
+    return Job.open_dir(path, read_only=read_only)
+
+
+def _watch(args: argparse.Namespace) -> int:
+    from .watch.app import default_job, run_watch
+
+    if args.job is None:
+        path = default_job(load_policy(args.config).jobs_root)
+        problem = "no job to watch"
+    else:
+        path, problem = _resolve_job(args.job, args.config)
+    if path is None:
+        print(problem, file=sys.stderr)
+        return 1
+    return run_watch(path, server_pid=args.server_pid)
 
 
 def _usage(job: Job, _: argparse.Namespace) -> int:
@@ -119,6 +144,11 @@ def build_parser() -> argparse.ArgumentParser:
     # Also accepted after `serve`, where an MCP client's command line tends to put it.
     serve.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="config file")
 
+    watch = commands.add_parser("watch", help="live view of a job's progress (read-only)")
+    watch.add_argument("--job", help="job directory, or job id (default: the newest open job)")
+    watch.add_argument("--server-pid", type=int, help="exit when this process is gone")
+    watch.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="config file")
+
     def command(name: str, handler, help_text: str) -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=help_text)
         sub.add_argument("--job", required=True, help="job directory, or job id")
@@ -152,6 +182,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .mcp import serve
 
         return serve(args.config, args.jobs_root)
+    if args.command == "watch":
+        return _watch(args)
     changes = args.command in ("pin", "unpin", "restore") or (
         getattr(args, "apply", False) or (args.command == "archive" and not args.dry_run)
     )

@@ -114,3 +114,40 @@ def test_serve_takes_config_before_or_after_the_command(
 
     assert main(argv) == 0
     assert served == [config]
+
+
+def test_cli_watch_parses_job_and_server_pid(monkeypatch, job_dir):
+    seen = {}
+
+    def fake_run_watch(path, *, server_pid, **kwargs):
+        seen.update(path=path, server_pid=server_pid)
+        return 0
+
+    monkeypatch.setattr("reconstruct_anything.watch.app.run_watch", fake_run_watch)
+    assert main(["watch", "--job", str(job_dir), "--server-pid", "123"]) == 0
+    assert seen == {"path": job_dir, "server_pid": 123}
+
+
+def test_cli_watch_accepts_config_after_the_subcommand(monkeypatch, job_dir, tmp_path):
+    monkeypatch.setattr(
+        "reconstruct_anything.watch.app.run_watch", lambda path, *, server_pid, **kw: 0
+    )
+    assert main(["watch", "--config", str(tmp_path / "c.toml"), "--job", str(job_dir)]) == 0
+
+
+def test_cli_watch_unknown_job_is_one_on_stderr(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("reconstruct_anything.watch.app.run_watch", lambda *a, **k: 0)
+    assert main(["watch", "--job", "nope", "--config", str(_config(tmp_path))]) == 1
+    assert "nope" in capsys.readouterr().err
+
+
+def test_cli_watch_without_job_and_no_open_job_is_one(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("reconstruct_anything.watch.app.run_watch", lambda *a, **k: 0)
+    assert main(["watch", "--config", str(_config(tmp_path))]) == 1
+    assert "no job to watch" in capsys.readouterr().err
+
+
+def _config(tmp_path: Path) -> Path:
+    path = tmp_path / "config.toml"
+    path.write_text(f'[storage]\nhot_root = "{tmp_path / "hot"}"\n')
+    return path
