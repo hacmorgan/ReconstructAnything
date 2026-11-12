@@ -82,6 +82,55 @@ def test_close_kills_our_pane(tmux_server, tmp_path):
     assert [p["pane_id"] for p in tmux_server.panes()] == [tmux_server.caller]
 
 
+def end_viewer_keeping_the_pane(server, pane: dict[str, str]) -> None:
+    server("set-option", "-p", "-t", pane["pane_id"], "remain-on-exit", "on")
+    os.kill(int(pane["pane_pid"]), 15)
+    for _ in range(200):
+        if ours(server)[0]["pane_dead"] == "1":
+            return
+        time.sleep(0.01)
+    raise AssertionError("the viewer did not exit")
+
+
+def test_dead_pane_is_respawned_in_place(tmux_server, tmp_path):
+    pane_host = host(tmux_server, tmp_path)
+    pane_host.show("job-a")
+    (first,) = ours(tmux_server)
+    end_viewer_keeping_the_pane(tmux_server, first)
+
+    pane_host.show("job-a")
+
+    assert len(tmux_server.panes()) == 2
+    (again,) = ours(tmux_server)
+    assert again["pane_id"] == first["pane_id"]
+    assert again["pane_dead"] == "0"
+
+
+def test_dead_pane_shows_the_next_job(tmux_server, tmp_path):
+    pane_host = host(tmux_server, tmp_path)
+    pane_host.show("job-a")
+    (first,) = ours(tmux_server)
+    end_viewer_keeping_the_pane(tmux_server, first)
+
+    pane_host.show("job-b")
+
+    (again,) = ours(tmux_server)
+    assert again["pane_id"] == first["pane_id"]
+    assert again["pane_dead"] == "0"
+    assert again["@reconstruct-anything-job"] == "job-b"
+
+
+def test_close_kills_a_dead_marked_pane(tmux_server, tmp_path):
+    pane_host = host(tmux_server, tmp_path)
+    pane_host.show("job-a")
+    (first,) = ours(tmux_server)
+    end_viewer_keeping_the_pane(tmux_server, first)
+
+    pane_host.close()
+
+    assert [p["pane_id"] for p in tmux_server.panes()] == [tmux_server.caller]
+
+
 def test_unmarked_pane_is_never_killed(tmux_server, tmp_path):
     pane_host = host(tmux_server, tmp_path)
     pane_host.show("job-a")

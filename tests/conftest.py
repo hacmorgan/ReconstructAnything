@@ -12,8 +12,44 @@ from reconstruct_anything.capture import load_image_set, prepare_working_copies
 from reconstruct_anything.engine.recipes import RecipeLibrary, load_recipe_library
 from reconstruct_anything.job import BudgetLimits, Job
 from reconstruct_anything.storage import StoragePolicy
+from reconstruct_anything.watch.tmux import Tmux
 
 GB = 10**9
+
+# The developer's own tmux server runs where these tests run. Tests may only reach a private
+# server: `-L ra-test-*` (tests/watch/tmux_server.py) or a socket under pytest's temp dir.
+PRIVATE_TMUX_PREFIX = "ra-test-"
+
+
+@pytest.fixture(autouse=True)
+def no_inherited_tmux(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide the developer's $TMUX, so code that reads os.environ (an MCP server built in a test)
+    never opens a pane on their server."""
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def guard_tmux(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Fail loudly if a test's Tmux could reach a server other than a private test one."""
+    original = Tmux.run
+    base_temp = tmp_path_factory.getbasetemp()
+
+    def guarded(self: Tmux, *args: str, deadline: float):
+        private_name = (
+            len(self.server_args) == 2
+            and self.server_args[0] == "-L"
+            and self.server_args[1].startswith(PRIVATE_TMUX_PREFIX)
+        )
+        private_socket = self.socket is not None and (
+            Path(self.socket).name.startswith(PRIVATE_TMUX_PREFIX)
+            or Path(self.socket).is_relative_to(base_temp)
+        )
+        if not (private_name or private_socket):
+            pytest.fail(f"a test's Tmux could reach a real tmux server: {self!r}")
+        return original(self, *args, deadline=deadline)
+
+    monkeypatch.setattr(Tmux, "run", guarded)
 
 
 class StepClock:

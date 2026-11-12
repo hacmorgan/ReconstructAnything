@@ -2,13 +2,14 @@
 
 `PaneHost.show(job)` opens a pane running the watch view beside the caller's pane, without taking
 focus, or reuses it: the same job is left alone, another job replaces the view in the same pane.
-`close()` kills the pane. The pane is found again on every call, never remembered, by the pane
+`close()` kills it. The pane is found again on every call, never remembered, by the pane
 option `PANE_MARK` holding this server's pid; a pane without that exact mark is never touched, so
 a pane id tmux has reused for someone else's pane is safe. `JOB_MARK` names the job it shows.
 
 Opening is serialised per tmux window by an flock, since tool calls run in parallel. A zoomed
 window gets no pane (a split would unzoom it). A pane or server that is gone means open afresh; a
-tmux that does not answer means skip this time, since it may already have a pane. Failures are
+dead marked pane (remain-on-exit) is respawned in place, so dead panes never pile up; a tmux that
+does not answer means skip this time, since it may already have a pane. Failures are
 logged and never raised: the pane is a convenience, never a reason for a tool call to fail.
 """
 
@@ -24,6 +25,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..experiments._procs import proc_stat
@@ -78,6 +80,13 @@ def _working_directory(pid: str) -> str | None:
         return os.readlink(f"/proc/{pid}/cwd")
     except OSError:
         return None
+
+
+@dataclass(frozen=True)
+class _OurPane:
+    pane_id: str
+    dead: bool
+    job: str
 
 
 class _GiveUp(Exception):
@@ -149,22 +158,26 @@ class PaneHost:
         try:
             window, cwd = self._caller_window(deadline)
             with self._window_lock(window, deadline):
-                pane, shown = self._find_ours(window, deadline)
-                if pane is None:
+                panes = self._find_ours(window, deadline)
+                if not panes:
                     self._split(job_id, cwd, deadline)
-                elif shown != job_id:
-                    self._respawn(pane, job_id, deadline)
+                    return
+                pane = panes[0]
+                if pane.dead or pane.job != job_id:
+                    self._respawn(pane.pane_id, job_id, deadline)
         except _GiveUp:
             pass
 
     def close(self) -> None:
-        """Kill our pane, if this window still has one carrying our exact mark."""
+        """Kill every pane in this window carrying our exact mark, live or dead."""
         deadline = time.monotonic() + self._deadline_seconds
         try:
             window, _ = self._caller_window(deadline, refuse_zoomed=False)
-            pane, _ = self._find_ours(window, deadline)
-            if pane is not None:
-                self._check(self._run("kill-pane", "-t", pane, deadline=deadline), "close the pane")
+            for pane in self._find_ours(window, deadline):
+                self._check(
+                    self._run("kill-pane", "-t", pane.pane_id, deadline=deadline),
+                    f"close pane {pane.pane_id}",
+                )
         except _GiveUp:
             pass
 
@@ -208,8 +221,9 @@ class PaneHost:
             raise _GiveUp
         return window, _working_directory(pane_pid)
 
-    def _find_ours(self, window: str, deadline: float) -> tuple[str | None, str | None]:
-        """Our live pane in the window and the job it shows, or (None, None)."""
+    def _find_ours(self, window: str, deadline: float) -> list[_OurPane]:
+        """The window's panes carrying our mark, live ones first. A dead one (remain-on-exit kept
+        it after the viewer exited) is still ours to respawn or kill, so none pile up."""
         result = self._check(
             self._run(
                 "list-panes",
@@ -221,11 +235,12 @@ class PaneHost:
             ),
             f"list the panes of window {window}",
         )
+        panes = []
         for line in result.stdout.splitlines():
             fields = line.split(" ", 3)
-            if len(fields) == 4 and fields[1] == "0" and fields[2] == self._mark:
-                return fields[0], fields[3]
-        return None, None
+            if len(fields) == 4 and fields[2] == self._mark:
+                panes.append(_OurPane(pane_id=fields[0], dead=fields[1] != "0", job=fields[3]))
+        return sorted(panes, key=lambda pane: pane.dead)
 
     def _split(self, job_id: str, cwd: str | None, deadline: float) -> None:
         directory = ["-c", cwd.replace("#", "##")] if cwd is not None else []

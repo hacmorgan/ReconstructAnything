@@ -2,7 +2,8 @@
 
 The developer's own tmux server runs on the machines these tests run on. Every command here goes
 through `env -u TMUX -u TMUX_PANE tmux -L ra-test-<uuid> -f /dev/null`, and teardown kills only
-that server. `guard_tmux` fails a test whose `Tmux` could reach any other server.
+that server. The suite-wide guards in tests/conftest.py fail a test whose `Tmux` could reach any
+other server; the `ra-test-` prefix here is what they accept.
 """
 
 from __future__ import annotations
@@ -48,7 +49,14 @@ class TmuxServer:
         return Tmux(socket=None, server_args=("-L", self.name), **kwargs)
 
     def panes(self) -> list[dict[str, str]]:
-        fields = ("pane_id", "pane_active", "pane_pid", "pane_start_command", "pane_current_path")
+        fields = (
+            "pane_id",
+            "pane_active",
+            "pane_dead",
+            "pane_pid",
+            "pane_start_command",
+            "pane_current_path",
+        )
         marks = ("@reconstruct-anything-pane", "@reconstruct-anything-job")
         fmt = "\t".join(f"#{{{f}}}" for f in (*fields, *marks))
         out = self("list-panes", "-t", self.caller, "-F", fmt)
@@ -84,26 +92,3 @@ def tmux_server(tmp_path: Path):
         # kill-server leaves the socket file behind.
         if Path(socket).name == name:
             Path(socket).unlink(missing_ok=True)
-
-
-@pytest.fixture(autouse=True)
-def guard_tmux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Fail loudly if a test's Tmux names neither a private `-L ra-test-*` server nor a socket
-    under the test's tmp dir or named `ra-test-*`."""
-    original = Tmux.run
-
-    def guarded(self: Tmux, *args: str, deadline: float):
-        private_name = (
-            len(self.server_args) == 2
-            and self.server_args[0] == "-L"
-            and self.server_args[1].startswith(PRIVATE_PREFIX)
-        )
-        private_socket = self.socket is not None and (
-            Path(self.socket).name.startswith(PRIVATE_PREFIX)
-            or Path(self.socket).is_relative_to(tmp_path)
-        )
-        if not (private_name or private_socket):
-            pytest.fail(f"a test's Tmux could reach a real tmux server: {self!r}")
-        return original(self, *args, deadline=deadline)
-
-    monkeypatch.setattr(Tmux, "run", guarded)
