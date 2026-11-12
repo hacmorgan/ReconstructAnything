@@ -79,18 +79,21 @@ def test_peek_reports_nodes_and_current_node(running_job):
     assert live.engine_alive is True
     assert live.progress.nodes_total > 0 and live.progress.current_node is not None
 
+
 def test_peek_leaves_the_job_byte_identical_and_takes_no_lock(running_job, tmp_path):
-    before = tree_digest(running_job.job.paths.root)          # path -> sha256 of every file
+    before = tree_digest(running_job.job.paths.root)  # path -> sha256 of every file
     for _ in range(3):
         peek_run(get_experiment(running_job.job, running_job.experiment))
     assert tree_digest(running_job.job.paths.root) == before
     assert lock_is_free(running_job.job.paths.run_lock_file) is running_job.lock_was_free
 
+
 def test_peek_sees_an_engine_that_exited_unrecorded(running_job):
-    running_job.kill_engine()                                   # no status() call afterwards
+    running_job.kill_engine()  # no status() call afterwards
     live = peek_run(get_experiment(running_job.job, running_job.experiment))
     assert live.engine_alive is False
     assert get_experiment(running_job.job, running_job.experiment).state == ExperimentState.RUNNING
+
 
 def test_peek_names_the_host_of_a_run_elsewhere(running_job):
     live = peek_run(get_experiment(running_job.job, running_job.experiment), hostname="other")
@@ -163,18 +166,29 @@ def test_fresh_job_has_bars_and_no_run(fresh_job):
     assert [b.name for b in snap.bars] == ["iterations", "wall hours", "GPU-hours"]
     assert snap.bars[0].limit == 20 and snap.run is None and snap.ended_at is None
 
+
 def test_unlimited_limit_is_none(job_with_unlimited_gpu): ...  # bars[2].limit is None
-def test_live_run_adds_its_share_to_the_bars(running_job): ...  # bars[0].live == 1, bars[1].live > 0
-def test_live_run_view_carries_estimate_bounds(running_job): ...  # expected/upper from record.estimate
+def test_live_run_adds_its_share_to_the_bars(
+    running_job,
+): ...  # bars[0].live == 1, bars[1].live > 0
+def test_live_run_view_carries_estimate_bounds(
+    running_job,
+): ...  # expected/upper from record.estimate
 def test_engine_exited_unrecorded_is_flagged(running_job_engine_dead): ...  # run.engine_exited
-def test_pending_request_is_waiting_on_the_user(awaiting_job): ...  # waiting_on startswith "your answer"
+def test_pending_request_is_waiting_on_the_user(
+    awaiting_job,
+): ...  # waiting_on startswith "your answer"
 def test_relayed_question_is_waiting_on_the_user(relayed_job): ...  # "answer the agent in chat"
-def test_approved_unstarted_is_the_agents_move(approved_job): ...  # "approved; agent to start experiment 1"
-def test_declined_request_is_not_waiting(declined_job): ...        # startswith "agent: last action"
+def test_approved_unstarted_is_the_agents_move(
+    approved_job,
+): ...  # "approved; agent to start experiment 1"
+def test_declined_request_is_not_waiting(declined_job): ...  # startswith "agent: last action"
 def test_ended_job_has_ended_at(ended_job): ...
-def test_job_file_mid_replace_is_unavailable(fresh_job): ...       # truncate job.json -> SnapshotUnavailable
-def test_snapshot_writes_nothing(running_job): ...                 # tree_digest unchanged
-def test_read_gpu_without_nvidia_smi_is_none(monkeypatch): ...     # PATH emptied -> None
+def test_job_file_mid_replace_is_unavailable(
+    fresh_job,
+): ...  # truncate job.json -> SnapshotUnavailable
+def test_snapshot_writes_nothing(running_job): ...  # tree_digest unchanged
+def test_read_gpu_without_nvidia_smi_is_none(monkeypatch): ...  # PATH emptied -> None
 ```
 
 - [ ] **Step 2: Run** `uv run pytest tests/watch/test_snapshot.py -v` — FAIL.
@@ -211,23 +225,37 @@ ETA text: `"ETA ~<m> min"` while `elapsed < expected`; `"over estimate"` past ex
 
 ```python
 def test_live_run_shows_node_progress_and_eta():
-    text = render_text(snap(run=run(nodes_done=3, nodes_total=9, elapsed=600, expected=1800)), 80, 30)
+    text = render_text(
+        snap(run=run(nodes_done=3, nodes_total=9, elapsed=600, expected=1800)), 80, 30
+    )
     assert "3/9" in text and "ETA ~20 min" in text and "FeatureMatching_1" in text
 
+
 def test_over_estimate_and_past_upper_bound():
-    assert "over estimate" in render_text(snap(run=run(elapsed=2000, expected=1800, upper=3600)), 80, 30)
-    assert "past upper bound" in render_text(snap(run=run(elapsed=4000, expected=1800, upper=3600)), 80, 30)
+    assert "over estimate" in render_text(
+        snap(run=run(elapsed=2000, expected=1800, upper=3600)), 80, 30
+    )
+    assert "past upper bound" in render_text(
+        snap(run=run(elapsed=4000, expected=1800, upper=3600)), 80, 30
+    )
+
 
 def test_engine_exited_is_said_plainly():
-    assert "engine exited; waiting for the server to record it" in render_text(snap(run=run(engine_exited=True)), 80, 30)
+    assert "engine exited; waiting for the server to record it" in render_text(
+        snap(run=run(engine_exited=True)), 80, 30
+    )
+
 
 def test_waiting_on_shown_without_a_run():
-    assert "your answer: start experiment 4" in render_text(snap(waiting_on="your answer: start experiment 4 (0.5 h expected)"), 80, 30)
+    assert "your answer: start experiment 4" in render_text(
+        snap(waiting_on="your answer: start experiment 4 (0.5 h expected)"), 80, 30
+    )
+
 
 def test_unlimited_bar_says_unlimited(): ...
-def test_experiments_drop_oldest_to_fit(): ...      # 30 lines at 80x20: last id present, first absent
-def test_fits_60x20(): ...                          # every rendered line <= 60 chars, <= 20 lines
-def test_tiny_terminal_gives_one_line(): ...        # 40x10 -> exactly one non-empty line
+def test_experiments_drop_oldest_to_fit(): ...  # 30 lines at 80x20: last id present, first absent
+def test_fits_60x20(): ...  # every rendered line <= 60 chars, <= 20 lines
+def test_tiny_terminal_gives_one_line(): ...  # 40x10 -> exactly one non-empty line
 def test_ended_job_says_ended(): ...
 ```
 
@@ -267,12 +295,16 @@ return 0 at once.
 - [ ] **Step 1: Write failing tests** (inject `clock`/`sleep`, a recording `console`):
 
 ```python
-def test_exits_after_linger_when_job_ends(ended_job): ...        # returns 0; slept >= linger
-def test_exits_when_server_pid_is_gone(fresh_job): ...           # dead pid -> 0, no linger
-def test_unknown_job_exits_at_once(tmp_path, capsys): ...        # returns 1, "no job" on stderr
-def test_unreadable_tick_keeps_last_frame(fresh_job): ...        # corrupt job.json for one tick, still running
+def test_exits_after_linger_when_job_ends(ended_job): ...  # returns 0; slept >= linger
+def test_exits_when_server_pid_is_gone(fresh_job): ...  # dead pid -> 0, no linger
+def test_unknown_job_exits_at_once(tmp_path, capsys): ...  # returns 1, "no job" on stderr
+def test_unreadable_tick_keeps_last_frame(
+    fresh_job,
+): ...  # corrupt job.json for one tick, still running
 def test_default_job_picks_newest_open_job(jobs_root_with_three): ...
-def test_cli_watch_parses_job_and_server_pid(monkeypatch): ...   # tests/test_cli.py, run_watch stubbed
+def test_cli_watch_parses_job_and_server_pid(
+    monkeypatch,
+): ...  # tests/test_cli.py, run_watch stubbed
 ```
 
 - [ ] **Step 2: Run** `uv run pytest tests/watch/test_app.py tests/test_cli.py -v` — FAIL.
@@ -329,15 +361,18 @@ def test_cli_watch_parses_job_and_server_pid(monkeypatch): ...   # tests/test_cl
   `kill-server` on that `-L` only), with `command` = `["sleep", "600"]`-style stubs:
 
 ```python
-def test_show_opens_one_pane_beside_the_caller_without_focus(tmux_server): ...
+def test_show_opens_one_pane_beside_the_caller_without_focus(tmux_server):
+    ...
     # panes: 2; active pane still the caller; new pane carries the mark
+
+
 def test_show_twice_same_job_keeps_one_pane(tmux_server): ...
-def test_show_other_job_respawns_same_pane(tmux_server): ...      # same pane id, new command
-def test_user_closed_pane_is_reopened(tmux_server): ...           # kill-pane ours, show -> new pane
-def test_unmarked_pane_is_never_killed(tmux_server): ...          # clear mark, close() -> pane survives
+def test_show_other_job_respawns_same_pane(tmux_server): ...  # same pane id, new command
+def test_user_closed_pane_is_reopened(tmux_server): ...  # kill-pane ours, show -> new pane
+def test_unmarked_pane_is_never_killed(tmux_server): ...  # clear mark, close() -> pane survives
 def test_zoomed_window_gets_no_pane(tmux_server): ...
-def test_parallel_shows_open_one_pane(tmux_server): ...           # 8 threads call show()
-def test_hung_tmux_gives_no_pane_and_no_error(tmp_path): ...      # tmux = a script that sleeps 10
+def test_parallel_shows_open_one_pane(tmux_server): ...  # 8 threads call show()
+def test_hung_tmux_gives_no_pane_and_no_error(tmp_path): ...  # tmux = a script that sleeps 10
 def test_from_environment_without_tmux_is_none(): ...
 def test_from_environment_with_foreign_tmux_pane_is_none(tmux_server): ...  # pid not a descendant
 ```
@@ -378,11 +413,11 @@ successful `start_experiment`.
   `PaneHost` (`shown: list[str]`, `closed: bool`):
 
 ```python
-def test_create_job_shows_the_new_job(services_with_pane): ...       # shown == [job_id]
+def test_create_job_shows_the_new_job(services_with_pane): ...  # shown == [job_id]
 def test_start_experiment_shows_the_job(services_with_pane): ...
-def test_no_pane_outside_tmux_changes_nothing(services): ...         # same tool results, no error
+def test_no_pane_outside_tmux_changes_nothing(services): ...  # same tool results, no error
 def test_pane_failure_never_reaches_the_tool_result(services_with_failing_pane): ...
-def test_config_switch_disables_the_pane(tmp_path): ...              # enabled = false -> False
+def test_config_switch_disables_the_pane(tmp_path): ...  # enabled = false -> False
 def test_config_default_is_enabled(tmp_path): ...
 ```
 
