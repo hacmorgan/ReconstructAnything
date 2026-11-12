@@ -1,6 +1,6 @@
 from .budget import Budget, BudgetLimits, BudgetLine, BudgetUsage
 from .documents import NAME_PATTERN, DocumentListing, DocumentStore, NotRecordedError
-from .job import Approval, Job, JobPaths, JobRecord
+from .job import RELAYED_QUESTION, Approval, Job, JobPaths, JobRecord
 from .ledger import (
     Actor,
     JobStateError,
@@ -12,6 +12,7 @@ from .ledger import (
 
 __all__ = [
     "NAME_PATTERN",
+    "RELAYED_QUESTION",
     "Actor",
     "Approval",
     "Budget",

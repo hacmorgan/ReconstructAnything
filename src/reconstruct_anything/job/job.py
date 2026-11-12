@@ -32,6 +32,8 @@ _MODEL_CONFIG = ConfigDict(
     frozen=True, extra="forbid", ser_json_timedelta="float", revalidate_instances="always"
 )
 _NOT_REPLAYED = ("id", "ledger_seq", "schema_version")
+# The question request_approval gave the agent to relay; ledgered so the answer is stored with it.
+RELAYED_QUESTION = "approval.question-relayed"
 
 
 class Approval(BaseModel):

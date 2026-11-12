@@ -13,13 +13,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ..experiments import ExperimentState, list_experiments
 from ..experiments.experiment import APPROVAL_RECORDED, APPROVAL_REQUESTED, Experiment
 from ..experiments.progress import peek_run
-from ..job import Job, LedgerEntry
-from ..mcp.approvals import RELAYED_QUESTION
+from ..job import RELAYED_QUESTION, Job, JobStateError, LedgerEntry
 from ..storage.retention import JOB_ENDED
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
@@ -116,7 +115,7 @@ def read_gpu() -> GpuReading | None:
 def take_snapshot(job_dir: Path, *, now: datetime, gpu: GpuReading | None) -> Snapshot:
     try:
         return _snapshot(job_dir, now, gpu)
-    except Exception as err:
+    except (OSError, ValueError, ValidationError, JobStateError) as err:
         raise SnapshotUnavailable(f"{job_dir}: {type(err).__name__}: {err}") from err
 
 
@@ -213,7 +212,7 @@ def _waiting_on(
         latest = asked[-1]
         subject = _subject(latest)
         answered = any(
-            e.seq > latest.seq and e.details.get("subject") == subject
+            subject is not None and e.seq > latest.seq and e.details.get("subject") == subject
             for e in entries
             if e.action == APPROVAL_RECORDED
         )

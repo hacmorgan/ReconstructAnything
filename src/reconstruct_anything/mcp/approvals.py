@@ -41,13 +41,11 @@ from ..experiments import (
 )
 from ..experiments.experiment import projected_usage
 from ..experiments.rules import budget_overrun
-from ..job import Approval, BudgetUsage, Job
+from ..job import RELAYED_QUESTION, Approval, BudgetUsage, Job
 from .services import Services, tool_errors
 from .tools_job import JobId, Reason
 
 Decision = Literal["approved", "declined"]
-# The question the agent is to relay, ledgered so the relayed answer is stored with it.
-RELAYED_QUESTION = "approval.question-relayed"
 DECLINED = "declined in the dialog"
 CANCELLED = "cancelled the dialog, or it was dismissed unanswered"
 

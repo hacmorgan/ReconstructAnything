@@ -1,6 +1,8 @@
 """The watch view's snapshot of a job: what it reads, how it words what the job waits on, and
 that it never writes."""
 
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,8 +14,7 @@ from reconstruct_anything.experiments import (
     record_approval_decision,
     request_approval,
 )
-from reconstruct_anything.job import Approval, BudgetLimits
-from reconstruct_anything.mcp.approvals import RELAYED_QUESTION
+from reconstruct_anything.job import RELAYED_QUESTION, Approval, BudgetLimits
 from reconstruct_anything.storage.prune import end_job
 from reconstruct_anything.watch.snapshot import (
     SnapshotUnavailable,
@@ -215,3 +216,27 @@ def test_read_gpu_with_garbled_output_is_none(monkeypatch, tmp_path):
     smi.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
     assert read_gpu() is None
+
+
+def test_an_unexpected_error_propagates(fresh_job, monkeypatch):
+    def broken(job):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr("reconstruct_anything.watch.snapshot.list_experiments", broken)
+    with pytest.raises(RuntimeError):
+        snap(fresh_job)
+
+
+def test_a_subjectless_decision_does_not_answer_a_subjectless_question(fresh_job):
+    fresh_job.log_event("agent", RELAYED_QUESTION, "ask", {"experiment": None, "message": "q?"})
+    fresh_job.log_event("user", "approval.recorded", "odd", {"decision": "approved"})
+    assert snap(fresh_job).waiting_on == "answer the agent in chat"
+
+
+def test_the_viewer_does_not_import_the_mcp_package():
+    code = (
+        "import sys, reconstruct_anything.watch.snapshot;"
+        "sys.exit(any(m == 'reconstruct_anything.mcp' or m.startswith('reconstruct_anything.mcp.')"
+        " for m in sys.modules))"
+    )
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
