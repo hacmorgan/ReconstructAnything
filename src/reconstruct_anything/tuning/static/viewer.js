@@ -47,8 +47,17 @@ async function request(path, options = {}) {
   return response;
 }
 
+// A body that drops part way through means the session is gone, like a failed fetch.
+async function bodyText(response) {
+  try {
+    return await response.text();
+  } catch {
+    throw new SessionEnded();
+  }
+}
+
 async function errorText(response) {
-  const text = await response.text();
+  const text = await bodyText(response);
   try {
     return JSON.parse(text).error ?? text;
   } catch {
@@ -99,7 +108,7 @@ async function main() {
       status(await errorText(response), true);
       return;
     }
-    manifest = await response.json();
+    manifest = JSON.parse(await bodyText(response));
     const data = await request("/arrays");
     if (!data.ok) {
       status(await errorText(data), true);
@@ -142,7 +151,7 @@ function buildPanel() {
   });
   const flip = el("button", { type: "button", textContent: "Turn upside down" });
   flip.addEventListener("click", () => {
-    scene.group.rotation.x = scene.group.rotation.x === 0 ? Math.PI : 0;
+    scene.pivot.rotation.x = scene.pivot.rotation.x === 0 ? Math.PI : 0;
     scene.render();
   });
   let pointSize = null;
@@ -206,7 +215,10 @@ function knobCard(info) {
     track.append(el("span", { className: "tick", title: `stock ${info.stock}`, style: `left: ${at}%` }));
   }
   slider.addEventListener("input", () => {
-    setValue(info.knob, snap(info, Number(slider.value)), { keepSlider: true });
+    const raw = Number(slider.value);
+    // With no stock value, the end that keeps everything is off, not a threshold.
+    const off = info.stock === null && raw === offEnd(info);
+    setValue(info.knob, off ? null : snap(info, raw), { keepSlider: true });
     scheduleRedraw();
   });
   number.addEventListener("change", () => {
@@ -267,15 +279,16 @@ function snap(info, raw) {
   return Math.min(info.maximum, Math.max(info.minimum, stepped));
 }
 
+// The end of the track that keeps everything, where "off" sits.
+function offEnd(info) {
+  return KNOBS[info.knob].keep === "at-most" ? info.maximum : info.minimum;
+}
+
 function setValue(id, value, { keepSlider = false } = {}) {
   values[id] = value;
   const { info, slider, number, meta, card } = sliders[id];
   const rule = KNOBS[id].keep;
-  if (!keepSlider) {
-    // Off sits at the end of the track that keeps everything.
-    const off = rule === "at-most" ? info.maximum : info.minimum;
-    slider.value = String(value ?? off);
-  }
+  if (!keepSlider) slider.value = String(value ?? offEnd(info));
   number.value = value === null ? "" : String(value);
   number.placeholder = value === null ? "off" : "";
   card.classList.toggle("moved", value !== info.stock);
@@ -341,10 +354,17 @@ function buildScene() {
   world.background = new THREE.Color(0x202226);
   const camera = new THREE.PerspectiveCamera(50, 1, 0.001, 1000);
   world.add(camera);
+  // The model sits in `group`, shifted so its bulk is at the origin of `pivot`, which sits at
+  // that centre. Turning `pivot` over then keeps the model on the orbit target.
+  const { centre, radius } = bulk();
   const group = new THREE.Group();
+  group.position.copy(centre).negate();
+  const pivot = new THREE.Group();
+  pivot.position.copy(centre);
   // The SfM frame has y pointing down; most models read better turned over.
-  group.rotation.x = Math.PI;
-  world.add(group);
+  pivot.rotation.x = Math.PI;
+  pivot.add(group);
+  world.add(pivot);
 
   const n = itemCount(manifest, arrays);
   const per = manifest.kind === "mesh" ? 3 : 1;
@@ -409,13 +429,18 @@ function buildScene() {
     render();
   };
   window.addEventListener("resize", resize);
-  frame(camera, controls, group);
+  camera.near = radius / 1000;
+  camera.far = radius * 1000;
+  camera.position.copy(centre).add(new THREE.Vector3(0, 0, radius * 2.5));
+  controls.target.copy(centre);
+  controls.update();
   resize();
-  return { render, group, kept, removed, keptIndex, removedIndex, per };
+  return { render, pivot, kept, removed, keptIndex, removedIndex, per };
 }
 
-// Aims the camera at the bulk of the model, so far-flung junk does not shrink it to a dot.
-function frame(camera, controls, group) {
+// The centre and radius of the bulk of the model, so far-flung junk does not shrink it to a dot
+// in the first view.
+function bulk() {
   const p = arrays.position;
   const count = p.length / 3;
   const stride = Math.max(1, Math.floor(count / 20000));
@@ -429,13 +454,7 @@ function frame(camera, controls, group) {
     Math.hypot(axes[0][j] - centre.x, axes[1][j] - centre.y, axes[2][j] - centre.z),
   );
   const radius = distances.sort((x, y) => x - y)[Math.floor(distances.length * 0.95)] || 1;
-  group.updateMatrixWorld();
-  centre.applyMatrix4(group.matrixWorld);
-  camera.near = radius / 1000;
-  camera.far = radius * 1000;
-  camera.position.copy(centre).add(new THREE.Vector3(0, 0, radius * 2.5));
-  controls.target.copy(centre);
-  controls.update();
+  return { centre, radius };
 }
 
 function scheduleRedraw() {
@@ -513,24 +532,38 @@ function showEnded() {
   finish(el("p", { textContent: ENDED }));
 }
 
-async function sendCommit() {
-  const chosen = Object.fromEntries(moved().map((info) => [info.knob, values[info.knob]]));
-  const comment = $("comment").value.trim() || null;
+// Runs one commit or cancel with the controls disabled. Whatever goes wrong, the page ends
+// up showing the outcome, the ended state, or working controls with an error.
+async function whileBusy(waiting, action) {
   setBusy(true);
-  status("Recording the commit…");
-  let response;
+  status(waiting);
   try {
-    response = await request("/commit", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values: chosen, comment }),
-    });
+    await action();
   } catch (err) {
     if (err instanceof SessionEnded) return showEnded();
-    throw err;
+    setBusy(false);
+    status(
+      `The server's reply could not be read (${err.message}). Reload the page to see ` +
+        "whether the session is still open.",
+      true,
+    );
   }
+}
+
+function sendCommit() {
+  const chosen = Object.fromEntries(moved().map((info) => [info.knob, values[info.knob]]));
+  const comment = $("comment").value.trim() || null;
+  return whileBusy("Recording the commit…", () => commitValues(chosen, comment));
+}
+
+async function commitValues(chosen, comment) {
+  const response = await request("/commit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ values: chosen, comment }),
+  });
   if (response.ok) {
-    const commit = await response.json();
+    const commit = JSON.parse(await bodyText(response));
     return finish(
       el("p", { textContent: `Committed as tuning commit #${commit.seq}. The agent has the result; you can close this page.` }),
       el(
@@ -557,17 +590,13 @@ async function sendCommit() {
   }
 }
 
-async function sendCancel() {
+function sendCancel() {
   if (!confirm("Cancel this tuning session? Nothing will be recorded.")) return;
-  setBusy(true);
-  status("Cancelling…");
-  let response;
-  try {
-    response = await request("/cancel", { method: "POST" });
-  } catch (err) {
-    if (err instanceof SessionEnded) return showEnded();
-    throw err;
-  }
+  return whileBusy("Cancelling…", cancelSession);
+}
+
+async function cancelSession() {
+  const response = await request("/cancel", { method: "POST" });
   if (response.ok) {
     return finish(el("p", { textContent: "Cancelled. Nothing was recorded; you can close this page." }));
   }
