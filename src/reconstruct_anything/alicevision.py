@@ -336,11 +336,18 @@ _PLY_TYPES = {
 }
 
 
-def read_ply_points(path: Path) -> PointCloud:
-    """The vertices of a PLY, as stored: ASCII (what `aliceVision_convertSfMFormat` writes) or
-    binary little-endian (OpenMVS's clouds, the fused dense cloud). Only the vertex element is
-    read, so it must come first. A binary vertex may end in list properties (OpenMVS stores each
-    point's views and weights); they are skipped, and must follow every scalar."""
+@dataclass(frozen=True)
+class _PlyHeader:
+    properties: list[tuple[str, str]]  # vertex scalars: (name, type)
+    lists: list[tuple[str, str]]  # vertex lists: (count type, item type)
+    count: int | None
+    fmt: str | None
+    body: bytes  # everything after end_header (the vertex element first)
+
+
+def _read_ply_header(path: Path) -> _PlyHeader:
+    """The vertex layout of a PLY and its body. For a binary file with vertex lists the body is
+    the whole rest of the file, otherwise just the scalar vertex records."""
     try:
         with path.open("rb") as f:
             if f.readline().strip() != b"ply":
@@ -371,28 +378,54 @@ def read_ply_points(path: Path) -> PointCloud:
                         properties.append((words[-1], words[1]))
                 elif words[0] == "end_header":
                     break
-            if fmt == "binary_little_endian" and count is not None:
+            if fmt == "binary_little_endian" and count is not None and not lists:
                 try:
-                    dtype = np.dtype([(n, "<" + _PLY_TYPES[t]) for n, t in properties])
-                    list_sizes = [
-                        (np.dtype(_PLY_TYPES[c]).itemsize, np.dtype(_PLY_TYPES[i]).itemsize)
-                        for c, i in lists
-                    ]
+                    size = sum(np.dtype(_PLY_TYPES[t]).itemsize for _, t in properties)
                 except KeyError as err:
                     raise OutputFormatError(f"{path}: unknown PLY type {err}") from None
-                body = f.read() if lists else f.read(dtype.itemsize * count)
+                body = f.read(size * count)
             else:
                 body = f.read()
     except (OSError, ValueError, IndexError) as err:
         if isinstance(err, OutputFormatError):
             raise
         raise OutputFormatError(f"{path} is not a readable PLY: {err}") from None
+    return _PlyHeader(properties, lists, count, fmt, body)
+
+
+def _binary_layout(header: _PlyHeader, path: Path) -> tuple[np.dtype, list[tuple[int, int]]]:
+    try:
+        dtype = np.dtype([(n, "<" + _PLY_TYPES[t]) for n, t in header.properties])
+        list_sizes = [
+            (np.dtype(_PLY_TYPES[c]).itemsize, np.dtype(_PLY_TYPES[i]).itemsize)
+            for c, i in header.lists
+        ]
+    except KeyError as err:
+        raise OutputFormatError(f"{path}: unknown PLY type {err}") from None
+    return dtype, list_sizes
+
+
+def read_ply_points(path: Path) -> PointCloud:
+    """The vertices of a PLY, as stored: ASCII (what `aliceVision_convertSfMFormat` writes) or
+    binary little-endian (OpenMVS's clouds, the fused dense cloud). Only the vertex element is
+    read, so it must come first. A binary vertex may end in list properties (OpenMVS stores each
+    point's views and weights); they are skipped, and must follow every scalar."""
+    header = _read_ply_header(path)
+    properties, lists, count, fmt, body = (
+        header.properties,
+        header.lists,
+        header.count,
+        header.fmt,
+        header.body,
+    )
+    if fmt == "binary_little_endian" and count is not None:
+        dtype, list_sizes = _binary_layout(header, path)
     names = [n for n, _ in properties]
     if count is None or not {"x", "y", "z"} <= set(names):
         raise OutputFormatError(f"{path}: no vertex x, y, z")
     if fmt == "binary_little_endian":
         if lists:
-            table = _records_before_lists(body, dtype, list_sizes, count, path)
+            table, _ = _records_before_lists(body, dtype, list_sizes, count, path)
         elif len(body) != dtype.itemsize * count:
             raise OutputFormatError(f"{path}: expected {count} vertices, the file is shorter")
         else:
@@ -426,8 +459,9 @@ def _records_before_lists(
     list_sizes: Sequence[tuple[int, int]],
     count: int,
     path: Path,
-) -> np.ndarray:
-    """The scalar prefix of `count` variable-length vertex records (scalars, then lists).
+) -> tuple[np.ndarray, np.ndarray]:
+    """The scalar prefix of `count` variable-length vertex records (scalars, then lists), and the
+    length of each record's first list.
 
     Each record's offset depends on every list length before it, so the walk is sequential; it
     stays in Python (about 0.2 s per million records), which is small beside reading the file.
@@ -436,11 +470,13 @@ def _records_before_lists(
         raise OutputFormatError(f"{path}: only one-byte list counts are supported")
     prefix = dtype.itemsize
     offsets = np.empty(count, dtype=np.int64)
+    first_lengths = np.empty(count, dtype=np.int32)
     position = 0
     try:
         for k in range(count):
             offsets[k] = position
             position += prefix
+            first_lengths[k] = body[position]
             for _, item in list_sizes:
                 position += 1 + body[position] * item
     except IndexError:
@@ -449,7 +485,18 @@ def _records_before_lists(
         raise OutputFormatError(f"{path}: expected {count} vertices, the file is shorter")
     raw = np.frombuffer(body, dtype=np.uint8)
     rows = raw[offsets[:, None] + np.arange(prefix)]
-    return np.ascontiguousarray(rows).view(dtype).reshape(count)
+    return np.ascontiguousarray(rows).view(dtype).reshape(count), first_lengths
+
+
+def read_ply_view_counts(path: Path) -> np.ndarray:
+    """Each vertex's number of views: the length of its first list property, which is where
+    OpenMVS writes the view indices. Binary little-endian only."""
+    header = _read_ply_header(path)
+    if header.fmt != "binary_little_endian" or header.count is None or not header.lists:
+        raise OutputFormatError(f"{path}: no binary vertex list properties to count views from")
+    dtype, list_sizes = _binary_layout(header, path)
+    _, counts = _records_before_lists(header.body, dtype, list_sizes, header.count, path)
+    return counts
 
 
 def read_point_cloud(path: Path, camera_centres: np.ndarray | None = None) -> PointCloud:

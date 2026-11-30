@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2.7",
     "pyyaml>=6.0.3",
     "rich>=13.9",
+    "scipy>=1.13",
     "trimesh>=5",
 ]
 
