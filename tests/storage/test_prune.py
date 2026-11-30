@@ -14,12 +14,12 @@ from pruning_job import (
     queue,
     run,
 )
-from reconstruct_anything.tuning.package import tuning_build_lock
 
 from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.experiments import RunResult, finish_run, get_experiment, list_experiments
 from reconstruct_anything.experiments.experiment import cancel_queued
 from reconstruct_anything.job import Job
+from reconstruct_anything.storage import prune as prune_module
 from reconstruct_anything.storage.prune import (
     PruneRefusedError,
     end_job,
@@ -33,6 +33,7 @@ from reconstruct_anything.storage.retention import (
     retention,
     unpin_experiment,
 )
+from reconstruct_anything.tuning.package import tuning_build_lock
 
 
 @pytest.fixture
@@ -242,6 +243,27 @@ def test_nothing_is_pruned_while_a_tuning_package_builds(job: Job) -> None:
             prune(job, reason="r")
     prune(job, reason="r")
     assert retention(job).pruned == (3,)
+
+
+def test_a_prune_holds_the_tuning_lock_while_it_deletes(
+    job: Job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = []
+    original = prune_module.remove_folders
+
+    def remove(job: Job, folders):
+        fd = os.open(job.paths.tuning_lock_file, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            held.append(True)
+        finally:
+            os.close(fd)
+        return original(job, folders)
+
+    monkeypatch.setattr(prune_module, "remove_folders", remove)
+    prune(job, reason="r")
+    assert held == [True]
 
 
 def test_nothing_is_pruned_while_an_experiment_is_running(job: Job) -> None:

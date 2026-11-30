@@ -1,4 +1,6 @@
+import fcntl
 import json
+import os
 import shutil
 import struct
 from pathlib import Path
@@ -339,6 +341,36 @@ def test_build_refuses_a_missing_map(meshroom: Job) -> None:
     (_folders(meshroom, 1)["DepthMapFilter_1"] / "102_nmodMap.png").unlink()
     with pytest.raises(PackageError, match="102_nmodMap.png.*rerun"):
         build_package(meshroom, 1, "dense-cloud")
+
+
+def test_build_refuses_a_missing_image(meshroom: Job) -> None:
+    (_folders(meshroom, 1)["PrepareDenseScene_1"] / "102.exr").unlink()
+    with pytest.raises(PackageError, match="102.exr.*rerun"):
+        build_package(meshroom, 1, "dense-cloud")
+
+
+def test_build_refuses_a_registered_view_without_a_depth_map(meshroom: Job) -> None:
+    (_folders(meshroom, 1)["DepthMap_1"] / "102_depthMap.exr").unlink()
+    with pytest.raises(PackageError, match="view 102.*rerun"):
+        build_package(meshroom, 1, "dense-cloud")
+
+
+def test_build_refuses_a_non_finite_similarity(meshroom: Job, maps: Maps) -> None:
+    sim = maps.sim["101"].copy()
+    sim[5, 5] = np.nan
+    _write_exr(_folders(meshroom, 1)["DepthMap_1"] / "101_simMap.exr", {"Y": sim})
+    with pytest.raises(PackageError, match="view 101.*similarity"):
+        build_package(meshroom, 1, "dense-cloud")
+
+
+def test_build_refuses_while_a_prune_holds_the_tuning_lock(meshroom: Job) -> None:
+    fd = os.open(meshroom.paths.tuning_lock_file, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(PackageError, match="prune"):
+            build_package(meshroom, 1, "dense-cloud")
+    finally:
+        os.close(fd)
 
 
 def test_build_refuses_unfinished_experiment(tmp_path: Path) -> None:

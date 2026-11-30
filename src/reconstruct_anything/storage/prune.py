@@ -22,8 +22,9 @@ is the dry run: what would go, its size, and what is kept.
 **Live runs.** A prune holds the job lock and the job's run lock for its whole length, so no run
 starts while it deletes; it is refused while an experiment is running, while a run (or an
 orphaned launch) holds the run lock, while a segmenter holds the machine's GPU lock, and while
-a tuning package is being built from the cache. The dry run reports the same refusals without
-taking any lock or creating any file.
+a tuning package is being built from the cache. It holds the tuning lock exclusively too, so no
+package build starts while it deletes. The dry run reports the same refusals without taking any
+lock or creating any file.
 
 **Deleting.** The prune is ledgered first, then each folder is renamed into `.trash` and deleted
 from there, so the engine never sees a half-deleted folder and a crash leaves only trash (swept
@@ -54,6 +55,7 @@ from .retention import JOB_ENDED, PRUNED, Retention, StopReason, check_best, ret
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 AUTO_PRUNE_REFUSED = "storage.auto-prune-refused"
+TUNING_BUILD_REFUSAL = "a tuning package is being built; prune once it is done"
 logger = logging.getLogger(__name__)
 
 
@@ -189,23 +191,23 @@ def _probe_held(path: Path, *, exclusive: bool) -> bool:
 
 
 def _live_reasons(
-    job: Job, experiments: Sequence[Experiment], *, probe_run_lock: bool
+    job: Job, experiments: Sequence[Experiment], *, probe_job_locks: bool
 ) -> list[str]:
     reasons = [
         f"experiment {e.id} is running; wait for it or cancel it, then prune"
         for e in experiments
         if e.state == ExperimentState.RUNNING
     ]
-    if probe_run_lock and _probe_held(job.paths.run_lock_file, exclusive=True):
+    if probe_job_locks and _probe_held(job.paths.run_lock_file, exclusive=True):
         reasons.append(
             "an engine run holds the job's run lock (an orphaned launch, if none is running)"
         )
+    # Builders hold it shared; any holder blocks an exclusive probe.
+    if probe_job_locks and _probe_held(job.paths.tuning_lock_file, exclusive=True):
+        reasons.append(TUNING_BUILD_REFUSAL)
     # Shared: engine starts hold it shared, a segmenter exclusively.
     if _probe_held(job.paths.gpu_lock_file, exclusive=False):
         reasons.append("a segmenter holds the GPU lock; prune once the mask set is made")
-    # Builders hold it shared; any holder blocks an exclusive probe.
-    if _probe_held(job.paths.tuning_lock_file, exclusive=True):
-        reasons.append("a tuning package is being built; prune once it is done")
     return reasons
 
 
@@ -214,7 +216,7 @@ def _plan(
     requested: Sequence[int] | None,
     resolve_queued: ResolveQueued | None,
     *,
-    probe_run_lock: bool,
+    probe_job_locks: bool,
 ) -> PrunePlan:
     experiments = list_experiments(job)
     state = retention(job)
@@ -223,7 +225,7 @@ def _plan(
     else:
         selected = _explicit_selection(experiments, state, requested)
     notes: list[str] = []
-    refusals = _live_reasons(job, experiments, probe_run_lock=probe_run_lock)
+    refusals = _live_reasons(job, experiments, probe_job_locks=probe_job_locks)
     if (trash := trash_problem(job)) is not None:
         refusals.append(trash)
 
@@ -297,7 +299,7 @@ def plan_prune(
 
     Takes no lock and writes nothing.
     """
-    return _plan(job, experiments, resolve_queued, probe_run_lock=True)
+    return _plan(job, experiments, resolve_queued, probe_job_locks=True)
 
 
 # --- pruning --------------------------------------------------------------------------------
@@ -337,8 +339,13 @@ def _prune_locked(
             "an engine run holds the job's run lock; wait for it to end (or stop an "
             "orphaned launch), then prune"
         )
+    # Held exclusive to the end, so no tuning package starts reading folders this deletes.
+    tuning_lock = try_run_lock(job.paths.tuning_lock_file)
+    if tuning_lock is None:
+        os.close(run_lock)
+        raise PruneRefusedError(TUNING_BUILD_REFUSAL)
     try:
-        plan = _plan(job, experiments, resolve_queued, probe_run_lock=False)
+        plan = _plan(job, experiments, resolve_queued, probe_job_locks=False)
         if plan.refused:
             raise PruneRefusedError(plan.refused)
         if not plan.experiments and not plan.items:
@@ -356,6 +363,7 @@ def _prune_locked(
         )
         problems = remove_folders(job, [i.folder for i in plan.items])
     finally:
+        os.close(tuning_lock)
         os.close(run_lock)
     freed = sum(i.bytes for i in plan.items if not (job.paths.root / i.folder).exists())
     return PruneResult(plan=plan, freed_bytes=freed, problems=tuple(problems))

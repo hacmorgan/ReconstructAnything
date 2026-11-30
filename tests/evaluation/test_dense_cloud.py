@@ -17,6 +17,7 @@ from reconstruct_anything.evaluation.dense_cloud import (
     fuse_depth_maps,
     fuse_run,
     fused_artefact,
+    view_colours,
     voxel_merge,
 )
 from reconstruct_anything.experiments.supervisor import (
@@ -121,6 +122,20 @@ def test_fused_points_lie_on_the_plane_with_their_colour(solve: Solve, tmp_path:
     # float32 samples, averaged within a voxel of a plane: off it by rounding only.
     assert np.abs(fused.points @ plane.n - plane.d).max() < 1e-5 * solve.scene.scale
     assert np.unique(fused.colors, axis=0).tolist() == [[188, 124, 0]]
+
+
+def test_view_colours_sample_the_image_or_fall_back_to_grey(tmp_path: Path) -> None:
+    full = (8, 12)
+    red = np.zeros(full)
+    red[4:, 6:] = 1.0
+    write_exr(tmp_path / "7.exr", {"R": red, "G": np.zeros(full), "B": np.zeros(full)})
+    pixels = np.array([[0, 0], [3, 5]])
+
+    colours = view_colours(tmp_path, "7", pixels, (4, 6))
+    missing = view_colours(tmp_path, "8", pixels, (4, 6))
+
+    assert colours.tolist() == [[0, 0, 0], [255, 0, 0]]
+    assert missing.tolist() == [[128, 128, 128]] * 2
 
 
 def test_a_voxel_needs_samples_from_enough_views() -> None:

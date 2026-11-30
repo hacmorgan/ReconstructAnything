@@ -116,9 +116,17 @@ class Manifest(BaseModel):
 
 @contextmanager
 def tuning_build_lock(job: Job) -> Iterator[None]:
-    """Hold the job's tuning lock shared; prune refuses while anyone holds it."""
+    """Hold the job's tuning lock shared; prune refuses while anyone holds it.
+
+    PackageError if a prune holds it: the folders it is deleting are what a build reads.
+    """
     with job.paths.tuning_lock_file.open("a") as f:
-        fcntl.flock(f, fcntl.LOCK_SH)
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PackageError(
+                "a prune of this job is running; build the tuning package once it is done"
+            ) from None
         try:
             yield
         finally:
@@ -151,12 +159,8 @@ class _Context:
     knobs: tuple[Knob, ...]
     digest: str
     budget: int
-
-    def stock(self, knob_id: str) -> float | None:
-        knob = next(k for k in self.knobs if k.id == knob_id)
-        return stock_value(
-            knob, self.configuration, load_catalogue(self.configuration.engine_version)
-        )
+    # Each knob's stock value, by knob id.
+    stocks: dict[str, float | None]
 
     def missing(self, what: str) -> PackageError:
         return PackageError(
@@ -226,14 +230,17 @@ def build_package(
         "budgets": {builder.budget: budgets[builder.budget]},
     }
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    knobs = knobs_for(engine, stopping_point)
+    catalogue = load_catalogue(configuration.engine_version)
     context = _Context(
         experiment=experiment,
         stopping_point=stopping_point,
         configuration=configuration,
         folders=folders,
-        knobs=knobs_for(engine, stopping_point),
+        knobs=knobs,
         digest=digest,
         budget=budgets[builder.budget],
+        stocks={k.id: stock_value(k, configuration, catalogue) for k in knobs},
     )
     path = run_dir / PACKAGE_DIR / f"{stopping_point}-{digest}.json"
     # Held before the folders are checked, so a prune cannot start between check and read.
@@ -344,7 +351,7 @@ def _info(
     minimum, maximum = (knob.minimum, knob.maximum) if data_range is None else data_range
     return KnobInfo(
         knob=knob.id,
-        stock=context.stock(knob.id),
+        stock=context.stocks[knob.id],
         minimum=minimum,
         maximum=maximum,
         histogram=tuple((float(t), int(n)) for t, n in histogram),
@@ -382,9 +389,12 @@ def _meshroom_cloud(context: _Context) -> _Built:
     except OutputFormatError as err:
         raise context.missing(str(err)) from None
     depth_dir = folders[UNFILTERED_NODE]
-    views = [v for v in sfm.registered if (depth_dir / f"{v.view_id}{DEPTH_SUFFIX}").is_file()]
+    views = sfm.registered
     if not views:
-        raise context.missing(f"no depth maps for the solve's registered views in {depth_dir}")
+        raise context.missing("the solve has no registered views")
+    absent = [v.view_id for v in views if not (depth_dir / f"{v.view_id}{DEPTH_SUFFIX}").is_file()]
+    if absent:
+        raise context.missing(f"no depth map in {depth_dir} for view {', '.join(absent)}")
 
     sims, nmods, counts = [], [], []
     for view in views:
@@ -397,6 +407,11 @@ def _meshroom_cloud(context: _Context) -> _Built:
                 f"{sim.shape}, consistent cameras {nmod.shape})"
             )
         valid = np.isfinite(depth) & (depth > 0)
+        if not np.isfinite(sim[valid]).all():
+            raise PackageError(
+                f"view {view.view_id}'s similarity map holds non-finite values where it has a "
+                "depth; the package cannot rank those pixels"
+            )
         sims.append(sim[valid])
         nmods.append(nmod[valid])
         counts.append(int(valid.sum()))
@@ -424,6 +439,10 @@ def _meshroom_cloud(context: _Context) -> _Built:
         )
         points, pixels = back_project(depth, camera)
         try:
+            # view_colours greys a missing image; here the image is a checked source.
+            image = folders[IMAGES_NODE] / f"{view.view_id}.exr"
+            if not image.is_file():
+                raise context.missing(f"{image} is missing")
             colours.append(view_colours(folders[IMAGES_NODE], view.view_id, pixels, depth_shape))
         except FusionError as err:
             raise context.missing(str(err)) from None
@@ -454,7 +473,7 @@ def _meshroom_knobs(context: _Context, sim: np.ndarray, nmod: np.ndarray) -> tup
     full = len(sim)
     by_id = {k.id: k for k in context.knobs}
     cams, low = by_id["min-consistent-cams"], by_id["min-consistent-cams-low-sim"]
-    cams_stock, low_stock = int(context.stock(cams.id) or 0), int(context.stock(low.id) or 0)
+    cams_stock, low_stock = int(context.stocks[cams.id] or 0), int(context.stocks[low.id] or 0)
     max_sim = by_id["max-sim"]
     ordered = np.sort(sim.astype(np.float64))
     lowest, highest = float(ordered[0]), float(ordered[-1])
