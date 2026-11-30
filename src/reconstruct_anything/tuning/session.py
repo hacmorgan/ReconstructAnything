@@ -17,6 +17,9 @@ then ends as committed if it landed, or ended if it failed. Once the session is 
 session ended. It stops on `stop` (the MCP server is stopping, or a new session replaces this
 one) or once no authenticated request has come for `idle_seconds` while it was open. An idle
 timeout of an open session ends it; requests to an ended session do not keep it alive.
+
+**Host.** `TuningHost` holds the MCP server's one session: it refuses a second open while one
+is open, stops a finished one before the next opens, and stops it when the server exits.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainT
 from starlette.responses import Response as StarletteResponse
 from starlette.routing import Route
 
+from ..config import load_tuning_ssh_host
 from ..job import Job
 from .commit import Commit, CommitError, record_commit
 from .knobs import StoppingPoint
@@ -359,3 +363,68 @@ def _commit_body(body: object) -> tuple[Mapping[str, float], str | None]:
     if comment is not None and not isinstance(comment, str):
         raise CommitError("the commit's comment must be text or null")
     return values, comment
+
+
+class TuningBusyError(ValueError):
+    """A tuning session is still open; the message names it and how to end it."""
+
+
+class TuningHost:
+    """Holds the MCP server's tuning session, at most one at a time.
+
+    A session that is no longer open is kept, stopped, so the agent can read its outcome again,
+    until the next open replaces it.
+    """
+
+    def __init__(self, config: Path | None = None, *, idle_seconds: float = 7200) -> None:
+        # The config file the server was given, read for `[tuning] ssh_host` at each open.
+        self._config = config
+        self._idle_seconds = idle_seconds
+        self._lock = threading.Lock()
+        self._session: TuningSession | None = None
+
+    def current(self) -> TuningSession | None:
+        with self._lock:
+            return self._session
+
+    def check_can_open(self) -> None:
+        """Refuse early what `open` would refuse: TuningBusyError while a session is open, and
+        ValueError naming the setting for a bad `[tuning] ssh_host`."""
+        load_tuning_ssh_host(self._config)
+        with self._lock:
+            self._refuse_if_open()
+
+    def open(self, job_dir: Path, manifest_path: Path) -> SessionInfo:
+        """Start a session for the package, stopping a finished one first; TuningBusyError
+        while one is open."""
+        ssh_host = load_tuning_ssh_host(self._config)
+        with self._lock:
+            self._refuse_if_open()
+            if self._session is not None:
+                self._session.stop("replaced by a new tuning session")
+            self._session = TuningSession.start(
+                job_dir, manifest_path, ssh_host=ssh_host, idle_seconds=self._idle_seconds
+            )
+            return self._session.info()
+
+    def stop(self, reason: str, *, settle_seconds: float = 0.0) -> None:
+        """Stop the session, if any. With `settle_seconds`, wait up to that long for a commit
+        in flight to land, so a commit the user made is not lost when the process exits."""
+        session = self.current()
+        if session is None:
+            return
+        session.stop(reason)
+        if settle_seconds > 0:
+            session.wait(settle_seconds)
+
+    def _refuse_if_open(self) -> None:
+        if self._session is None:
+            return
+        info = self._session.info()
+        if info.state == "open":
+            raise TuningBusyError(
+                f"a tuning session is already open for job {info.job}, experiment "
+                f"{info.experiment} ({info.stopping_point}); the user may still be tuning. Wait "
+                f"for it (wait_for_tuning), or end it with cancel_tuning(job_id={info.job!r}) "
+                "before opening another"
+            )

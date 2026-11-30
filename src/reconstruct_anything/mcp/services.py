@@ -11,7 +11,7 @@ import functools
 import logging
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,7 @@ from ..render.renderer import SceneRenderer
 from ..storage import StoragePolicy
 from ..storage.archive import ArchiveError
 from ..storage.prune import PruneRefusedError
+from ..tuning.session import TuningHost
 from ..watch.pane import PaneHost
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,8 @@ class Services:
     software_renderer: RendererFactory | None = None
     # The tmux pane showing a job's progress; None outside tmux or when switched off.
     progress_pane: PaneHost | None = None
+    # The tuning session; `serve` gives it the server's config file for the ssh host.
+    tuning: TuningHost = field(default_factory=TuningHost)
 
     @property
     def jobs_root(self) -> Path:

@@ -6,19 +6,21 @@ import struct
 from pathlib import Path
 
 import numpy as np
-import OpenEXR
 import pytest
-from PIL import Image
 from pruning_job import make_job, run
+from tuning_job import (
+    LOW_SIM_STOCK,
+    VALID,
+    Maps,
+    folders_of,
+    meshroom_cloud_job,
+    propose_stage,
+    write_exr,
+)
 
-from reconstruct_anything.capture.curation import load_working_copies, working_copy_path
-from reconstruct_anything.engine.pipeline_config import Override, configure_pipeline
-from reconstruct_anything.engine.recipes import load_recipe_library
 from reconstruct_anything.engine.stages import Stage
-from reconstruct_anything.evaluation.outputs import run_folders
-from reconstruct_anything.experiments import Hypothesis, propose_experiment
 from reconstruct_anything.job import Job
-from reconstruct_anything.tuning.depth_filter import emulate_filter, filter_keeps
+from reconstruct_anything.tuning.depth_filter import filter_keeps
 from reconstruct_anything.tuning.package import (
     Manifest,
     PackageError,
@@ -27,129 +29,6 @@ from reconstruct_anything.tuning.package import (
     package_paths,
     read_manifest,
 )
-
-VIEWS = ("101", "102")
-WIDTH, HEIGHT = 24, 20  # the photos
-DEPTH_W, DEPTH_H = 12, 10  # the depth maps, downscale 2
-INVALID_COLUMNS = 2  # each depth map's first two columns hold no depth
-VALID = len(VIEWS) * DEPTH_H * (DEPTH_W - INVALID_COLUMNS)  # 200
-LOW_SIM_STOCK = 5
-
-
-def _write_exr(path: Path, channels: dict[str, np.ndarray]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header = {"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage}
-    with OpenEXR.File(header, {k: v.astype(np.float32) for k, v in channels.items()}) as f:
-        f.write(str(path))
-
-
-def _sfm_json() -> dict:
-    """Two pinhole cameras looking down +z, 1 apart along x."""
-    return {
-        "views": [
-            {
-                "viewId": v,
-                "poseId": v,
-                "intrinsicId": "1",
-                "path": f"/photos/{v}.png",
-                "width": str(WIDTH),
-                "height": str(HEIGHT),
-            }
-            for v in VIEWS
-        ],
-        "intrinsics": [
-            {
-                "intrinsicId": "1",
-                "type": "pinhole",
-                "width": str(WIDTH),
-                "height": str(HEIGHT),
-                "sensorWidth": "36.0",
-                "sensorHeight": "27.0",
-                "focalLength": str(20.0 * 36.0 / WIDTH),
-                "principalPoint": ["0.0", "0.0"],
-                "distortionType": "none",
-            }
-        ],
-        "poses": [
-            {
-                "poseId": v,
-                "pose": {
-                    "transform": {
-                        "rotation": ["1", "0", "0", "0", "1", "0", "0", "0", "1"],
-                        "center": [str(float(k)), "0.0", "0.0"],
-                    }
-                },
-            }
-            for k, v in enumerate(VIEWS)
-        ],
-        "structure": [],
-    }
-
-
-class Maps:
-    """The synthetic unfiltered depth, similarity and consistent-camera maps of each view."""
-
-    def __init__(self, seed: int = 7) -> None:
-        rng = np.random.default_rng(seed)
-        self.depth, self.sim, self.nmod = {}, {}, {}
-        for view in VIEWS:
-            depth = rng.uniform(1.5, 2.5, (DEPTH_H, DEPTH_W))
-            depth[:, :INVALID_COLUMNS] = 0.0
-            self.depth[view] = depth.astype(np.float32)
-            self.sim[view] = rng.uniform(-1.0, 3.0, (DEPTH_H, DEPTH_W)).astype(np.float32)
-            self.nmod[view] = rng.integers(0, 7, (DEPTH_H, DEPTH_W)).astype(np.uint8)
-
-    def valid(self, name: str) -> np.ndarray:
-        maps = getattr(self, name)
-        return np.concatenate([maps[v][self.depth[v] > 0] for v in VIEWS])
-
-    def kept_by_filter(self, min_cc: int, min_cc_low: int) -> int:
-        kept = 0
-        for v in VIEWS:
-            filtered, _ = emulate_filter(
-                self.depth[v], self.sim[v], self.nmod[v], min_cc, min_cc_low
-            )
-            kept += int(((filtered > 0) & (self.depth[v] > 0)).sum())
-        return kept
-
-    def write(self, folders: dict[str, Path]) -> None:
-        sfm = folders["ConvertSfMFormat_1"] / "sfm.json"
-        sfm.write_text(json.dumps(_sfm_json()))
-        for view in VIEWS:
-            _write_exr(folders["DepthMap_1"] / f"{view}_depthMap.exr", {"Y": self.depth[view]})
-            _write_exr(folders["DepthMap_1"] / f"{view}_simMap.exr", {"Y": self.sim[view]})
-            Image.fromarray(self.nmod[view]).save(
-                folders["DepthMapFilter_1"] / f"{view}_nmodMap.png"
-            )
-            full = (HEIGHT, WIDTH)
-            _write_exr(
-                folders["PrepareDenseScene_1"] / f"{view}.exr",
-                {"R": np.full(full, 0.5), "G": np.full(full, 0.2), "B": np.zeros(full)},
-            )
-
-
-def _propose(
-    job: Job, stage: Stage, engine: str, overrides: dict[str, int], parent: int | None = None
-) -> int:
-    copies = load_working_copies(job).copies
-    chosen = configure_pipeline(
-        stage,
-        load_recipe_library().compose([]),
-        [working_copy_path(job, i) for i in sorted(copies)],
-        overrides=[Override(path=p, value=v, reason="Testing.") for p, v in overrides.items()],
-        dense_engine=engine,
-    )
-    return propose_experiment(
-        job,
-        lambda: chosen,
-        hypothesis=Hypothesis(change=f"{stage} on {engine}", expectation="works"),
-        parent=parent,
-        reason="testing",
-    ).id
-
-
-def _folders(job: Job, experiment: int) -> dict[str, Path]:
-    return run_folders(job.paths.experiments_dir / str(experiment))
 
 
 @pytest.fixture
@@ -160,16 +39,7 @@ def maps() -> Maps:
 @pytest.fixture
 def meshroom(tmp_path: Path, maps: Maps) -> Job:
     """A Job whose experiment 1 is a finished Meshroom S2 run with the synthetic maps."""
-    job = make_job(tmp_path)
-    experiment = _propose(
-        job,
-        Stage.S2,
-        "meshroom",
-        {"DepthMapFilter.minNumOfConsistentCamsWithLowSimilarity": LOW_SIM_STOCK},
-    )
-    run(job, experiment)
-    maps.write(_folders(job, experiment))
-    return job
+    return meshroom_cloud_job(tmp_path, maps)
 
 
 VIEW_COUNTS = (1, 4, 2, 255, 3)
@@ -192,11 +62,11 @@ def _vertex(k: int, views: int) -> bytes:
 def openmvs(tmp_path: Path) -> Job:
     """A Job whose experiment 2 is a finished OpenMVS S3 run with a synthetic dense cloud."""
     job = make_job(tmp_path)
-    preview = _propose(job, Stage.S2, "meshroom", {})
+    preview = propose_stage(job, Stage.S2, "meshroom", {})
     run(job, preview)
-    experiment = _propose(job, Stage.S3, "openmvs", {}, parent=preview)
+    experiment = propose_stage(job, Stage.S3, "openmvs", {}, parent=preview)
     run(job, experiment)
-    ply = _folders(job, experiment)["DensifyPointCloud_1"] / "scene_dense.ply"
+    ply = folders_of(job, experiment)["DensifyPointCloud_1"] / "scene_dense.ply"
     body = b"".join(_vertex(k, v) for k, v in enumerate(VIEW_COUNTS))
     ply.write_bytes(PLY_HEADER.format(n=len(VIEW_COUNTS)).encode() + body)
     return job
@@ -325,32 +195,32 @@ def test_package_is_reused(meshroom: Job) -> None:
 
 
 def test_build_refuses_pruned_sources(meshroom: Job) -> None:
-    shutil.rmtree(_folders(meshroom, 1)["DepthMap_1"])
+    shutil.rmtree(folders_of(meshroom, 1)["DepthMap_1"])
     with pytest.raises(PackageError, match="rerun"):
         build_package(meshroom, 1, "dense-cloud")
 
 
 def test_build_refuses_unfinished_depth_maps(meshroom: Job) -> None:
-    folder = _folders(meshroom, 1)["DepthMapFilter_1"]
+    folder = folders_of(meshroom, 1)["DepthMapFilter_1"]
     (folder / "status").write_text(json.dumps({"status": "RUNNING"}))
     with pytest.raises(PackageError, match="DepthMapFilter_1 is RUNNING.*rerun"):
         build_package(meshroom, 1, "dense-cloud")
 
 
 def test_build_refuses_a_missing_map(meshroom: Job) -> None:
-    (_folders(meshroom, 1)["DepthMapFilter_1"] / "102_nmodMap.png").unlink()
+    (folders_of(meshroom, 1)["DepthMapFilter_1"] / "102_nmodMap.png").unlink()
     with pytest.raises(PackageError, match="102_nmodMap.png.*rerun"):
         build_package(meshroom, 1, "dense-cloud")
 
 
 def test_build_refuses_a_missing_image(meshroom: Job) -> None:
-    (_folders(meshroom, 1)["PrepareDenseScene_1"] / "102.exr").unlink()
+    (folders_of(meshroom, 1)["PrepareDenseScene_1"] / "102.exr").unlink()
     with pytest.raises(PackageError, match="102.exr.*rerun"):
         build_package(meshroom, 1, "dense-cloud")
 
 
 def test_build_refuses_a_registered_view_without_a_depth_map(meshroom: Job) -> None:
-    (_folders(meshroom, 1)["DepthMap_1"] / "102_depthMap.exr").unlink()
+    (folders_of(meshroom, 1)["DepthMap_1"] / "102_depthMap.exr").unlink()
     with pytest.raises(PackageError, match="view 102.*rerun"):
         build_package(meshroom, 1, "dense-cloud")
 
@@ -358,7 +228,7 @@ def test_build_refuses_a_registered_view_without_a_depth_map(meshroom: Job) -> N
 def test_build_refuses_a_non_finite_similarity(meshroom: Job, maps: Maps) -> None:
     sim = maps.sim["101"].copy()
     sim[5, 5] = np.nan
-    _write_exr(_folders(meshroom, 1)["DepthMap_1"] / "101_simMap.exr", {"Y": sim})
+    write_exr(folders_of(meshroom, 1)["DepthMap_1"] / "101_simMap.exr", {"Y": sim})
     with pytest.raises(PackageError, match="view 101.*similarity"):
         build_package(meshroom, 1, "dense-cloud")
 
@@ -375,14 +245,14 @@ def test_build_refuses_while_a_prune_holds_the_tuning_lock(meshroom: Job) -> Non
 
 def test_build_refuses_unfinished_experiment(tmp_path: Path) -> None:
     job = make_job(tmp_path)
-    experiment = _propose(job, Stage.S2, "meshroom", {})
+    experiment = propose_stage(job, Stage.S2, "meshroom", {})
     with pytest.raises(PackageError, match="proposed"):
         build_package(job, experiment, "dense-cloud")
 
 
 def test_build_refuses_an_experiment_short_of_the_stopping_point(tmp_path: Path) -> None:
     job = make_job(tmp_path)
-    experiment = _propose(job, Stage.S1, "meshroom", {})
+    experiment = propose_stage(job, Stage.S1, "meshroom", {})
     run(job, experiment)
     with pytest.raises(PackageError, match="dense-cloud"):
         build_package(job, experiment, "dense-cloud")
@@ -418,7 +288,7 @@ def test_openmvs_cloud_package_has_view_counts(openmvs: Job) -> None:
 
 
 def test_openmvs_build_refuses_pruned_sources(openmvs: Job) -> None:
-    shutil.rmtree(_folders(openmvs, 2)["DensifyPointCloud_1"])
+    shutil.rmtree(folders_of(openmvs, 2)["DensifyPointCloud_1"])
     with pytest.raises(PackageError, match="rerun"):
         build_package(openmvs, 2, "dense-cloud")
 

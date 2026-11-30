@@ -121,6 +121,26 @@ meshes thin structures more cleanly with less invented background; a Meshroom de
 filtered depth maps fuse into a coloured cloud (`get_evidence` makes it) that keeps thin,
 weakly seen parts. `compare_engines` records the two on the same solve.
 
+## Tuning sessions
+
+A tuning session lets the user set a few filter thresholds by eye: they drag knobs over a
+finished experiment's dense cloud or mesh in a browser and see what each value removes.
+
+- **When.** Open one by default only when the Scene Assessment flags reflective surfaces, thin
+  structures or weak coverage, or when the evidence shows junk or gaps the metrics miss. Open
+  one whenever the user asks. Never use it in place of a rerun with different engine settings
+  that the knobs do not cover. Not for easy reconstructions.
+- **Open.** `open_tuning_session` with a succeeded experiment and a stopping point (`dense-cloud`
+  or `mesh`). Show the user the ssh command and the URL, then `wait_for_tuning` with a timeout;
+  call it again while the state is `open`. One session at a time: `cancel_tuning` ends one the
+  user has left.
+- **After a commit.** Propose what `follow_ups` lists, and explain each note first: a
+  translation is not the same setting as the viewer's, and an estimate may not give the same
+  result. Engine overrides go to `propose_experiment` with `tuning_commit`, as a child of the
+  tuned experiment. A cut setting goes to `cut_deliverables` with `tuning_commit`. A fused-cloud
+  setting already applies: collect evidence again to see it. A commit is not an approval to
+  spend; the run follows the normal rules.
+
 ## Stopping
 
 Stop when one holds, and say which:

@@ -43,6 +43,8 @@ MUTATING = {
     "write_report",
     "end_job",
     "prune_deliverables",
+    "open_tuning_session",
+    "cancel_tuning",
 }
 READ_ONLY = {
     "list_jobs",
@@ -57,8 +59,9 @@ READ_ONLY = {
     "compare_experiments",
     "check_goals",
 }
-# Neither: they record a run's end (as the server) when they find it, and take no reason.
-OBSERVING = {"open_job", "wait_for_experiment", "get_experiment_status"}
+# Neither: they take no reason, but record a run's end (as the server) when they find it, or
+# stop a tuning session that has ended.
+OBSERVING = {"open_job", "wait_for_experiment", "get_experiment_status", "wait_for_tuning"}
 
 
 def test_the_tool_groups_are_served_and_every_mutation_requires_a_reason(

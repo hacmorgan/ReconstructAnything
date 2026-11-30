@@ -11,6 +11,7 @@ SECTIONS = (
     "## Budgets",
     "## Proceed or ask",
     "## Engines and outputs",
+    "## Tuning sessions",
     "## Stopping",
     "## Finishing",
 )
@@ -106,5 +107,25 @@ def test_every_tool_the_playbook_names_exists(client: McpClient) -> None:
         "decision",
         "request",
         "limits",
+        "mesh",
+        "open",
+        "follow_ups",
+        "tuning_commit",
     }
     assert named - not_tools <= tools, sorted(named - not_tools - tools)
+
+
+def test_the_playbook_says_when_to_open_a_tuning_session() -> None:
+    text = playbook()
+    section = text[text.index("## Tuning sessions") : text.index("## Stopping")]
+    for phrase in (
+        "reflective surfaces",
+        "thin\n  structures",
+        "whenever the user asks",
+        "Never use it in place of a rerun",
+        "ssh command and the URL",
+        "`tuning_commit`",
+        "translation",
+        "estimate",
+    ):
+        assert phrase in section, phrase

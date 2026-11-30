@@ -73,6 +73,11 @@ changes a job takes a `reason`, recorded in the job's ledger. Tool groups:
   `compare_engines`, `set_goals`, `check_goals`, `record_goal_verdict`.
 - Approvals: `request_approval` (an elicitation dialog where the client supports it),
   `record_relayed_approval` (only for clients without elicitation).
+- Tuning: `open_tuning_session` (builds the package, serves it on loopback and returns the
+  `ssh -L` command and URL), `wait_for_tuning`, `cancel_tuning`. One session at a time; it
+  stops once the agent sees its outcome, or when the server exits (which first waits up to
+  10 s for a commit in flight). `[tuning] ssh_host` in the config file sets the host the ssh
+  command names (default this machine's hostname).
 
 Read-only resources: `recipes://library`, `recipes://{recipe_id}`, `jobs://{job_id}/ledger`,
 `jobs://{job_id}/report`.
@@ -132,7 +137,18 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
     result changes. Ask for `end_job`: the pane closes. Quit Claude Code with a pane open: it
     closes with the server. Over plain ssh (no tmux),
     `reconstruct-anything watch --job <id>` shows the same view.
-15. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
+15. Tuning session (needs a succeeded S2 or later experiment, a Meshroom dense cloud being the
+    first case): ask the agent to open a tuning session on it at `dense-cloud`. Check the result
+    shows the `ssh -N -L` command naming the host your laptop reaches enzo by (set
+    `[tuning] ssh_host` if the hostname is wrong), the URL and the knobs. Run the command on the
+    laptop, open the URL there: the viewer loads. Move a knob, commit with a comment:
+    `wait_for_tuning` returns `committed` with the values and `follow_ups`, the agent proposes
+    the child experiment with `tuning_commit` and explains any translation or estimate, and the
+    ledger has one `tuning.committed` entry, actor `user`. Reload the page: the tunnel now gets
+    no answer, since the session stopped. Open again and ask the agent to cancel it: the result
+    is `cancelled` and no ledger entry is added. Open a third time and quit Claude Code: the
+    URL stops answering.
+16. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
     `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
 
 ## Progress pane

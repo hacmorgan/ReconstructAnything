@@ -29,6 +29,7 @@ from ..experiments.service import ExperimentService
 from ..job import Job
 from ..render.renderer import Renderer
 from ..storage import StoragePolicy, load_policy
+from ..tuning.session import TuningHost
 from ..watch.pane import PaneHost, watch_command, watch_executable
 from . import (
     approvals,
@@ -41,10 +42,14 @@ from . import (
     tools_job,
     tools_report,
     tools_storage,
+    tools_tuning,
 )
 from .services import SegmenterFactory, Services
 
 logger = logging.getLogger(__name__)
+
+# How long shutdown waits for a tuning commit in flight to be recorded.
+_SETTLE_SECONDS = 10.0
 
 INSTRUCTIONS = """\
 ReconstructAnything runs photogrammetry (AliceVision through Meshroom, OpenMVS for dense \
@@ -56,9 +61,11 @@ at once, then wait with a timeout. get_evidence defaults to numbers (tier 1) for
 solve and adds one fixed-view sheet (tier 2) for a run that built a surface; other images only \
 on request. Approvals are the user's: request_approval asks them in a dialog where the client \
 supports it, and create_job asks before limits above the defaults or a fresh budget over \
-photos another job covers. Cut per-object deliverables before end_job, which prunes and writes the \
-report. The `reconstruct` prompt holds the full playbook. Resources: recipes://library, \
-recipes://{recipe_id}, jobs://{job_id}/ledger and jobs://{job_id}/report."""
+photos another job covers. open_tuning_session lets the user set filter thresholds by eye; \
+show them its ssh command and URL, then wait_for_tuning. Cut per-object deliverables before \
+end_job, which prunes and writes the report. The `reconstruct` prompt holds the full \
+playbook. Resources: recipes://library, recipes://{recipe_id}, jobs://{job_id}/ledger and \
+jobs://{job_id}/report."""
 
 
 def sam_segmenter(install: MeshroomInstall) -> SegmenterFactory:
@@ -97,6 +104,7 @@ def build_server(services: Services) -> MCPServer:
         tools_experiments,
         tools_evaluation,
         tools_report,
+        tools_tuning,
         approvals,
         prompts,
     )
@@ -148,14 +156,18 @@ def _register_resources(server: MCPServer, services: Services) -> None:
 def serve(config: Path | None = None, jobs_root: Path | None = None) -> int:
     """Serve the local engines over stdio until the client disconnects."""
     services = local_services(load_policy(config), jobs_root=jobs_root)
+    services = replace(services, tuning=TuningHost(config))
     pane = _progress_pane(services.jobs_root, config)
     if pane is not None:
         services = replace(services, progress_pane=pane)
     try:
         build_server(services).run("stdio")
     finally:
-        if pane is not None:
-            pane.close()
+        try:
+            services.tuning.stop("the MCP server is stopping", settle_seconds=_SETTLE_SECONDS)
+        finally:
+            if pane is not None:
+                pane.close()
     return 0
 
 

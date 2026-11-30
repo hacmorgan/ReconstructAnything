@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 from pruning_job import make_job, run
 from scipy.spatial import cKDTree
-from test_package import _folders, _job_files, _knob, _propose, _sfm_json, _write_exr, load_arrays
+from test_package import _job_files, _knob, load_arrays
+from tuning_job import folders_of, propose_stage, sfm_json, write_exr
 
 from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.evaluation.dense_cloud import (
@@ -52,7 +53,7 @@ def _write_obj(path: Path, vertices: np.ndarray, faces: np.ndarray) -> None:
 def _plant_fused_cloud(job: Job, experiment: int, points: np.ndarray) -> None:
     """The tool's fused cloud of the run, as `fuse_run` would have left it, so it is reused."""
     run_dir = job.paths.experiments_dir / str(experiment)
-    folders = _folders(job, experiment)
+    folders = folders_of(job, experiment)
     path = fused_cloud_path(run_dir, folders, None, DEFAULT_MIN_VIEWS)
     write_ply(path, points, np.full((len(points), 3), 90, dtype=np.uint8))
     meta = {
@@ -72,18 +73,18 @@ def _meshroom(tmp_path: Path, vertices: np.ndarray, faces: np.ndarray) -> Job:
     """A Job whose experiment 1 is a finished Meshroom S2 run whose Meshing mesh is given in
     the SfM frame and written, as Meshroom writes it, in (x, -y, -z)."""
     job = make_job(tmp_path)
-    experiment = _propose(
+    experiment = propose_stage(
         job,
         Stage.S2,
         "meshroom",
         {"MeshFiltering.filterLargeTrianglesFactor": LARGE_TRIANGLES_STOCK},
     )
     run(job, experiment)
-    folders = _folders(job, experiment)
-    (folders["ConvertSfMFormat_1"] / "sfm.json").write_text(json.dumps(_sfm_json()))
+    folders = folders_of(job, experiment)
+    (folders["ConvertSfMFormat_1"] / "sfm.json").write_text(json.dumps(sfm_json()))
     for view in ("101", "102"):
         depth = np.full((10, 12), 2.0)
-        _write_exr(folders["DepthMapFilter_1"] / f"{view}_depthMap.exr", {"Y": depth})
+        write_exr(folders["DepthMapFilter_1"] / f"{view}_depthMap.exr", {"Y": depth})
     _write_obj(folders["Meshing_1"] / "mesh.obj", vertices * (1.0, -1.0, -1.0), faces)
     _plant_fused_cloud(job, experiment, FUSED)
     return job
@@ -93,11 +94,11 @@ def _openmvs(tmp_path: Path, vertices: np.ndarray, faces: np.ndarray) -> Job:
     """A Job whose experiment 2 is a finished OpenMVS S3 run with the refined mesh given
     (in the SfM frame, as OpenMVS writes it) and a two-point dense cloud."""
     job = make_job(tmp_path)
-    preview = _propose(job, Stage.S2, "meshroom", {})
+    preview = propose_stage(job, Stage.S2, "meshroom", {})
     run(job, preview)
-    experiment = _propose(job, Stage.S3, "openmvs", {}, parent=preview)
+    experiment = propose_stage(job, Stage.S3, "openmvs", {}, parent=preview)
     run(job, experiment)
-    folders = _folders(job, experiment)
+    folders = folders_of(job, experiment)
     _write_obj(folders["RefineMesh_1"] / "refined.obj", vertices, faces)
     header = (
         f"ply\nformat binary_little_endian 1.0\nelement vertex {len(DENSE)}\n"
@@ -167,7 +168,7 @@ def test_meshroom_mesh_package_scores_large_triangles(tmp_path: Path) -> None:
 def test_build_refuses_pruned_meshing(tmp_path: Path) -> None:
     vertices, faces = _grid(2)
     job = _meshroom(tmp_path, vertices, faces)
-    shutil.rmtree(_folders(job, 1)["Meshing_1"])
+    shutil.rmtree(folders_of(job, 1)["Meshing_1"])
     with pytest.raises(PackageError, match="Meshing_1.*rerun"):
         build_package(job, 1, "mesh")
 
@@ -175,7 +176,7 @@ def test_build_refuses_pruned_meshing(tmp_path: Path) -> None:
 def test_build_refuses_a_meshing_folder_without_its_mesh(tmp_path: Path) -> None:
     vertices, faces = _grid(2)
     job = _meshroom(tmp_path, vertices, faces)
-    (_folders(job, 1)["Meshing_1"] / "mesh.obj").unlink()
+    (folders_of(job, 1)["Meshing_1"] / "mesh.obj").unlink()
     with pytest.raises(PackageError, match="mesh.obj.*rerun"):
         build_package(job, 1, "mesh")
 
@@ -221,7 +222,7 @@ def test_openmvs_mesh_package_has_no_edge_ratio(tmp_path: Path) -> None:
 def test_openmvs_build_refuses_a_missing_refined_mesh(tmp_path: Path) -> None:
     vertices, faces = _grid(2)
     job = _openmvs(tmp_path, vertices, faces)
-    (_folders(job, 2)["RefineMesh_1"] / "refined.obj").unlink()
+    (folders_of(job, 2)["RefineMesh_1"] / "refined.obj").unlink()
     with pytest.raises(PackageError, match="refined.obj.*rerun"):
         build_package(job, 2, "mesh")
 

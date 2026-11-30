@@ -69,6 +69,8 @@ size follows.
   reprojection and goals; storage pruning and archiving; the MCP server with approval dialogs;
   the agent playbook, the final report, and per-object cuts (each object's cloud and mesh, floor
   removed, separated from its neighbours).
+- **Tuning viewer:** the agent opens a browser view of an experiment's dense cloud or mesh over
+  `ssh -L`; the user sets filter thresholds by eye and commits them for the agent to apply.
 - **Next:** end-to-end runs judged by a person.
 - **Runs on:** one Linux machine with an NVIDIA GPU (a GTX 980 so far).
 
