@@ -6,12 +6,13 @@ import httpx2 as httpx
 import pytest
 from mcp_client import McpClient
 from pruning_job import launch, make_job, queue, run
-from tuning_job import meshroom_cloud_job, propose_stage
+from tuning_job import folders_of, meshroom_cloud_job, propose_stage
 
 from reconstruct_anything.engine.pipeline_config import Override
 from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, build_server
+from reconstruct_anything.storage.prune import prune
 from reconstruct_anything.tuning import session as session_module
 from reconstruct_anything.tuning.commit import TUNING_COMMITTED
 from reconstruct_anything.tuning.package import build_package, manifest_path
@@ -68,6 +69,11 @@ def _refused(url: str) -> bool:
     return False
 
 
+def _ended_page(url: str) -> bool:
+    reply = httpx.get(url, timeout=5)
+    return reply.status_code == 200 and "This tuning session has ended" in reply.text
+
+
 def _tuning_entries(job: Job) -> list[str]:
     reopened = Job.open_dir(job.paths.root, read_only=True)
     return [e.action for e in reopened.ledger.entries() if e.action.startswith("tuning.")]
@@ -99,6 +105,23 @@ def test_open_returns_url_and_ssh_command(client: McpClient, job: Job) -> None:
     assert isinstance(opened["notes"], list)
     # Opening records nothing in the ledger: only a commit does.
     assert _tuning_entries(job) == []
+
+
+def test_open_reuses_the_package_after_the_experiment_is_pruned(
+    client: McpClient, job: Job
+) -> None:
+    built = build_package(job, 1, "dense-cloud")
+    prune(job, experiments=[1], reason="free the cache")
+    assert not folders_of(job, 1)["DepthMap_1"].exists()
+
+    opened = _open(client, job)
+
+    assert httpx.get(opened["url"]).status_code == 200
+    manifest = httpx.get(
+        httpx.URL(opened["url"]).copy_with(path="/manifest"),
+        params={"token": httpx.URL(opened["url"]).params["token"]},
+    )
+    assert manifest.json()["digest"] == built.digest
 
 
 def test_open_refuses_running_experiment(client: McpClient, tmp_path: Path) -> None:
@@ -214,8 +237,8 @@ def test_wait_returns_commit_and_follow_ups(client: McpClient, job: Job) -> None
     assert 'stage="S2", dense_engine="meshroom", parent=1' in next_steps
     assert "get_evidence" in next_steps
     assert _tuning_entries(job) == [TUNING_COMMITTED]
-    # A final state stops the session's server.
-    assert _refused(opened["url"])
+    # The finished session's server stays up, so the stale URL shows the ended page.
+    assert _ended_page(opened["url"])
     # Asked again, the result is the same.
     assert client.ok("wait_for_tuning", job_id=job.id, timeout_seconds=0) == waited
     # propose_experiment's overrides parameter takes them as they are.
@@ -389,8 +412,8 @@ def test_cancel_logs_and_ends(client: McpClient, job: Job) -> None:
 
     assert cancelled["state"] == "cancelled"
     assert cancelled["reason"] == "the user wants to rerun first"
-    assert _refused(opened["url"])
     assert _tuning_entries(job) == []
+    assert _ended_page(opened["url"])
     assert client.ok("wait_for_tuning", job_id=job.id, timeout_seconds=0)["state"] == "cancelled"
     # A finished session never blocks the next one.
     reopened = _open(client, job)
@@ -510,3 +533,113 @@ def test_tool_results_unchanged_without_tuning(client: McpClient, job: Job) -> N
     assert client.ok("describe_experiment", job_id=job.id, experiment=1) == described
     names = {t.name for t in client.tools()}
     assert {"open_tuning_session", "wait_for_tuning", "cancel_tuning"} <= names
+
+
+def _value(knob: str, value: float, target: str, path: str | None = None):
+    from reconstruct_anything.tuning.commit import CommittedValue
+
+    return CommittedValue(
+        knob=knob,
+        value=value,
+        stock=None,
+        kind="estimate" if target == "cut" else "exact",
+        target=target,
+        path=path,
+        translation=None,
+    )
+
+
+def _held(host: TuningHost, job: Job, *, state: str, commit=None, last_error=None) -> list[str]:
+    """Puts a session in `host` that reports `state` (and the commit or last error); returns
+    the reasons it is stopped with."""
+    from reconstruct_anything.tuning.session import SessionInfo
+
+    info = SessionInfo(
+        job=job.id,
+        experiment=commit.experiment if commit else 1,
+        stopping_point=commit.stopping_point if commit else "dense-cloud",
+        port=1,
+        token="t",
+        url="http://127.0.0.1:1/?token=t",
+        ssh_command="ssh -N -L 1:127.0.0.1:1 enzo.example",
+        state=state,
+        commit=commit,
+        reason=None if state == "open" else "committed in the viewer",
+        last_error=last_error,
+    )
+
+    class Held:
+        def info(self) -> SessionInfo:
+            return info
+
+        def wait(self, timeout: float) -> SessionInfo:
+            return info
+
+        def stop(self, reason: str) -> None:
+            stops.append(reason)
+
+    stops: list[str] = []
+    host._session = Held()  # type: ignore[assignment]
+    return stops
+
+
+def _commit_of(experiment: int, stopping_point: str, *values):
+    from reconstruct_anything.tuning.commit import Commit
+
+    return Commit(
+        seq=11,
+        experiment=experiment,
+        stopping_point=stopping_point,
+        package="digest",
+        values=values,
+        comment=None,
+        at="2026-11-30T10:00:00Z",
+    )
+
+
+def test_a_mixed_mesh_commit_says_to_cut_the_child_once_it_has_run(
+    client: McpClient, host: TuningHost, job: Job
+) -> None:
+    commit = _commit_of(
+        1,
+        "mesh",
+        _value(
+            "large-triangles", 2.5, "engine-override", "MeshFiltering.filterLargeTrianglesFactor"
+        ),
+        _value("cloud-distance", 0.02, "cut"),
+    )
+    stops = _held(host, job, state="committed", commit=commit)
+
+    waited = client.ok("wait_for_tuning", job_id=job.id, timeout_seconds=1)
+
+    cut = next(step for step in waited["next"] if "cut_deliverables" in step)
+    assert "child" in cut and "once it has run" in cut and "tuning_commit=11" in cut
+    # A finished session is left serving its ended page.
+    assert stops == []
+
+
+def test_a_commit_on_an_unknown_experiment_is_a_tool_error_naming_it(
+    client: McpClient, host: TuningHost, job: Job
+) -> None:
+    commit = _commit_of(
+        99,
+        "dense-cloud",
+        _value(
+            "min-consistent-cams", 3, "engine-override", "DepthMapFilter.minNumOfConsistentCams"
+        ),
+    )
+    _held(host, job, state="committed", commit=commit)
+
+    error = client.error("wait_for_tuning", job_id=job.id, timeout_seconds=1)
+
+    assert "there is no experiment 99" in error
+
+
+def test_wait_reports_a_commit_that_failed(client: McpClient, host: TuningHost, job: Job) -> None:
+    _held(host, job, state="open", last_error="the commit could not be recorded: disk full")
+
+    waited = client.ok("wait_for_tuning", job_id=job.id, timeout_seconds=0)
+
+    assert waited["state"] == "open"
+    assert waited["last_error"] == "the commit could not be recorded: disk full"
+    assert any("disk full" in step for step in waited["next"])

@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import re
 import threading
 import time
 from pathlib import Path
@@ -11,7 +14,8 @@ from tuning_manifest import make_manifest
 from reconstruct_anything.job import Job
 from reconstruct_anything.tuning import session as session_module
 from reconstruct_anything.tuning.commit import TUNING_COMMITTED
-from reconstruct_anything.tuning.session import TuningSession
+from reconstruct_anything.tuning.package import PackageArray, PackageError
+from reconstruct_anything.tuning.session import STATIC_DIR, TuningSession
 
 ARRAYS = b"\x01\x02\x03\x04\x05\x06\x07\x08"
 
@@ -362,5 +366,167 @@ def test_requests_to_an_ended_session_do_not_keep_it_alive(started):
 
 def test_a_package_without_its_arrays_file_is_refused(job, package):
     package.with_suffix(".bin").unlink()
-    with pytest.raises(FileNotFoundError, match="arrays file"):
+    with pytest.raises(PackageError, match="arrays file"):
         TuningSession(job.paths.root, package, ssh_host="enzo", idle_seconds=60)
+
+
+# --- the final review's lifecycle fixes ------------------------------------------------------
+
+
+def test_a_finished_session_keeps_serving_the_ended_page_until_its_idle_timeout(
+    started, monkeypatch
+):
+    monkeypatch.setattr(session_module, "_ENDED_IDLE_SECONDS", 0.4)
+    s = started(idle_seconds=60)
+    s.cancel("the agent moved on")
+
+    reply = httpx.get(s.info().url)
+    assert reply.status_code == 200 and "This tuning session has ended" in reply.text
+    # Once not open, the idle timeout drops to _ENDED_IDLE_SECONDS.
+    assert _refused_within(s.info().url, seconds=5)
+    assert s.info().state == "cancelled"
+
+
+def test_ping_needs_the_token_and_keeps_an_open_session_alive(started):
+    s = started(idle_seconds=0.5)
+    info = s.info()
+    ping = f"http://127.0.0.1:{info.port}/ping"
+
+    assert httpx.post(ping).status_code == 403
+    for _ in range(6):
+        time.sleep(0.15)
+        assert httpx.post(ping, headers={"X-Tuning-Token": info.token}).status_code == 204
+
+    assert s.info().state == "open"
+
+
+def test_ping_does_not_keep_an_ended_session_alive(client, session):
+    session.cancel("done")
+    seen = session._last_seen
+
+    assert client.post("/ping").status_code == 410
+    assert session._last_seen == seen
+
+
+def test_a_server_that_dies_ends_the_session(started):
+    s = started()
+    assert s.server is not None
+    s.server.should_exit = True  # the server stops without `stop`
+
+    info = s.wait(timeout=5)
+
+    assert info.state == "ended" and info.reason == "the tuning web server stopped"
+
+
+class _Interrupted(BaseException):
+    pass
+
+
+def test_committing_is_cleared_whatever_the_commit_raises(session, monkeypatch):
+    def interrupted(*args):
+        raise _Interrupted()
+
+    monkeypatch.setattr(session_module, "record_commit", interrupted)
+
+    with pytest.raises(_Interrupted):
+        session._record({"max-sim": 0.4}, None)
+
+    assert not session._committing
+    assert session.cancel("the user gave up").state == "cancelled"
+
+
+def test_a_truncated_arrays_file_is_a_package_error(job, package):
+    manifest = make_manifest(("max-sim",)).model_copy(
+        update={"arrays": (PackageArray(name="sim", dtype="float32", offset=0, count=10, width=1),)}
+    )
+    package.write_text(manifest.model_dump_json())
+    with pytest.raises(PackageError, match="arrays file.*truncated.*8 bytes.*40 bytes"):
+        TuningSession(job.paths.root, package, ssh_host="enzo", idle_seconds=60)
+
+
+def test_a_server_that_fails_to_start_keeps_its_cause(job, package, monkeypatch):
+    def broken(self, sockets=None):
+        raise OSError("address in use")
+
+    monkeypatch.setattr(session_module._Server, "run", broken)
+
+    with pytest.raises(RuntimeError, match="did not start") as raised:
+        TuningSession.start(job.paths.root, package, ssh_host="enzo")
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert "address in use" in str(raised.value)
+
+
+def test_the_manifest_served_is_the_one_commits_check(client, package):
+    served = client.get("/manifest").json()
+    package.write_text(make_manifest(("min-views",), engine="openmvs").model_dump_json())
+
+    assert client.get("/manifest").json() == served
+    assert [k["knob"] for k in served["knobs"]] == ["min-consistent-cams", "max-sim"]
+
+
+def test_a_failed_commit_is_remembered_for_the_agent(session, client, monkeypatch):
+    def failing(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_module, "record_commit", failing)
+
+    client.post("/commit", json=BODY)
+
+    info = session.info()
+    assert info.state == "open" and info.last_error is not None
+    assert "disk full" in info.last_error
+
+
+def test_a_refused_commit_is_not_a_last_error(session, client):
+    client.post("/commit", json={"values": {"max-sim": 99}, "comment": None})
+    assert session.info().last_error is None
+
+
+def test_every_response_carries_the_content_security_policy(session, client):
+    bare = TestClient(session.app)
+    replies = [client.get("/"), client.get("/manifest"), bare.get("/manifest")]
+    session.cancel("done")
+    replies += [client.get("/"), client.get("/arrays")]
+
+    for reply in replies:
+        policy = reply.headers["content-security-policy"]
+        assert "default-src 'none'" in policy and "connect-src 'self'" in policy
+        assert "script-src 'self' https://cdn.jsdelivr.net 'sha256-" in policy
+        assert "base-uri 'none'" in policy and "form-action 'none'" in policy
+
+
+def test_the_policy_allows_exactly_the_pages_inline_scripts():
+    page = STATIC_DIR.joinpath("viewer.html").read_text(encoding="utf-8")
+    bodies = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
+    hashes = {
+        "'sha256-" + base64.b64encode(hashlib.sha256(b.encode()).digest()).decode() + "'"
+        for b in bodies
+    }
+    allowed = set(re.findall(r"'sha256-[^']+'", session_module.CONTENT_SECURITY_POLICY))
+    assert len(bodies) == 2 and allowed == hashes
+
+
+def test_the_host_stops_a_finished_session_outside_its_lock(job, package, tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text('[tuning]\nssh_host = "enzo"\n', encoding="utf-8")
+    host = session_module.TuningHost(config)
+    first = host.open(job.paths.root, package)
+    old = host.current()
+    assert old is not None
+    old.cancel("done")
+    real_stop = old.stop
+    locked_during_stop: list[bool] = []
+
+    def stop(reason: str) -> None:
+        locked_during_stop.append(host._lock.locked())
+        real_stop(reason)
+
+    old.stop = stop  # type: ignore[method-assign]
+    try:
+        second = host.open(job.paths.root, package)
+        assert locked_during_stop == [False]
+        assert _refused_within(first.url, seconds=5)
+        assert httpx.get(second.url).status_code == 200
+    finally:
+        host.stop("test over")

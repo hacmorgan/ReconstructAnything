@@ -3,7 +3,9 @@
 **Safe on the network.** The server binds 127.0.0.1 only; the user reaches it over `ssh -L`.
 Every route needs the session's token, as the `token` query parameter or the `X-Tuning-Token`
 header. It serves the viewer page, two allow-listed scripts, the package's manifest and its
-arrays file, and nothing else on disk.
+arrays file, and nothing else on disk. Every response carries a Content-Security-Policy that
+allows scripts only from the session, the pinned three.js on jsdelivr (whose files the page's
+import map pins by hash) and the page's own two inline scripts, by hash.
 
 **One outcome.** A commit (`record_commit`, the only job write) or a cancel ends the session,
 and one lock serialises them, so a race records at most one. The lock is not held while the
@@ -13,19 +15,25 @@ which wins if it lands. `stop` never waits: a commit in flight still finishes, a
 then ends as committed if it landed, or ended if it failed. Once the session is not open,
 `GET /` serves a "session ended" page, `POST /commit` answers 409 and every other route 410.
 
-**Lifetime.** The server keeps running after a commit or cancel, so the page can say the
-session ended. It stops on `stop` (the MCP server is stopping, or a new session replaces this
-one) or once no authenticated request has come for `idle_seconds` while it was open. An idle
-timeout of an open session ends it; requests to an ended session do not keep it alive.
+**Lifetime.** The server keeps running after a commit or cancel, so a stale URL gets the
+"session ended" page. It stops on `stop` (the MCP server is stopping, or a new session replaces
+this one), when no authenticated request has come for `idle_seconds` while it was open, or
+`_ENDED_IDLE_SECONDS` (at most `idle_seconds`) after it stopped being open. An idle timeout of
+an open session ends it; requests to an ended session do not keep it alive. The viewer pings
+(`POST /ping`) while the user works, so a long look without a commit does not time out. If the
+web server stops on its own, the session ends as ended.
 
 **Host.** `TuningHost` holds the MCP server's one session: it refuses a second open while one
-is open, stops a finished one before the next opens, and stops it when the server exits.
+is open, stops a finished one once the next has opened, and stops it when the server exits.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import logging
+import re
 import secrets
 import threading
 import time
@@ -47,7 +55,7 @@ from ..config import load_tuning_ssh_host
 from ..job import Job
 from .commit import Commit, CommitError, record_commit
 from .knobs import StoppingPoint
-from .package import package_paths, read_manifest
+from .package import open_package, package_paths
 
 _log = logging.getLogger(__name__)
 
@@ -60,6 +68,9 @@ _STATIC = ("viewer.js", "filter.js")
 _STARTUP_SECONDS = 10.0
 _JOIN_SECONDS = 5.0
 _COMMIT_WAIT_SECONDS = 10.0
+# How long a finished session keeps serving the "session ended" page with no request.
+_ENDED_IDLE_SECONDS = 600.0
+_SERVER_STOPPED = "the tuning web server stopped"
 # Bounds how long an open browser connection can hold up `stop`.
 _GRACEFUL_SECONDS = 2
 _ENDED_PAGE = """<!doctype html>
@@ -69,7 +80,29 @@ _ENDED_PAGE = """<!doctype html>
 </html>
 """
 _ENDED_TEXT = "This tuning session has ended"
-_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+
+
+def _content_security_policy() -> str:
+    page = STATIC_DIR.joinpath("viewer.html").read_text(encoding="utf-8")
+    # The page's import map and its module loader; any other inline script is refused.
+    hashes = " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(body.encode()).digest()).decode() + "'"
+        for body in re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
+    )
+    return (
+        "default-src 'none'; "
+        f"script-src 'self' https://cdn.jsdelivr.net {hashes}; "
+        "connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "base-uri 'none'; form-action 'none'"
+    )
+
+
+CONTENT_SECURITY_POLICY = _content_security_policy()
+_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+}
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid")
 
@@ -88,6 +121,8 @@ class SessionInfo(BaseModel):
     commit: Commit | None
     # Why the session ended; None while open.
     reason: str | None
+    # The last commit that failed for a reason other than a refused value, if any.
+    last_error: str | None = None
 
 
 class _Server(uvicorn.Server):
@@ -110,9 +145,7 @@ class TuningSession:
         # Read now to refuse a bad directory early; the commit opens the job afresh.
         self._job_id = Job.open_dir(job_dir, read_only=True).id
         self._manifest_file, self._arrays_file = package_paths(manifest_path)
-        self._manifest = read_manifest(self._manifest_file)
-        if not self._arrays_file.is_file():
-            raise FileNotFoundError(f"the package's arrays file {self._arrays_file} is missing")
+        self._manifest = open_package(manifest_path)
         self._ssh_host = ssh_host
         self._idle_seconds = idle_seconds
         self._token = secrets.token_urlsafe(24)
@@ -121,11 +154,13 @@ class TuningSession:
         self._state: SessionState = "open"
         self._commit: Commit | None = None
         self._reason: str | None = None
+        self._last_error: str | None = None
         self._committing = False
         self._stopping = False
         self._stop_reason: str | None = None
         self._last_seen = time.monotonic()
         self.server: uvicorn.Server | None = None
+        self._server_error: BaseException | None = None
         self._threads: tuple[threading.Thread, ...] = ()
         self.app = Starlette(
             routes=[
@@ -137,6 +172,7 @@ class TuningSession:
                     "/commit", self._guarded(self._commit_route, when_ended=409), methods=["POST"]
                 ),
                 Route("/cancel", self._guarded(self._cancel_route), methods=["POST"]),
+                Route("/ping", self._guarded(self._ping), methods=["POST"]),
             ]
         )
 
@@ -205,14 +241,20 @@ class TuningSession:
             timeout_graceful_shutdown=_GRACEFUL_SECONDS,
         )
         server = _Server(config)
-        thread = threading.Thread(target=server.run, name="tuning-session", daemon=True)
+        thread = threading.Thread(
+            target=self._run_server, args=(server,), name="tuning-session", daemon=True
+        )
         thread.start()
         deadline = time.monotonic() + _STARTUP_SECONDS
         while not server.started:
             if not thread.is_alive() or time.monotonic() > deadline:
                 server.should_exit = True
                 thread.join(_JOIN_SECONDS)
-                raise RuntimeError("the tuning session's web server did not start")
+                cause = self._server_error
+                detail = "" if cause is None else f": {type(cause).__name__}: {cause}"
+                raise RuntimeError(f"the tuning session's web server did not start{detail}") from (
+                    cause
+                )
             time.sleep(0.01)
         self._port = server.servers[0].sockets[0].getsockname()[1]
         self.server = server
@@ -221,18 +263,45 @@ class TuningSession:
         idle.start()
         self._threads = (thread, idle)
 
+    def _run_server(self, server: uvicorn.Server) -> None:
+        try:
+            server.run()
+        except BaseException as err:  # uvicorn exits with SystemExit when it cannot bind
+            self._server_error = err
+        finally:
+            with self._changed:
+                if self._stop_reason is None:
+                    self._stop_reason = _SERVER_STOPPED
+                if self._state == "open" and not self._committing:
+                    self._end("ended", _SERVER_STOPPED)
+                self._changed.notify_all()
+
     def _watch_idle(self) -> None:
         with self._changed:
             while not self._stopping:
-                remaining = self._last_seen + self._idle_seconds - time.monotonic()
+                remaining = self._last_seen + self._idle_limit() - time.monotonic()
                 if remaining <= 0:
                     break
                 self._changed.wait(remaining)
             if self._stopping:
                 return
-        self.stop(f"idle for {self._idle_seconds:g} seconds with no request from the viewer")
+            limit = self._idle_limit()
+        self.stop(f"idle for {limit:g} seconds with no request from the viewer")
+
+    def _idle_limit(self) -> float:
+        if self._state == "open":
+            return self._idle_seconds
+        return min(self._idle_seconds, _ENDED_IDLE_SECONDS)
 
     def _info(self) -> SessionInfo:
+        # The server thread's own exit ends the session; this catches one that died unseen.
+        if (
+            self._state == "open"
+            and not self._committing
+            and self._threads
+            and not self._threads[0].is_alive()
+        ):
+            self._end("ended", _SERVER_STOPPED)
         port = self._port
         return SessionInfo(
             job=self._job_id,
@@ -245,11 +314,14 @@ class TuningSession:
             state=self._state,
             commit=self._commit,
             reason=self._reason,
+            last_error=self._last_error,
         )
 
     def _end(self, state: SessionState, reason: str) -> None:
         self._state = state
         self._reason = reason
+        # The ended linger counts from here: requests to an ended session do not extend it.
+        self._last_seen = time.monotonic()
         self._changed.notify_all()
 
     def _authorised(self, request: Request) -> bool:
@@ -294,7 +366,12 @@ class TuningSession:
         return StarletteResponse(body, media_type="text/javascript")
 
     async def _manifest_route(self, request: Request) -> StarletteResponse:
-        return FileResponse(self._manifest_file, media_type="application/json")
+        # The manifest commits are checked against, not the file, which a rebuild may replace.
+        return StarletteResponse(self._manifest.model_dump_json(), media_type="application/json")
+
+    async def _ping(self, request: Request) -> StarletteResponse:
+        # `_guarded` has reset the idle timer, and only while the session is open.
+        return StarletteResponse(status_code=204)
 
     async def _arrays(self, request: Request) -> StarletteResponse:
         return FileResponse(self._arrays_file, media_type="application/octet-stream")
@@ -325,27 +402,30 @@ class TuningSession:
             if self._committing:
                 return PlainTextResponse("another commit is being recorded", 409)
             self._committing = True
+        commit: Commit | None = None
+        failure: str | None = None
         try:
             commit = record_commit(Job.open_dir(self._job_dir), self._manifest, values, comment)
         except CommitError as err:
-            self._commit_failed()
             return PlainTextResponse(str(err), 400)
         except Exception as err:
             _log.exception("the tuning commit could not be recorded")
-            self._commit_failed()
-            return JSONResponse({"error": f"the commit could not be recorded: {err}"}, 500)
-        with self._changed:
-            self._committing = False
-            self._commit = commit
-            self._end("committed", "committed in the viewer")
+            failure = f"the commit could not be recorded: {err}"
+            return JSONResponse({"error": failure}, 500)
+        finally:
+            # Whatever happened, `_committing` must not stick: it blocks every later outcome.
+            with self._changed:
+                self._committing = False
+                if commit is not None:
+                    self._commit = commit
+                    self._end("committed", "committed in the viewer")
+                else:
+                    if failure is not None:
+                        self._last_error = failure
+                    if self._stop_reason is not None and self._state == "open":
+                        self._end("ended", self._stop_reason)
+                    self._changed.notify_all()
         return JSONResponse(commit.model_dump(mode="json"))
-
-    def _commit_failed(self) -> None:
-        with self._changed:
-            self._committing = False
-            if self._stop_reason is not None:
-                self._end("ended", self._stop_reason)
-            self._changed.notify_all()
 
 
 def _commit_body(body: object) -> tuple[Mapping[str, float], str | None]:
@@ -372,8 +452,9 @@ class TuningBusyError(ValueError):
 class TuningHost:
     """Holds the MCP server's tuning session, at most one at a time.
 
-    A session that is no longer open is kept, stopped, so the agent can read its outcome again,
-    until the next open replaces it.
+    A session that is no longer open is kept, so the agent can read its outcome again, and its
+    server keeps serving the "session ended" page until the next open replaces it, the MCP
+    server exits, or its ended idle timeout passes.
     """
 
     def __init__(self, config: Path | None = None, *, idle_seconds: float = 7200) -> None:
@@ -395,17 +476,20 @@ class TuningHost:
             self._refuse_if_open()
 
     def open(self, job_dir: Path, manifest_path: Path) -> SessionInfo:
-        """Start a session for the package, stopping a finished one first; TuningBusyError
-        while one is open."""
+        """Start a session for the package, then stop the finished one it replaces;
+        TuningBusyError while one is open."""
         ssh_host = load_tuning_ssh_host(self._config)
         with self._lock:
             self._refuse_if_open()
-            if self._session is not None:
-                self._session.stop("replaced by a new tuning session")
+            replaced = self._session
             self._session = TuningSession.start(
                 job_dir, manifest_path, ssh_host=ssh_host, idle_seconds=self._idle_seconds
             )
-            return self._session.info()
+            info = self._session.info()
+        # Outside the lock: stopping joins the old server's threads, which can take seconds.
+        if replaced is not None:
+            replaced.stop("replaced by a new tuning session")
+        return info
 
     def stop(self, reason: str, *, settle_seconds: float = 0.0) -> None:
         """Stop the session, if any. With `settle_seconds`, wait up to that long for a commit

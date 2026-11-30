@@ -7,6 +7,8 @@ from html.parser import HTMLParser
 from reconstruct_anything.tuning.session import _STATIC, STATIC_DIR
 
 THREE = "https://cdn.jsdelivr.net/npm/three@0.160.0/"
+THREE_MODULE_SHA384 = "sha384-61S/Nu32S3E5+n+KpCOTb2eRYps6fVKm+9Gz1QBvSePFthb46f063Aa/qe/lykFZ"
+ORBIT_CONTROLS_SHA384 = "sha384-qlO/ZugKPxAQUAvTlQoo0QECzxJIJySZmCF/DHdb2Xn/hHndFwX/vfUAC9Hbk6LP"
 
 
 class _Scripts(HTMLParser):
@@ -47,14 +49,16 @@ def test_viewer_page_references_only_served_files():
 
     assert page.sources == [] and page.links == []
     importmaps = [json.loads(body) for kind, body in page.inline if kind == "importmap"]
-    assert importmaps == [
-        {
-            "imports": {
-                "three": f"{THREE}build/three.module.js",
-                "three/addons/": f"{THREE}examples/jsm/",
-            }
-        }
-    ]
+    (importmap,) = importmaps
+    assert importmap["imports"] == {
+        "three": f"{THREE}build/three.module.js",
+        "three/addons/": f"{THREE}examples/jsm/",
+    }
+    # Every three.js file the page loads is pinned by hash (computed from the published files).
+    assert importmap["integrity"] == {
+        f"{THREE}build/three.module.js": THREE_MODULE_SHA384,
+        f"{THREE}examples/jsm/controls/OrbitControls.js": ORBIT_CONTROLS_SHA384,
+    }
     modules = [body for kind, body in page.inline if kind == "module"]
     assert len(modules) == 1
     assert re.findall(r"/static/[\w.]+", modules[0]) == ["/static/viewer.js"]

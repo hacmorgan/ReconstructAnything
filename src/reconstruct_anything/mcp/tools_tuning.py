@@ -1,8 +1,9 @@
 """Tuning tools: open a tuning session on an experiment, wait for the user's commit, cancel.
 
 The server holds at most one session (`Services.tuning`). Opening and cancelling write nothing
-to the job; the user's commit is the only ledger entry (`tuning.committed`). Once the agent
-sees a session's outcome, its web server stops.
+to the job; the user's commit is the only ledger entry (`tuning.committed`). A finished
+session's web server keeps serving the "session ended" page, so a stale URL says so; it stops
+when the next session opens, when the MCP server exits, or after its ended idle timeout.
 """
 
 from __future__ import annotations
@@ -55,7 +56,13 @@ def _commit_steps(job: Job, commit: Commit) -> dict[str, Any]:
     follow = follow_ups(commit)
     steps = []
     if follow.overrides:
-        configuration = get_experiment(job, commit.experiment).record.configuration
+        try:
+            configuration = get_experiment(job, commit.experiment).record.configuration
+        except KeyError:
+            raise ToolError(
+                f"tuning commit #{commit.seq} names experiment {commit.experiment}, but there is "
+                f"no experiment {commit.experiment} in job {job.id}"
+            ) from None
         steps.append(
             f"Propose a child of experiment {commit.experiment} on its stage and engine: "
             f'propose_experiment(stage="{configuration.stage}", '
@@ -70,11 +77,19 @@ def _commit_steps(job: Job, commit: Commit) -> dict[str, Any]:
             "cloud: collect evidence again (get_evidence) to see it."
         )
     if follow.cut:
-        steps.append(
-            f"Cut with it: cut_deliverables(..., tuning_commit={commit.seq}) applies "
-            + ", ".join(f"{k}={v:g}" for k, v in follow.cut.items())
-            + "."
-        )
+        values = ", ".join(f"{k}={v:g}" for k, v in follow.cut.items())
+        if follow.overrides:
+            # The viewer showed the cut on the mesh the new engine settings would leave.
+            steps.append(
+                f"Cut the child once it has run: cut_deliverables(experiments=[<the child>], "
+                f"..., tuning_commit={commit.seq}) applies {values}. The user chose the cut "
+                "together with the engine settings, so cutting experiment "
+                f"{commit.experiment} itself would not give what the viewer showed."
+            )
+        else:
+            steps.append(
+                f"Cut with it: cut_deliverables(..., tuning_commit={commit.seq}) applies {values}."
+            )
     if follow.notes:
         steps.append(
             "Tell the user what each note means before proposing: a translation is not the "
@@ -103,11 +118,19 @@ def _outcome(job: Job, info: SessionInfo) -> dict[str, Any]:
         "stopping_point": info.stopping_point,
     }
     if info.state == "open":
+        steps = ["Still tuning, or a commit is being recorded: call wait_for_tuning again."]
+        if info.last_error is not None:
+            steps.insert(
+                0,
+                f"The user tried to commit, and it failed: {info.last_error}. Tell the user; "
+                "they can commit again from the page.",
+            )
         return {
             **result,
             "url": info.url,
             "ssh_command": info.ssh_command,
-            "next": ["Still tuning, or a commit is being recorded: call wait_for_tuning again."],
+            "last_error": info.last_error,
+            "next": steps,
         }
     if info.commit is not None:
         return {**result, **_commit_steps(job, info.commit)}
@@ -129,10 +152,6 @@ def register(server: MCPServer, services: Services) -> None:
                 f"no tuning session for job {job_id}; the tuning session is for job {held}"
             )
         return session
-
-    def finish(session: TuningSession, info: SessionInfo) -> None:
-        if info.state != "open":
-            session.stop(f"the session is {info.state}")
 
     @server.tool(structured_output=False)
     @tool_errors
@@ -188,7 +207,6 @@ def register(server: MCPServer, services: Services) -> None:
             info = session.wait(min(WAIT_SLICE_SECONDS, remaining))
             if info.state != "open" or deadline <= time.monotonic():
                 break
-        finish(session, info)
         return _outcome(job, info)
 
     @server.tool(structured_output=False)
@@ -199,7 +217,6 @@ def register(server: MCPServer, services: Services) -> None:
         session = session_for(job_id)
         job = services.job(job_id, read_only=True)
         info = session.cancel(reason)
-        finish(session, info)
         result = _outcome(job, info)
         if info.state == "open":
             result["note"] = (

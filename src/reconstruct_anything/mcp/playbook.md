@@ -138,8 +138,12 @@ finished experiment's dense cloud or mesh in a browser and see what each value r
   translation is not the same setting as the viewer's, and an estimate may not give the same
   result. Engine overrides go to `propose_experiment` with `tuning_commit`, as a child of the
   tuned experiment. A cut setting goes to `cut_deliverables` with `tuning_commit`. A fused-cloud
-  setting already applies: collect evidence again to see it. A commit is not an approval to
-  spend; the run follows the normal rules.
+  setting already applies: collect evidence again to see it. A commit that mixes engine
+  settings with a cut or max-sim was previewed together: the child's fused cloud applies the
+  max-sim too, and the cut belongs on the child once it has run. A commit is not an approval
+  to spend; the run follows the normal rules.
+- **A failed commit.** If `wait_for_tuning` reports a last error, the user's commit was not
+  recorded: tell them, and they can commit again from the page.
 
 ## Stopping
 

@@ -10,8 +10,13 @@ const { KNOBS, viewArrays, keepMask, itemCount } = await import(
 const TOKEN = new URLSearchParams(location.search).get("token") ?? "";
 const REMOVED_COLOUR = 0xff1f8f;
 const DEBOUNCE_MS = 30;
+// Keeps the session's idle timer from running out while the user is still working.
+const PING_MS = 5 * 60 * 1000;
 const ENDED =
   "This tuning session has ended. Ask the agent to open a new one to tune again.";
+const UNREACHABLE =
+  "The tuning server cannot be reached: the session has ended, or the ssh tunnel is down. " +
+  "Check the tunnel and reload, or ask the agent to open a new session.";
 const COMMITS_AS = {
   "engine-override": "Commits as an engine setting for a child experiment.",
   "fused-cloud": "Commits as a setting of the tool's fused cloud. It does not reach Meshing.",
@@ -29,9 +34,11 @@ function el(tag, props = {}, ...children) {
 
 // --- talking to the session -----------------------------------------------------------------
 
+// The server says the session is no longer open.
 class SessionEnded extends Error {}
+// The server could not be reached, or its reply broke off: the session may still be open.
+class Unreachable extends Error {}
 
-// A network failure or 410 means the session is gone.
 async function request(path, options = {}) {
   let response;
   try {
@@ -40,20 +47,27 @@ async function request(path, options = {}) {
       cache: "no-store",
       headers: { ...options.headers, "X-Tuning-Token": TOKEN },
     });
-  } catch {
-    throw new SessionEnded();
+  } catch (err) {
+    console.error(`tuning viewer: ${path} could not be reached`, err);
+    throw new Unreachable(err.message, { cause: err });
   }
   if (response.status === 410) throw new SessionEnded();
   return response;
 }
 
-// A body that drops part way through means the session is gone, like a failed fetch.
 async function bodyText(response) {
   try {
     return await response.text();
-  } catch {
-    throw new SessionEnded();
+  } catch (err) {
+    console.error("tuning viewer: the reply broke off", err);
+    throw new Unreachable(err.message, { cause: err });
   }
+}
+
+// A 409 means "ended" only when it says the session is no longer open; the server's other
+// 409s ("being recorded") leave it open.
+function saysNotOpen(text) {
+  return /^this tuning session is (committed|cancelled|ended)\b/.test(text);
 }
 
 async function errorText(response) {
@@ -96,6 +110,9 @@ let scene;
 const values = {};
 const sliders = {};
 let redrawTimer = null;
+let pingTimer = null;
+// Whether the user has moved a control since the last ping.
+let touched = false;
 
 async function main() {
   try {
@@ -117,19 +134,34 @@ async function main() {
     let buffer;
     try {
       buffer = await readArrays(data);
-    } catch {
-      // The connection dropped part way through.
-      throw new SessionEnded();
+    } catch (err) {
+      console.error("tuning viewer: the model's download broke off", err);
+      throw new Unreachable(err.message, { cause: err });
     }
     arrays = viewArrays(manifest, buffer);
   } catch (err) {
     if (err instanceof SessionEnded) return showEnded();
+    if (err instanceof Unreachable) return finish(el("p", { textContent: UNREACHABLE }));
     throw err;
   }
   for (const info of manifest.knobs) values[info.knob] = info.stock;
   scene = buildScene();
   buildPanel();
   redraw();
+  pingTimer = setInterval(ping, PING_MS);
+}
+
+// Only while the tab is shown and the user has moved a control since the last ping, so an
+// abandoned page still lets the session time out.
+async function ping() {
+  if (document.visibilityState !== "visible" || !touched) return;
+  touched = false;
+  try {
+    await request("/ping", { method: "POST" });
+  } catch (err) {
+    if (err instanceof SessionEnded) showEnded();
+    // Unreachable: logged by request; the next commit or ping says more.
+  }
 }
 
 function summary() {
@@ -219,11 +251,13 @@ function knobCard(info) {
     // With no stock value, the end that keeps everything is off, not a threshold.
     const off = info.stock === null && raw === offEnd(info);
     setValue(info.knob, off ? null : snap(info, raw), { keepSlider: true });
+    touched = true;
     scheduleRedraw();
   });
   number.addEventListener("change", () => {
     const raw = number.value.trim();
     setValue(info.knob, raw === "" ? info.stock : snap(info, Number(raw)));
+    touched = true;
     scheduleRedraw();
   });
   const meta = el("div", { className: "knob-meta" });
@@ -525,6 +559,7 @@ function setBusy(busy) {
 
 function finish(...content) {
   clearTimeout(redrawTimer);
+  clearInterval(pingTimer);
   $("body").replaceChildren(el("div", { className: "outcome" }, ...content));
 }
 
@@ -534,14 +569,23 @@ function showEnded() {
 
 // Runs one commit or cancel with the controls disabled. Whatever goes wrong, the page ends
 // up showing the outcome, the ended state, or working controls with an error.
-async function whileBusy(waiting, action) {
+async function whileBusy(waiting, what, action) {
   setBusy(true);
   status(waiting);
   try {
     await action();
   } catch (err) {
     if (err instanceof SessionEnded) return showEnded();
+    console.error(`tuning viewer: the ${what} failed`, err);
     setBusy(false);
+    if (err instanceof Unreachable) {
+      status(
+        `Could not reach the server. The ${what} may have been recorded: reload the page to ` +
+          "check, or ask the agent.",
+        true,
+      );
+      return;
+    }
     status(
       `The server's reply could not be read (${err.message}). Reload the page to see ` +
         "whether the session is still open.",
@@ -553,7 +597,7 @@ async function whileBusy(waiting, action) {
 function sendCommit() {
   const chosen = Object.fromEntries(moved().map((info) => [info.knob, values[info.knob]]));
   const comment = $("comment").value.trim() || null;
-  return whileBusy("Recording the commit…", () => commitValues(chosen, comment));
+  return whileBusy("Recording the commit…", "commit", () => commitValues(chosen, comment));
 }
 
 async function commitValues(chosen, comment) {
@@ -579,11 +623,11 @@ async function commitValues(chosen, comment) {
     );
   }
   const text = await errorText(response);
-  if (response.status === 409 && !text.includes("being recorded")) {
+  if (response.status === 409 && saysNotOpen(text)) {
     return finish(el("p", { textContent: `${ENDED} (${text}.)` }));
   }
   setBusy(false);
-  if (response.status === 409) {
+  if (response.status === 409 && text.includes("being recorded")) {
     status("A commit is already being recorded. Wait a moment before trying again.", true);
   } else {
     status(`The commit was not recorded: ${text}`, true);
@@ -592,7 +636,7 @@ async function commitValues(chosen, comment) {
 
 function sendCancel() {
   if (!confirm("Cancel this tuning session? Nothing will be recorded.")) return;
-  return whileBusy("Cancelling…", cancelSession);
+  return whileBusy("Cancelling…", "cancel", cancelSession);
 }
 
 async function cancelSession() {
@@ -601,7 +645,7 @@ async function cancelSession() {
     return finish(el("p", { textContent: "Cancelled. Nothing was recorded; you can close this page." }));
   }
   const text = await errorText(response);
-  if (response.status === 409 && !text.includes("being recorded")) {
+  if (response.status === 409 && saysNotOpen(text)) {
     return finish(el("p", { textContent: `${ENDED} (${text}.)` }));
   }
   setBusy(false);

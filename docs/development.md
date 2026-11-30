@@ -144,10 +144,12 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
     laptop, open the URL there: the viewer loads. Move a knob, commit with a comment:
     `wait_for_tuning` returns `committed` with the values and `follow_ups`, the agent proposes
     the child experiment with `tuning_commit` and explains any translation or estimate, and the
-    ledger has one `tuning.committed` entry, actor `user`. Reload the page: the tunnel now gets
-    no answer, since the session stopped. Open again and ask the agent to cancel it: the result
-    is `cancelled` and no ledger entry is added. Open a third time and quit Claude Code: the
-    URL stops answering.
+    ledger has one `tuning.committed` entry, actor `user`. Reload the page: it shows "This
+    tuning session has ended", since the finished session keeps serving that page (for 10
+    minutes with no request, or until the next open or the server exits). Open again: the old
+    URL stops answering. Ask the agent to cancel the new session: the result is `cancelled`, no
+    ledger entry is added, and its page shows the ended message. Open a third time and quit
+    Claude Code: the URL stops answering.
 16. Tuning on a real job (run it on enzo with the user; it reads the euphonium job, so register
     the server for that job's jobs root instead of `/tmp/ra-live-check/jobs`). Job
     `20261112-025521-euphonium`:
@@ -163,8 +165,9 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
       `propose_experiment(stage=..., dense_engine="openmvs", parent=7, overrides=...,
       tuning_commit=<seq>)`, naming the experiment's own stage and engine. The agent must still
       ask before the run spends GPU time.
-    - If a build is refused with "rerun", the experiment's cache was pruned. That is the
-      expected message, not a fault.
+    - If the open is refused with "rerun", the experiment's cache was pruned before any
+      package of it was built. That is the expected message, not a fault. A package built
+      before the prune is reused, so the open then succeeds.
 17. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
     `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
 
