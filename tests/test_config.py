@@ -35,3 +35,20 @@ def test_a_bad_ssh_host_names_the_key(tmp_path: Path, value: str) -> None:
 
     with pytest.raises(ValueError, match=r"tuning.*ssh_host"):
         load_tuning_ssh_host(config)
+
+
+@pytest.mark.parametrize("value", ['"enzo lan"', '"-oProxyCommand=x"', '"enzo\\t"', '" enzo"'])
+def test_an_ssh_host_with_spaces_or_a_leading_dash_is_refused(tmp_path: Path, value: str) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(f"[tuning]\nssh_host = {value}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"\[tuning\] ssh_host"):
+        load_tuning_ssh_host(config)
+
+
+def test_a_tuning_setting_that_is_not_a_table_names_it(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text('tuning = "enzo"\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"\[tuning\]"):
+        load_tuning_ssh_host(config)

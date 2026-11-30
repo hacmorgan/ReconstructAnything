@@ -3,7 +3,8 @@
 - `[progress_pane] enabled` (default true) turns off the tmux pane the MCP server opens beside
   the agent to show a job's progress.
 - `[tuning] ssh_host` (default this machine's hostname) is the host the tuning session's
-  `ssh -L` command names, as the user's laptop reaches this machine.
+  `ssh -L` command names, as the user's laptop reaches this machine: one word, not starting
+  with `-`.
 """
 
 import socket
@@ -35,9 +36,22 @@ def load_pane_enabled(path: Path | None = None) -> bool:
 
 
 def load_tuning_ssh_host(path: Path | None = None) -> str:
-    host = _load(path).get("tuning", {}).get("ssh_host")
+    """The host the tuning session's `ssh -L` command names; this machine's hostname by
+    default. ValueError naming the setting when `[tuning]` is not a table, or the host is not
+    one word (no whitespace) or starts with `-`, which ssh would read as an option."""
+    tuning = _load(path).get("tuning", {})
+    if not isinstance(tuning, dict):
+        raise ValueError(f"[tuning] must be a table of settings, not {tuning!r}")
+    host = tuning.get("ssh_host")
     if host is None:
         return socket.gethostname()
-    if not isinstance(host, str) or not host.strip():
-        raise ValueError(f"[tuning] ssh_host must be a host name, not {host!r}")
+    if (
+        not isinstance(host, str)
+        or not host
+        or host.startswith("-")
+        or any(c.isspace() for c in host)
+    ):
+        raise ValueError(
+            f"[tuning] ssh_host must be a host name (no spaces, not starting with -), not {host!r}"
+        )
     return host

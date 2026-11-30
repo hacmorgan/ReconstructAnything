@@ -282,6 +282,35 @@ def test_a_prune_holds_the_tuning_lock_while_it_deletes(
     assert held == [True]
 
 
+def test_the_run_lock_is_released_when_taking_the_tuning_lock_fails(
+    job: Job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    taken: list[int] = []
+    real = prune_module.try_exclusive_lock
+
+    def take(path: Path) -> int | None:
+        if path == job.paths.tuning_lock_file:
+            raise PermissionError(f"cannot open {path}")
+        fd = real(path)
+        assert fd is not None
+        taken.append(fd)
+        return fd
+
+    monkeypatch.setattr(prune_module, "try_exclusive_lock", take)
+    with pytest.raises(PermissionError):
+        prune(job, reason="r")
+
+    (fd,) = taken
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    # Nothing still holds the run lock.
+    probe = os.open(job.paths.run_lock_file, os.O_RDWR)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(probe)
+
+
 def test_nothing_is_pruned_while_an_experiment_is_running(job: Job) -> None:
     child = propose(job, Stage.S2, {"Meshing.maxPoints": 200_000}, parent=1)
     queue(job, child)

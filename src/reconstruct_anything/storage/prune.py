@@ -35,6 +35,7 @@ the ledger entry.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import logging
 import os
@@ -45,7 +46,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt
 
-from ..experiments._procs import try_run_lock
+from ..experiments._procs import try_exclusive_lock
 from ..experiments.experiment import IN_FLIGHT, Experiment, ExperimentState, list_experiments
 from ..experiments.node_status import folder_bytes
 from ..job import Actor, Job
@@ -333,18 +334,20 @@ def _prune_locked(
     auto: bool,
 ) -> PruneResult:
     job.require_lock("pruning")
-    run_lock = try_run_lock(job.paths.run_lock_file)
-    if run_lock is None:
-        raise PruneRefusedError(
-            "an engine run holds the job's run lock; wait for it to end (or stop an "
-            "orphaned launch), then prune"
-        )
-    # Held exclusive to the end, so no tuning package starts reading folders this deletes.
-    tuning_lock = try_run_lock(job.paths.tuning_lock_file)
-    if tuning_lock is None:
-        os.close(run_lock)
-        raise PruneRefusedError(TUNING_BUILD_REFUSAL)
-    try:
+    # Each lock is released however the rest fails, taking the next lock included.
+    with contextlib.ExitStack() as held:
+        run_lock = try_exclusive_lock(job.paths.run_lock_file)
+        if run_lock is None:
+            raise PruneRefusedError(
+                "an engine run holds the job's run lock; wait for it to end (or stop an "
+                "orphaned launch), then prune"
+            )
+        held.callback(os.close, run_lock)
+        # Held exclusive to the end, so no tuning package starts reading folders this deletes.
+        tuning_lock = try_exclusive_lock(job.paths.tuning_lock_file)
+        if tuning_lock is None:
+            raise PruneRefusedError(TUNING_BUILD_REFUSAL)
+        held.callback(os.close, tuning_lock)
         plan = _plan(job, experiments, resolve_queued, probe_job_locks=False)
         if plan.refused:
             raise PruneRefusedError(plan.refused)
@@ -362,9 +365,6 @@ def _prune_locked(
             },
         )
         problems = remove_folders(job, [i.folder for i in plan.items])
-    finally:
-        os.close(tuning_lock)
-        os.close(run_lock)
     freed = sum(i.bytes for i in plan.items if not (job.paths.root / i.folder).exists())
     return PruneResult(plan=plan, freed_bytes=freed, problems=tuple(problems))
 

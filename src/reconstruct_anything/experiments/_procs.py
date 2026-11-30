@@ -146,8 +146,9 @@ def wait_gone(pid: int, start_ticks: int, timeout: float) -> bool:
 # --- the run lock ---------------------------------------------------------------------------
 
 
-def try_run_lock(path: Path) -> int | None:
-    """An fd holding the job's run lock, or None if a live run holds it."""
+def try_exclusive_lock(path: Path) -> int | None:
+    """An fd holding an exclusive lock on `path` (made if absent), or None if another holder
+    has it. The job's run lock and the prune's tuning lock are taken this way."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -155,6 +156,10 @@ def try_run_lock(path: Path) -> int | None:
         os.close(fd)
         return None
     return fd
+
+
+# The run lock's callers predate the neutral name.
+try_run_lock = try_exclusive_lock
 
 
 def run_is_live(path: Path) -> bool:
