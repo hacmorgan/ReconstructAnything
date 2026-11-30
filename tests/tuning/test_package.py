@@ -17,11 +17,16 @@ from tuning_job import (
     propose_stage,
     write_exr,
 )
+from tuning_manifest import make_manifest
 
 from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.job import Job
+from reconstruct_anything.storage.prune import prune
+from reconstruct_anything.tuning import package_clouds
+from reconstruct_anything.tuning.commit import record_commit
 from reconstruct_anything.tuning.depth_filter import filter_keeps
 from reconstruct_anything.tuning.package import (
+    PACKAGE_DIR,
     Manifest,
     PackageError,
     build_package,
@@ -133,7 +138,8 @@ def test_meshroom_cloud_manifest_describes_the_knobs(meshroom: Job, maps: Maps) 
     valid_sim = maps.valid("sim")
     assert (sim.minimum, sim.maximum) == pytest.approx((valid_sim.min(), valid_sim.max()))
     assert [a.name for a in manifest.arrays] == ["position", "color", "nmod", "sim"]
-    assert manifest.notes
+    (note,) = manifest.notes
+    assert "max-sim is exact about which depth samples enter" in note and "min_views" in note
 
 
 def test_histogram_counts_are_full_resolution(meshroom: Job, maps: Maps) -> None:
@@ -192,6 +198,27 @@ def test_package_is_reused(meshroom: Job) -> None:
     assert [p.stat().st_mtime_ns for p in paths] == stamps
     assert paths[0].parent == meshroom.paths.experiments_dir / "1" / "evaluation" / "tuning"
     assert paths[0].name == f"dense-cloud-{first.digest}.json"
+
+
+def test_package_is_reused_after_its_experiment_is_pruned(meshroom: Job) -> None:
+    first = build_package(meshroom, 1, "dense-cloud")
+
+    result = prune(meshroom, experiments=[1], reason="free the cache")
+
+    assert result.plan.items
+    assert not folders_of(meshroom, 1)["DepthMap_1"].exists()
+    assert build_package(meshroom, 1, "dense-cloud") == first
+
+
+def test_max_sim_stock_is_the_committed_value(meshroom: Job) -> None:
+    plain = build_package(meshroom, 1, "dense-cloud")
+    assert _knob(plain, "max-sim").stock is None
+
+    record_commit(meshroom, make_manifest(("max-sim",)), {"max-sim": 1.25}, None)
+    committed = build_package(meshroom, 1, "dense-cloud")
+
+    assert _knob(committed, "max-sim").stock == 1.25
+    assert committed.digest != plain.digest
 
 
 def test_build_refuses_pruned_sources(meshroom: Job) -> None:
@@ -327,3 +354,50 @@ def test_openmvs_build_refuses_an_empty_cloud(openmvs: Job) -> None:
 def test_read_manifest_round_trips(meshroom: Job) -> None:
     manifest = build_package(meshroom, 1, "dense-cloud")
     assert read_manifest(manifest_path(meshroom, manifest)) == manifest
+
+
+def test_openmvs_cloud_without_colours_says_it_is_shown_grey(openmvs: Job) -> None:
+    ply = folders_of(openmvs, 2)["DensifyPointCloud_1"] / "scene_dense.ply"
+    header = PLY_HEADER.replace(
+        "property uchar red\nproperty uchar green\nproperty uchar blue\n", ""
+    )
+    body = b"".join(
+        struct.pack("<fff", float(k), 2.0, 3.0)
+        + struct.pack(f"<B{v}I", v, *range(v))
+        + struct.pack("<Bf", 1, 0.5)
+        for k, v in enumerate(VIEW_COUNTS)
+    )
+    ply.write_bytes(header.format(n=len(VIEW_COUNTS)).encode() + body)
+
+    manifest = build_package(openmvs, 2, "dense-cloud")
+
+    assert load_arrays(openmvs, manifest)["color"].tolist() == [[128] * 3] * len(VIEW_COUNTS)
+    assert any("shown grey" in n for n in manifest.notes)
+
+
+def test_build_refuses_arrays_of_different_lengths(meshroom: Job, monkeypatch) -> None:
+    real = package_clouds.back_project
+
+    def short(depth, camera):
+        points, pixels = real(depth, camera)
+        return points[1:], pixels[1:]
+
+    monkeypatch.setattr(package_clouds, "back_project", short)
+
+    with pytest.raises(PackageError, match="positions.*similarit"):
+        build_package(meshroom, 1, "dense-cloud")
+
+
+def test_an_unopenable_tuning_lock_file_is_a_package_error(meshroom: Job) -> None:
+    meshroom.paths.tuning_lock_file.mkdir()
+    with pytest.raises(PackageError, match="tuning lock file") as raised:
+        build_package(meshroom, 1, "dense-cloud")
+    assert isinstance(raised.value.__cause__, OSError)
+
+
+def test_a_package_that_cannot_be_written_is_a_package_error(meshroom: Job) -> None:
+    (meshroom.paths.experiments_dir / "1" / PACKAGE_DIR).parent.mkdir(exist_ok=True)
+    (meshroom.paths.experiments_dir / "1" / PACKAGE_DIR).write_text("not a folder")
+    with pytest.raises(PackageError, match="cannot write the package") as raised:
+        build_package(meshroom, 1, "dense-cloud")
+    assert isinstance(raised.value.__cause__, OSError)

@@ -143,6 +143,13 @@ def follow_ups(commit: Commit) -> FollowUps:
             notes.append(f"{v.knob} is a translation: {v.translation}.")
         if v.kind == "estimate":
             notes.append(f"{v.knob} is an estimate: the engine may not give the same result.")
+    if overrides and fused_cloud:
+        notes.append(
+            "The viewer showed the engine settings and max-sim together. The max-sim filter "
+            "applies to the tuned experiment's fused cloud now, without the new settings; the "
+            "child proposed with this commit fuses with it too, so the child's fused cloud, once "
+            "it has run, is the one that shows the combined preview."
+        )
     return FollowUps(
         overrides=tuple(overrides), fused_cloud=fused_cloud, cut=cut, notes=tuple(notes)
     )
@@ -175,9 +182,31 @@ def commit_by_seq(job: Job, seq: int) -> Commit:
     )
 
 
-def committed_max_sim(job: Job, experiment: int) -> float | None:
-    for commit in reversed(commits(job, experiment)):
+def _latest_max_sim(found: tuple[Commit, ...]) -> float | None:
+    for commit in reversed(found):
         for v in commit.values:
             if v.knob == "max-sim":
                 return v.value
     return None
+
+
+def committed_max_sim(job: Job, experiment: int) -> float | None:
+    """The highest similarity cost the experiment's fused cloud applies: its own latest
+    max-sim commit, else the max-sim of the tuning commit its record names (a child proposed
+    from a commit that mixed engine overrides with max-sim), else None."""
+    own = _latest_max_sim(commits(job, experiment))
+    if own is not None:
+        return own
+    # Imported here: the experiments package imports this module.
+    from reconstruct_anything.experiments.experiment import get_experiment
+
+    try:
+        named = get_experiment(job, experiment).record.tuning_commit
+    except KeyError:
+        return None
+    if named is None:
+        return None
+    try:
+        return _latest_max_sim((commit_by_seq(job, named),))
+    except CommitError:
+        return None

@@ -157,22 +157,22 @@ def knob(id: str) -> Knob:
 
 
 def stock_value(
-    knob: Knob, configuration: PipelineConfiguration, catalogue: Catalogue
+    spec: Knob, configuration: PipelineConfiguration, catalogue: Catalogue
 ) -> float | None:
     """The engine's value for this knob in the experiment, or None when the engine has none.
 
-    `catalogue` is the Meshroom catalogue; OpenMVS options use the configuration's own
-    OpenMVS catalogue, or the default build when the experiment ran Meshroom.
+    `catalogue` is the Meshroom catalogue; an OpenMVS option (a knob OpenMVS has) uses the
+    configuration's own OpenMVS catalogue, or the default build when the experiment ran Meshroom.
     """
-    if knob.target != "engine-override" or knob.path is None:
+    if spec.target != "engine-override" or spec.path is None:
         return None
-    if knob.engines == ("openmvs",):
+    if "openmvs" in spec.engines:
         for setting in configuration.openmvs_settings:
-            if setting.path == knob.path:
+            if setting.path == spec.path:
                 return float(setting.value)
         openmvs = configuration.openmvs_catalogue or load_openmvs_catalogue()
-        return float(openmvs.option(knob.path).default)
+        return float(openmvs.option(spec.path).default)
     for setting in configuration.settings:
-        if setting.path == knob.path:
+        if setting.path == spec.path:
             return float(setting.value)
-    return float(catalogue.parameter(knob.path).default)
+    return float(catalogue.parameter(spec.path).default)

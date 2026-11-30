@@ -2,8 +2,10 @@ from pathlib import Path
 
 import pytest
 from pruning_job import make_job
+from tuning_job import propose_stage
 from tuning_manifest import make_manifest as _manifest
 
+from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.job import Job
 from reconstruct_anything.tuning.commit import (
     TUNING_COMMITTED,
@@ -111,6 +113,33 @@ def test_committed_max_sim_is_the_latest(job, dense):
     assert committed_max_sim(job, 2) is None
 
 
+def test_committed_max_sim_follows_the_commit_a_child_names(job):
+    parent = propose_stage(job, Stage.S2, "meshroom", {})
+    both = _manifest(("min-consistent-cams", "max-sim"), n=parent)
+    mixed = record_commit(job, both, {"min-consistent-cams": 3, "max-sim": 0.4}, None)
+    overrides = {o.path: o.value for o in follow_ups(mixed).overrides}
+    child = propose_stage(
+        job, Stage.S2, "meshroom", overrides, parent=parent, tuning_commit=mixed.seq
+    )
+    unrelated = propose_stage(job, Stage.S2, "meshroom", {}, parent=parent)
+
+    assert committed_max_sim(job, parent) == 0.4
+    assert committed_max_sim(job, child) == 0.4
+    assert committed_max_sim(job, unrelated) is None
+    # A max-sim commit of the child's own wins over the one its record names.
+    record_commit(job, _manifest(("max-sim",), n=child), {"max-sim": 0.2}, None)
+    assert committed_max_sim(job, child) == 0.2
+
+
+def test_committed_max_sim_ignores_a_named_commit_without_max_sim(job):
+    parent = propose_stage(job, Stage.S2, "meshroom", {})
+    cams = record_commit(
+        job, _manifest(("min-consistent-cams",), n=parent), {"min-consistent-cams": 3}, None
+    )
+    child = propose_stage(job, Stage.S2, "meshroom", {}, parent=parent, tuning_commit=cams.seq)
+    assert committed_max_sim(job, child) is None
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("knob_id", ["min-consistent-cams", "max-sim"])
 def test_non_finite_values_are_refused(job, dense, knob_id, value):
@@ -132,3 +161,13 @@ def test_commit_by_seq_finds_a_commit_and_names_the_latest_otherwise(job, dense)
     assert commit_by_seq(job, second.seq) == second
     with pytest.raises(CommitError, match=f"#{second.seq}, #{first.seq}"):
         commit_by_seq(job, 1)
+
+
+def test_a_mixed_dense_cloud_commit_notes_where_its_preview_lands(job, dense):
+    f = follow_ups(record_commit(job, dense, {"min-consistent-cams": 3, "max-sim": 0.4}, None))
+    (note,) = f.notes
+    assert "together" in note and "child" in note and "fused cloud" in note
+
+
+def test_a_max_sim_only_commit_has_no_mixed_note(job, dense):
+    assert follow_ups(record_commit(job, dense, {"max-sim": 0.4}, None)).notes == ()

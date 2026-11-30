@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -33,14 +34,15 @@ from ..deliverables import (
 )
 from ..evaluation.evidence import latest_evidence
 from ..evaluation.object_frame import OBJECT_FRAMES, ObjectFrame, accepted_object_frame
+from ..experiments import get_experiment
 from ..job import Job
 from ..report import ExperimentNote, ReportContent, check_content, write_report
 from ..storage.policy import format_bytes
 from ..storage.prune import EndedJob, end_job
 from ..storage.retention import StopReason
-from ..tuning.commit import commit_by_seq, committed_max_sim, follow_ups
+from ..tuning.commit import Commit, commit_by_seq, committed_max_sim, follow_ups
 from .services import Services, image_result, known, tool_errors
-from .tools_evaluation import Located, committed_fused_cloud, fusable, locate
+from .tools_evaluation import Located, fusable, fused_cloud_with, locate
 from .tools_experiments import ExperimentId
 from .tools_job import JobId, Reason
 from .tools_storage import plan_summary
@@ -92,10 +94,10 @@ def _frame(job: Job, version: int | None) -> ObjectFrame:
     return OBJECT_FRAMES.load(job, version)
 
 
-def _fused_cloud(job: Job, located: Located, *, make: bool) -> Path | None:
-    """The fused cloud the agent sees in evidence. With a committed highest similarity cost it
-    is the cloud fused with it, made here if need be, so a cut never uses an older cloud."""
-    if committed_max_sim(job, located.id) is None:
+def _fused_cloud(job: Job, located: Located, max_sim: float | None, *, make: bool) -> Path | None:
+    """The fused cloud the agent sees in evidence. With a highest similarity cost (`_max_sim`)
+    it is the cloud fused with it, made here if need be, so a cut never uses an older cloud."""
+    if max_sim is None:
         evidence = latest_evidence(job, located.id)
         fused = next(
             (a for a in (evidence.artefacts if evidence else ()) if a.role == "fused_dense_cloud"),
@@ -105,12 +107,40 @@ def _fused_cloud(job: Job, located: Located, *, make: bool) -> Path | None:
             return None if fused is None else fused.resolve(job)
     if not fusable(located):
         return None
-    return committed_fused_cloud(job, located).path
+    return fused_cloud_with(located, max_sim).path
 
 
-def _reference(job: Job, located: Located) -> Path:
+def _max_sim(job: Job, located: Located, commit: Commit | None) -> float | None:
+    """The highest similarity cost of the experiment's fused cloud in a cut: the commit the cut
+    follows, if it holds one, else the experiment's committed one."""
+    if commit is not None:
+        held = follow_ups(commit).fused_cloud.get("max_sim")
+        if held is not None:
+            return held
+    return committed_max_sim(job, located.id)
+
+
+def _check_follows(job: Job, commit: Commit, experiments: list[int]) -> None:
+    """ToolError unless an experiment cut is the commit's own or a child proposed from it."""
+    for experiment in experiments:
+        if experiment == commit.experiment:
+            return
+        try:
+            named = get_experiment(job, experiment).record.tuning_commit
+        except KeyError:
+            continue
+        if named == commit.seq:
+            return
+    raise ToolError(
+        f"tuning commit #{commit.seq} was made on experiment {commit.experiment}; none of the "
+        f"experiments cut ({sorted(experiments)}) is it or a child proposed with "
+        f"tuning_commit={commit.seq}. Cut one of those, or leave tuning_commit out"
+    )
+
+
+def _reference(job: Job, located: Located, max_sim: float | None) -> Path:
     if located.outputs.engine == "meshroom":
-        path = _fused_cloud(job, located, make=True)
+        path = _fused_cloud(job, located, max_sim, make=True)
         what = "fused cloud (a finished Meshroom dense run's depth maps)"
     else:
         path = located.outputs.dense_cloud_ply
@@ -124,12 +154,19 @@ def _reference(job: Job, located: Located) -> Path:
 
 
 def _sources(
-    job: Job, located: Located, roles: tuple[SourceRole, ...], *, measured: bool = False
+    job: Job,
+    located: Located,
+    roles: tuple[SourceRole, ...],
+    max_sim: float | None,
+    *,
+    measured: bool = False,
 ) -> list[Source]:
     """The experiment's outputs to cut; with `measured`, each mesh with its reference cloud."""
     outputs = located.outputs
     found: list[Source] = []
-    fused = _fused_cloud(job, located, make=False) if "fused_dense_cloud" in roles else None
+    fused = (
+        _fused_cloud(job, located, max_sim, make=False) if "fused_dense_cloud" in roles else None
+    )
     candidates: list[tuple[SourceRole, str, Path | None]] = [
         ("fused_dense_cloud", "meshroom", fused),
         ("dense_cloud", outputs.engine, outputs.dense_cloud_ply),
@@ -139,7 +176,7 @@ def _sources(
     for role, engine, path in candidates:
         if role in roles and path is not None:
             mesh = role in ("mesh", "textured_mesh")
-            reference = _reference(job, located) if measured and mesh else None
+            reference = _reference(job, located, max_sim) if measured and mesh else None
             found.append(Source(located.id, role, engine, path, reference=reference))
     return found
 
@@ -249,7 +286,9 @@ def register(server: MCPServer, services: Services) -> None:
             Field(
                 ge=1,
                 description="The tuning.committed ledger sequence number this cut follows; "
-                "recorded with the deliverables.",
+                "recorded with the deliverables. One experiment cut must be the commit's own or "
+                "a child proposed with it. Its max-sim, if any, sets the fused cloud cut and "
+                "measured against.",
             ),
         ] = None,
         show: Annotated[
@@ -264,25 +303,48 @@ def register(server: MCPServer, services: Services) -> None:
         each file's dimensions and top-above-floor height (model units) and its previews."""
         job = services.job(job_id, read_only=True)
         frame = _frame(job, frame_version)
+        chosen = list(dict.fromkeys(experiments))
+        notes: list[str] = []
+        commit = None
         if tuning_commit is not None:
-            committed = follow_ups(commit_by_seq(job, tuning_commit)).cut
+            commit = commit_by_seq(job, tuning_commit)
+            _check_follows(job, commit, chosen)
+            committed = follow_ups(commit).cut
             if max_cloud_distance is None:
                 max_cloud_distance = committed.get("max_cloud_distance")
+                if max_cloud_distance is None:
+                    notes.append(
+                        f"commit #{tuning_commit} sets no cut value; no face filter applied"
+                    )
         sources: list[Source] = []
-        for experiment in dict.fromkeys(experiments):
+        for experiment in chosen:
             located = locate(job, experiment)
             if located.sfm != frame.sfm:
                 raise ToolError(
                     f"experiment {experiment} is of another solve than object frame "
                     f"{frame.version} ({frame.derived_from}); cut it with a frame of its own solve"
                 )
-            found = _sources(job, located, roles, measured=max_cloud_distance is not None)
+            max_sim = _max_sim(job, located, commit)
+            found = _sources(job, located, roles, max_sim, measured=max_cloud_distance is not None)
             if not found:
                 raise ToolError(
                     f"experiment {experiment} has none of {', '.join(roles)} (a fused cloud "
                     "comes from get_evidence on a Meshroom dense run)"
                 )
+            meshroom = located.outputs.engine == "meshroom"
+            uses_fused = any(
+                s.role == "fused_dense_cloud" or (meshroom and s.reference is not None)
+                for s in found
+            )
+            if uses_fused and max_sim is not None:
+                notes.append(f"experiment {experiment}'s fused cloud applies max_sim {max_sim:g}")
             sources.extend(found)
+        if max_cloud_distance is not None and not any(
+            s.role in ("mesh", "textured_mesh") for s in sources
+        ):
+            notes.append(
+                f"max_cloud_distance {max_cloud_distance:g} filtered nothing: no mesh was cut"
+            )
         prepared = prepare_cut(
             job,
             frame,
@@ -292,6 +354,8 @@ def register(server: MCPServer, services: Services) -> None:
             policy=services.policy,
             tuning_commit=tuning_commit,
         )
+        if notes:
+            prepared = dataclasses.replace(prepared, notes=(*prepared.notes, *notes))
         recorded = record_cut(services.job(job_id), prepared, actor="agent", reason=reason)
         summary = deliverables_summary(job, recorded)
         if not show:

@@ -62,7 +62,6 @@ from ..job import (
     NotRecordedError,
 )
 from ..job.ledger import LedgerCorruptError
-from ..tuning.commit import commit_by_seq
 
 _MODEL_CONFIG = ConfigDict(
     frozen=True, extra="forbid", ser_json_timedelta="float", revalidate_instances="always"
@@ -663,6 +662,9 @@ def propose_experiment(
         if parent is not None:
             get_experiment(job, parent)
         if tuning_commit is not None:
+            # Imported here: the tuning package reads experiments.
+            from ..tuning.commit import commit_by_seq
+
             commit_by_seq(job, tuning_commit)
         configuration = configure()
         images = _image_identity(job, configuration)

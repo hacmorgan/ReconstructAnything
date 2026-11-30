@@ -49,3 +49,17 @@ def test_cloud_distance_is_zero_on_the_cloud_and_grows_off_it() -> None:
 
     assert d[0] == pytest.approx(0.0)
     assert d[1] == pytest.approx(0.5)
+
+
+def test_scores_refuse_what_they_cannot_measure() -> None:
+    vertices, faces = _triangles()
+    no_faces = np.zeros((0, 3), dtype=np.int64)
+    with pytest.raises(ValueError, match="no faces"):
+        edge_ratio(vertices, no_faces)
+    with pytest.raises(ValueError, match="no faces"):
+        cloud_distance(vertices, no_faces, vertices)
+    with pytest.raises(ValueError, match="no points"):
+        cloud_distance(vertices, faces, np.zeros((0, 3)))
+    point = np.zeros((3, 3))
+    with pytest.raises(ValueError, match="zero"):
+        edge_ratio(point, np.array([[0, 1, 2]]))

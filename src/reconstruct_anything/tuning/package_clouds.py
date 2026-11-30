@@ -138,6 +138,13 @@ def _meshroom_cloud(context: _Context) -> _Built:
     shown_sim = sim if chosen is None else sim[chosen]
     shown_nmod = nmod if chosen is None else nmod[chosen]
     position = np.concatenate(positions)
+    # A mismatch would pair points with other pixels' scores, so the preview would lie.
+    if not len(position) == len(shown_nmod) == len(shown_sim):
+        raise PackageError(
+            f"cannot build the dense-cloud package of experiment {context.experiment}: it has "
+            f"{len(position):,} positions but {len(shown_nmod):,} consistent-camera counts and "
+            f"{len(shown_sim):,} similarities"
+        )
     return _Built(
         kind="points",
         items_full=full,
@@ -151,7 +158,10 @@ def _meshroom_cloud(context: _Context) -> _Built:
         knobs=_meshroom_knobs(context, sim, nmod),
         notes=(
             "The points are depth-map pixels before DepthMapFilter. The preview is exact about "
-            "which of them the filter keeps, not about how Meshing then fuses them.",
+            "which of them the filter keeps, not about how Meshing then fuses them. max-sim is "
+            "exact about which depth samples enter the tool's fused cloud; the fusion then "
+            "keeps only voxels that min_views depth maps reach, so the fused cloud has fewer "
+            "points than the preview keeps.",
             *_thinning_note(len(position), full, "points"),
         ),
     )
@@ -209,8 +219,10 @@ def _openmvs_cloud(context: _Context) -> _Built:
     if full == 0:
         raise context.missing(f"{ply} holds no points")
     colours = cloud.colors
+    grey: tuple[str, ...] = ()
     if colours is None:
         colours = np.full((full, 3), 128, dtype=np.uint8)
+        grey = (f"{ply.name} has no colours, so its points are shown grey.",)
     chosen = _thin(full, context.budget, context.digest)
     pick = slice(None) if chosen is None else chosen
     (knob,) = context.knobs
@@ -231,7 +243,7 @@ def _openmvs_cloud(context: _Context) -> _Built:
                 [(t, int((views < t).sum())) for t in _integer_thresholds(knob)],
             ),
         ),
-        notes=_thinning_note(shown, full, "points"),
+        notes=(*grey, *_thinning_note(shown, full, "points")),
     )
 
 
@@ -240,6 +252,8 @@ CLOUD_BUILDERS: dict[tuple[DenseEngine, StoppingPoint], _Builder] = {
         nodes=(UNFILTERED_NODE, FILTER_NODE, IMAGES_NODE, SFM_JSON_NODE),
         budget="max_points",
         build=_meshroom_cloud,
+        # The committed max_sim is the max-sim knob's stock.
+        uses_max_sim=True,
     ),
     ("openmvs", "dense-cloud"): _Builder(
         nodes=(OPENMVS_CLOUD_NODE,), budget="max_points", build=_openmvs_cloud

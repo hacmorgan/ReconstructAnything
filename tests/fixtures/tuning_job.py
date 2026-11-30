@@ -33,8 +33,8 @@ def write_exr(path: Path, channels: dict[str, np.ndarray]) -> None:
         f.write(str(path))
 
 
-def sfm_json() -> dict:
-    """Two pinhole cameras looking down +z, 1 apart along x."""
+def sfm_json(views: tuple[str, ...] = VIEWS) -> dict:
+    """Pinhole cameras looking down +z, 1 apart along x (two by default)."""
     return {
         "views": [
             {
@@ -45,7 +45,7 @@ def sfm_json() -> dict:
                 "width": str(WIDTH),
                 "height": str(HEIGHT),
             }
-            for v in VIEWS
+            for v in views
         ],
         "intrinsics": [
             {
@@ -70,7 +70,7 @@ def sfm_json() -> dict:
                     }
                 },
             }
-            for k, v in enumerate(VIEWS)
+            for k, v in enumerate(views)
         ],
         "structure": [],
     }
@@ -119,7 +119,12 @@ class Maps:
 
 
 def propose_stage(
-    job: Job, stage: Stage, engine: str, overrides: dict[str, int], parent: int | None = None
+    job: Job,
+    stage: Stage,
+    engine: str,
+    overrides: dict[str, float],
+    parent: int | None = None,
+    tuning_commit: int | None = None,
 ) -> int:
     copies = load_working_copies(job).copies
     chosen = configure_pipeline(
@@ -134,6 +139,7 @@ def propose_stage(
         lambda: chosen,
         hypothesis=Hypothesis(change=f"{stage} on {engine}", expectation="works"),
         parent=parent,
+        tuning_commit=tuning_commit,
         reason="testing",
     ).id
 

@@ -156,6 +156,128 @@ def test_a_cut_refuses_a_sequence_number_that_is_not_a_commit(
     assert latest_deliverables(Job.open(jobs_root, job_id)) is None
 
 
+@pytest.fixture
+def fused_by_max_sim(monkeypatch, fake_scene) -> list[float | None]:
+    """Fusing with a max_sim leaves one point, so a mesh measured against it loses faces."""
+    asked: list[float | None] = []
+
+    def fuse(run_dir: Path, *, max_sim: float | None = None, **_) -> FusedOutput:
+        asked.append(max_sim)
+        path = run_dir / "evaluation" / f"fused_dense_cloud-{max_sim}.ply"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        points = fake_scene.points if max_sim is None else fake_scene.points[:1]
+        write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
+        return FusedOutput(path, len(points), 0.01, 3, reused=False)
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+    return asked
+
+
+def _commit(jobs_root: Path, job_id: str, knob: str, value: float, experiment: int) -> int:
+    stopping_point = "mesh" if knob == "cloud-distance" else "dense-cloud"
+    manifest = make_manifest((knob,), stopping_point=stopping_point, n=experiment)
+    return record_commit(Job.open(jobs_root, job_id), manifest, {knob: value}, None).seq
+
+
+def test_a_meshroom_mesh_is_cut_against_the_committed_max_sim_cloud(
+    client: McpClient, job_id: str, jobs_root: Path, fused_by_max_sim
+) -> None:
+    _, preview = _framed(client, job_id)
+    _commit(jobs_root, job_id, "max-sim", 0.3, preview)
+    cut = _commit(jobs_root, job_id, "cloud-distance", 0.05, preview)
+
+    done = client.ok(
+        "cut_deliverables",
+        job_id=job_id,
+        experiments=[preview],
+        tuning_commit=cut,
+        reason="r",
+        show=False,
+    )
+
+    recorded = latest_deliverables(Job.open(jobs_root, job_id))
+    assert recorded is not None
+    (mesh,) = [s for s in recorded.sources if s.artefact.role == "mesh"]
+    assert mesh.reference is not None and mesh.reference.path.endswith("cloud-0.3.ply")
+    dropped = [n for n in done["notes"] if "faces farther than 0.05" in n]
+    assert dropped and not dropped[0].startswith("mesh-meshroom-e1: 0 of")
+    assert any("max_sim 0.3" in n for n in done["notes"])
+
+
+def test_a_cut_takes_max_sim_from_the_commit_it_follows(
+    client: McpClient, job_id: str, jobs_root: Path, fused_by_max_sim
+) -> None:
+    _, preview = _framed(client, job_id)
+    named = _commit(jobs_root, job_id, "max-sim", 0.3, preview)
+    later = _commit(jobs_root, job_id, "max-sim", 0.6, preview)
+
+    client.ok(
+        "cut_deliverables",
+        job_id=job_id,
+        experiments=[preview],
+        roles=["fused_dense_cloud"],
+        tuning_commit=named,
+        reason="r",
+        show=False,
+    )
+
+    recorded = latest_deliverables(Job.open(jobs_root, job_id))
+    assert recorded is not None and later > named
+    (cloud,) = recorded.sources
+    assert cloud.artefact.path.endswith("cloud-0.3.ply")
+
+
+def test_a_cut_refuses_a_commit_of_another_experiment(
+    client: McpClient, job_id: str, jobs_root: Path, fused
+) -> None:
+    sparse, preview = _framed(client, job_id)
+    other = _commit(jobs_root, job_id, "cloud-distance", 0.05, sparse)
+
+    text = client.error(
+        "cut_deliverables", job_id=job_id, experiments=[preview], tuning_commit=other, reason="r"
+    )
+
+    assert f"#{other}" in text and f"experiment {sparse}" in text and f"[{preview}]" in text
+    assert latest_deliverables(Job.open(jobs_root, job_id)) is None
+
+
+def test_a_commit_without_a_cut_value_says_no_filter_was_applied(
+    client: McpClient, job_id: str, jobs_root: Path, fused
+) -> None:
+    _, preview = _framed(client, job_id)
+    seq = _commit(jobs_root, job_id, "max-sim", 0.3, preview)
+
+    done = client.ok(
+        "cut_deliverables",
+        job_id=job_id,
+        experiments=[preview],
+        tuning_commit=seq,
+        reason="r",
+        show=False,
+    )
+
+    assert done["tuning_commit"] == seq and done["max_cloud_distance"] is None
+    assert f"commit #{seq} sets no cut value; no face filter applied" in done["notes"]
+
+
+def test_a_distance_with_no_mesh_cut_says_it_filtered_nothing(
+    client: McpClient, job_id: str, fused
+) -> None:
+    _, preview = _framed(client, job_id)
+
+    done = client.ok(
+        "cut_deliverables",
+        job_id=job_id,
+        experiments=[preview],
+        roles=["fused_dense_cloud"],
+        max_cloud_distance=0.05,
+        reason="r",
+        show=False,
+    )
+
+    assert any("max_cloud_distance 0.05 filtered nothing" in n for n in done["notes"])
+
+
 def test_a_draft_report_is_written_and_readable_as_a_resource(
     client: McpClient, job_id: str, jobs_root: Path
 ) -> None:

@@ -734,7 +734,10 @@ def _load(job: Job, source: Source, max_cloud_distance: float | None = None) -> 
     if max_cloud_distance is None:
         return _Loaded(ref, source.path, mesh.vertices, mesh=mesh)
     reference, cloud = _reference(job, source)
-    near = cloud_distance(mesh.vertices, mesh.faces, cloud) <= max_cloud_distance
+    if len(mesh.faces) == 0:
+        near = np.zeros(0, dtype=bool)
+    else:
+        near = cloud_distance(mesh.vertices, mesh.faces, cloud) <= max_cloud_distance
     ref = ref.model_copy(update={"reference": reference})
     return _Loaded(ref, source.path, mesh.vertices, mesh=mesh, near=near)
 

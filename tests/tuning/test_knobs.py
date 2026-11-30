@@ -106,6 +106,14 @@ def test_stock_value_reads_the_openmvs_setting(tmp_path: Path) -> None:
     assert stock_value(knob("min-views"), config, load_catalogue()) == 5
 
 
+def test_an_openmvs_knob_reads_the_openmvs_setting_whatever_its_engine_order(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path, "openmvs", **{"DensifyPointCloud.number-views-fuse": 5})
+    widened = knob("min-views").model_copy(update={"engines": ("meshroom", "openmvs")})
+    assert stock_value(widened, config, load_catalogue()) == 5
+
+
 def test_stock_value_falls_back_to_catalogue_default(tmp_path: Path) -> None:
     config = _config(tmp_path)
     catalogue = load_catalogue()

@@ -44,7 +44,14 @@ from pathlib import Path
 import numpy as np
 
 from .._files import write_atomic
-from ..alicevision import PointCloud, SfmData, SfmIntrinsic, SfmPose, read_sfm_json
+from ..alicevision import (
+    PointCloud,
+    SfmData,
+    SfmIntrinsic,
+    SfmPose,
+    read_ply_points,
+    read_sfm_json,
+)
 from ..engine.openmvs.export import ExportError, linear_to_srgb8, read_exr_channels
 from ..engine.stages import NODES
 from ..experiments.node_status import SUCCESS, node_status
@@ -220,7 +227,9 @@ def _within_sim(depth: np.ndarray, sim_path: Path, max_sim: float) -> np.ndarray
             f"{sim_path} is {sim.shape[1]}x{sim.shape[0]} but its filtered depth map is "
             f"{depth.shape[1]}x{depth.shape[0]}"
         )
-    return np.where(sim <= max_sim, depth, 0.0)
+    # In float64, as the viewer and the package histograms compare: numpy would otherwise cast
+    # max_sim to float32 and keep a cost a hair above it.
+    return np.where(sim.astype(np.float64) <= max_sim, depth, 0.0)
 
 
 def fuse_depth_maps(
@@ -366,18 +375,10 @@ def fuse_run(
         sfm = read_sfm_json(folders[SFM_NODE] / "sfm.json")
     except OutputFormatError as err:
         raise FusionError(str(err)) from None
-    present = tuple(v.view_id for v in _depth_views(sfm, folders[DEPTH_NODE]))
     path = fused_cloud_path(run_dir, folders, voxel, min_views, max_sim=max_sim)
-    meta = path.with_suffix(".json")
-    if path.is_file() and meta.is_file():
-        try:
-            known = json.loads(meta.read_text())
-            if tuple(known["view_ids"]) == present:
-                return FusedOutput(
-                    path, int(known["points"]), float(known["voxel"]), min_views, reused=True
-                )
-        except (OSError, ValueError, KeyError, TypeError):
-            pass  # remade below
+    reused = _reusable(path, sfm, folders, min_views)
+    if reused is not None:
+        return reused
     fused = fuse_depth_maps(
         sfm,
         folders[DEPTH_NODE],
@@ -399,8 +400,52 @@ def fuse_run(
     }
     if max_sim is not None:
         record["max_sim"] = max_sim
-    write_atomic(meta, json.dumps(record).encode())
+    write_atomic(path.with_suffix(".json"), json.dumps(record).encode())
     return FusedOutput(path, len(fused.points), fused.voxel, min_views, reused=False)
+
+
+def _reusable(
+    path: Path, sfm: SfmData, folders: dict[str, Path], min_views: int
+) -> FusedOutput | None:
+    """The cloud at `path` if it was fused from the views that now have depth maps."""
+    meta = path.with_suffix(".json")
+    if not (path.is_file() and meta.is_file()):
+        return None
+    present = tuple(v.view_id for v in _depth_views(sfm, folders[DEPTH_NODE]))
+    try:
+        known = json.loads(meta.read_text())
+        if tuple(known["view_ids"]) == present:
+            return FusedOutput(
+                path, int(known["points"]), float(known["voxel"]), min_views, reused=True
+            )
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def fused_points(
+    run_dir: Path, folders: dict[str, Path], *, max_sim: float | None = None
+) -> tuple[np.ndarray, str]:
+    """The points of the run's fused cloud at the default voxel and support, and where they
+    came from. Reads the cloud `fuse_run` made, if it is there and current; otherwise fuses
+    in memory with the same parameters and writes nothing. The caller checks the folders are
+    SUCCESS. FusionError or OutputFormatError if it cannot be had."""
+    try:
+        sfm = read_sfm_json(folders[SFM_NODE] / "sfm.json")
+    except OutputFormatError as err:
+        raise FusionError(str(err)) from None
+    path = fused_cloud_path(run_dir, folders, None, DEFAULT_MIN_VIEWS, max_sim=max_sim)
+    if _reusable(path, sfm, folders, DEFAULT_MIN_VIEWS) is not None:
+        return read_ply_points(path).points, f"its fused cloud {path}"
+    fused = fuse_depth_maps(
+        sfm,
+        folders[DEPTH_NODE],
+        folders[IMAGES_NODE],
+        max_sim=max_sim,
+        sim_folder=folders.get(SIM_NODE),
+    )
+    # float32, as the cloud file holds them, so both routes give the same distances.
+    return fused.points.astype(np.float32), "its fused cloud (fused in memory)"
 
 
 def fused_artefact(job: Job, output: FusedOutput) -> Artefact:

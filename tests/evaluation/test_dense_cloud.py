@@ -14,6 +14,7 @@ from reconstruct_anything.evaluation.dense_cloud import (
     DepthCamera,
     FusedOutput,
     FusionError,
+    _within_sim,
     back_project,
     fuse_depth_maps,
     fuse_run,
@@ -305,6 +306,22 @@ def test_max_sim_without_the_similarity_maps_is_an_error(solve: Solve, tmp_path:
         fuse_depth_maps(
             sfm, tmp_path / "depth", tmp_path / "depth", max_sim=0.2, sim_folder=tmp_path / "sims"
         )
+
+
+def test_max_sim_compares_in_double_precision(tmp_path: Path) -> None:
+    # float32(0.1) is just above 0.1: compared in float32 the two would tie and the pixel stay.
+    depth = np.full((2, 3), 2.0, dtype=np.float32)
+    sim = np.full((2, 3), 0.1, dtype=np.float32)
+    sim[0, 0] = 0.05
+    path = tmp_path / "1_simMap.exr"
+    header = {"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage}
+    with OpenEXR.File(header, {"Y": sim}) as f:
+        f.write(str(path))
+
+    kept = _within_sim(depth, path, 0.1)
+
+    assert np.count_nonzero(kept) == 1 and kept[0, 0] == 2.0
+    assert np.count_nonzero(_within_sim(depth, path, float(np.float32(0.1)))) == 6
 
 
 def test_the_fused_cloud_is_an_evidence_artefact(tmp_path: Path) -> None:

@@ -340,6 +340,15 @@ def load_points(
     )
 
 
+IGNORES_COMMIT = "the fused cloud in this bundle ignores the commit"
+
+
+def _fusion_failure(job: Job, located: Located, err: FusionError) -> str:
+    if committed_max_sim(job, located.id) is None:
+        return str(err)
+    return f"the committed max_sim cloud could not be made: {err}"
+
+
 def fusable(located: Located) -> bool:
     """A Meshroom dense run that did not fail: its filtered depth maps can be fused."""
     return (
@@ -349,10 +358,15 @@ def fusable(located: Located) -> bool:
     )
 
 
+def fused_cloud_with(located: Located, max_sim: float | None) -> FusedOutput:
+    """The run's fused cloud with this highest similarity cost, made once (`fuse_run`);
+    FusionError if it cannot be made."""
+    return fuse_run(located.run_dir, max_sim=max_sim)
+
+
 def committed_fused_cloud(job: Job, located: Located) -> FusedOutput:
-    """The run's fused cloud with the experiment's committed highest similarity cost, made
-    once (`fuse_run`); FusionError if it cannot be made."""
-    return fuse_run(located.run_dir, max_sim=committed_max_sim(job, located.id))
+    """The run's fused cloud with the experiment's committed highest similarity cost."""
+    return fused_cloud_with(located, committed_max_sim(job, located.id))
 
 
 def load_mesh(located: Located) -> tuple[Mesh, str]:
@@ -441,7 +455,7 @@ def register(server: MCPServer, services: Services) -> None:
             try:
                 artefacts.append(fused_artefact(job, committed_fused_cloud(job, located)))
             except FusionError as err:
-                notes.append(f"no fused dense cloud: {err}")
+                notes.append(f"no fused dense cloud: {_fusion_failure(job, located, err)}")
         evidence = collect_evidence(
             job,
             located.id,
@@ -479,7 +493,10 @@ def register(server: MCPServer, services: Services) -> None:
         try:
             made = fuse_run(located.run_dir, max_sim=max_sim)
         except FusionError as err:
-            return latest, [f"no fused dense cloud: {err}"]
+            if fused is not None:
+                # The bundle's cloud predates the commit: never let it pass as current.
+                return latest, [f"{_fusion_failure(job, located, err)}; {IGNORES_COMMIT}"]
+            return latest, [f"no fused dense cloud: {_fusion_failure(job, located, err)}"]
         if fused is not None and fused.resolve(job).resolve() == made.path.resolve():
             return latest, []
         evidence, notes = collect(job, located, reason, fuse=True)
@@ -718,7 +735,7 @@ def register(server: MCPServer, services: Services) -> None:
         the agent's judgement of its hypothesis. An S3 run needs an evaluated S2 preview."""
         job = services.job(job_id)
         located = locate(job, experiment)
-        evidence, _ = current_evidence(job, located, reason)
+        evidence, notes = current_evidence(job, located, reason)
         metrics = evidence.metrics
         evaluation = (
             Evaluation(hypothesis_held=hypothesis_held)
@@ -732,6 +749,7 @@ def register(server: MCPServer, services: Services) -> None:
             "hypothesis_held": hypothesis_held,
             "evidence": evidence.version,
             "metrics": dict(evaluation.metrics),
+            "notes": notes,
         }
 
     @server.tool(structured_output=False)

@@ -3,14 +3,16 @@
 **Meshroom mesh.** The Meshing node's own mesh (`Meshing_1/mesh.obj`), before MeshFiltering,
 flipped from Meshroom's OBJ frame to the SfM frame. Each face has its `edge_ratio` (what
 MeshFiltering's large-triangle factor cuts) and its `cloud_distance` to the tool's fused cloud
-(`evaluation.dense_cloud.fuse_run`, made if absent).
+with the experiment's committed max_sim, the cloud a cut measures against. The cloud file is
+read when `fuse_run` has made it; otherwise the cloud is fused in memory and nothing is written.
 
 **OpenMVS mesh.** RefineMesh's `refined.obj` (already in the SfM frame), with each face's
 `cloud_distance` to DensifyPointCloud's `scene_dense.ply`.
 
 **Simplification.** Scores and histograms are computed on the full mesh. Above the face budget
-the mesh is decimated with `fast_simplification`, and each kept face takes the mean score of the
-original faces whose centroids are nearest its own.
+the mesh is decimated with `fast_simplification`, and each kept face takes the highest score of
+the original faces whose centroids are nearest its own. Where decimation stops short of the
+budget, faces are dropped at random to reach it, and a note says how many.
 """
 
 from __future__ import annotations
@@ -24,7 +26,8 @@ from scipy.spatial import cKDTree
 from ..alicevision import Mesh, MeshFrame, OutputFormatError, read_obj, read_ply_points
 from ..engine.stages import DenseEngine
 from ..evaluation.dense_cloud import DEPTH_NODE as FUSED_DEPTH_NODE
-from ..evaluation.dense_cloud import IMAGES_NODE, FusionError, fuse_run
+from ..evaluation.dense_cloud import IMAGES_NODE, FusionError, fused_points
+from ..evaluation.dense_cloud import SIM_NODE as FUSED_SIM_NODE
 from ..evaluation.outputs import (
     MESHING_NODE,
     OPENMVS_CLOUD_NODE,
@@ -38,9 +41,18 @@ from .scores import cloud_distance, edge_ratio
 
 THRESHOLDS = 200
 GREY = 128
-# Original faces averaged into each simplified face's scores.
+# Original faces whose highest score each simplified face takes.
 NEIGHBOURS = 4
 SIMPLIFIED_NOTE = "the mesh shown is simplified; face counts come from the full mesh"
+NEIGHBOUR_MAX_NOTE = (
+    "Each face of the simplified mesh takes the highest score of the nearest full-mesh faces, "
+    "so the preview may show slightly more removed than the full mesh would lose; the counts "
+    "are exact."
+)
+MESHING_NOTE = (
+    "The faces shown are Meshing's mesh, before MeshFiltering. A cut applies cloud distance to "
+    "the run's filtered or textured mesh, so it may remove a little differently."
+)
 
 
 def _read_mesh(context: _Context, path: Path, frame: MeshFrame) -> Mesh:
@@ -59,8 +71,8 @@ def _meshroom_mesh(context: _Context) -> _Built:
         raise context.missing(f"{path} is missing")
     mesh = _read_mesh(context, path, "meshroom_obj")
     try:
-        fused = fuse_run(context.run_dir)
-        cloud = read_ply_points(fused.path).points
+        # The cloud the cut measures against: fused with the committed max_sim, if any.
+        cloud, where = fused_points(context.run_dir, context.folders, max_sim=context.max_sim)
     except (FusionError, OutputFormatError) as err:
         raise PackageError(
             f"cannot build the mesh package of experiment {context.experiment}: its fused cloud, "
@@ -68,10 +80,16 @@ def _meshroom_mesh(context: _Context) -> _Built:
         ) from None
     if len(cloud) == 0:
         raise PackageError(
-            f"cannot build the mesh package of experiment {context.experiment}: its fused cloud "
-            f"{fused.path} has no points to measure cloud distance from"
+            f"cannot build the mesh package of experiment {context.experiment}: {where} has no "
+            "points to measure cloud distance from"
         )
-    return _mesh_package(context, mesh, cloud, with_edge_ratio=True)
+    notes = [MESHING_NOTE]
+    if context.max_sim is not None:
+        notes.append(
+            f"Cloud distance is measured to the fused cloud with the committed max_sim "
+            f"{context.max_sim:g}, the cloud the cut uses."
+        )
+    return _mesh_package(context, mesh, cloud, with_edge_ratio=True, notes=tuple(notes))
 
 
 def _openmvs_mesh(context: _Context) -> _Built:
@@ -91,23 +109,39 @@ def _openmvs_mesh(context: _Context) -> _Built:
 
 
 def _mesh_package(
-    context: _Context, mesh: Mesh, cloud: np.ndarray, *, with_edge_ratio: bool
+    context: _Context,
+    mesh: Mesh,
+    cloud: np.ndarray,
+    *,
+    with_edge_ratio: bool,
+    notes: tuple[str, ...] = (),
 ) -> _Built:
     vertices, faces = mesh.vertices, mesh.faces
     full = len(faces)
     # float32 from the start, so the histograms count the values the browser thresholds.
     scores: dict[str, np.ndarray] = {}
-    if with_edge_ratio:
-        scores["edge_ratio"] = edge_ratio(vertices, faces).astype(np.float32)
-    distance = cloud_distance(vertices, faces, cloud.astype(np.float64))
+    try:
+        if with_edge_ratio:
+            scores["edge_ratio"] = edge_ratio(vertices, faces).astype(np.float32)
+        distance = cloud_distance(vertices, faces, cloud.astype(np.float64))
+    except ValueError as err:
+        raise PackageError(
+            f"cannot build the mesh package of experiment {context.experiment}: {err}"
+        ) from None
     scores["cloud_distance"] = distance.astype(np.float32)
     knobs = tuple(_mesh_knob(context, knob, scores[knob.score]) for knob in context.knobs)
 
-    notes: tuple[str, ...] = ()
     if full > context.budget:
-        shown_vertices, shown_faces = _simplify(context, vertices, faces)
+        shown_vertices, shown_faces, dropped = _simplify(context, vertices, faces)
         scores = _carry_scores(vertices, faces, shown_vertices, shown_faces, scores)
-        notes = (SIMPLIFIED_NOTE,)
+        notes = (*notes, SIMPLIFIED_NOTE, NEIGHBOUR_MAX_NOTE)
+        if dropped:
+            notes = (
+                *notes,
+                f"Decimation stopped short of the {context.budget:,}-face budget, so "
+                f"{dropped:,} of its faces were dropped at random; the mesh shown has holes "
+                "there.",
+            )
     else:
         shown_vertices, shown_faces = vertices, faces
     return _Built(
@@ -142,6 +176,10 @@ def _mesh_knob(context: _Context, knob: Knob, values: np.ndarray) -> KnobInfo:
         removed = full - np.searchsorted(ordered, thresholds, side="left")
         removed[thresholds <= 0] = 0
         return _info(context, knob, list(zip(thresholds, removed, strict=True)))
+    if knob.keep != "at-most":
+        raise ValueError(
+            f"mesh knob {knob.id} keeps {knob.keep}; mesh packages handle below and at-most"
+        )
     maximum = top if top > 0 else knob.maximum
     thresholds = np.unique(np.linspace(0.0, maximum, THRESHOLDS))
     removed = full - np.searchsorted(ordered, thresholds, side="right")
@@ -152,8 +190,9 @@ def _mesh_knob(context: _Context, knob: Knob, values: np.ndarray) -> KnobInfo:
 
 def _simplify(
     context: _Context, vertices: np.ndarray, faces: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """The mesh decimated to at most the face budget."""
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """The mesh decimated to at most the face budget, and how many of the decimated faces
+    were then dropped at random to reach it."""
     reduction = 1.0 - context.budget / len(faces)
     points, triangles = fast_simplification.simplify(
         points=vertices.astype(np.float32),
@@ -162,9 +201,11 @@ def _simplify(
     )
     # Decimation stops short of the target on a mesh it cannot collapse further.
     chosen = _thin(len(triangles), context.budget, context.digest)
+    dropped = 0
     if chosen is not None:
+        dropped = len(triangles) - len(chosen)
         triangles = triangles[chosen]
-    return np.asarray(points, dtype=np.float64), np.asarray(triangles, dtype=np.int64)
+    return np.asarray(points, dtype=np.float64), np.asarray(triangles, dtype=np.int64), dropped
 
 
 def _carry_scores(
@@ -179,7 +220,8 @@ def _carry_scores(
     k = min(NEIGHBOURS, len(original))
     _, nearest = cKDTree(original).query(kept, k=k, workers=-1)
     nearest = nearest.reshape(len(kept), k)
-    return {name: values[nearest].mean(axis=1) for name, values in scores.items()}
+    # The highest, not the mean: a junk face must still look like junk once simplified.
+    return {name: values[nearest].max(axis=1) for name, values in scores.items()}
 
 
 MESH_BUILDERS: dict[tuple[DenseEngine, StoppingPoint], _Builder] = {
@@ -188,6 +230,8 @@ MESH_BUILDERS: dict[tuple[DenseEngine, StoppingPoint], _Builder] = {
         nodes=(MESHING_NODE, FUSED_DEPTH_NODE, IMAGES_NODE, SFM_JSON_NODE),
         budget="max_faces",
         build=_meshroom_mesh,
+        uses_max_sim=True,
+        max_sim_nodes=(FUSED_SIM_NODE,),
     ),
     ("openmvs", "mesh"): _Builder(
         nodes=(OPENMVS_MESH_NODE, OPENMVS_CLOUD_NODE),

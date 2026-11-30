@@ -641,3 +641,61 @@ def test_evidence_fuses_with_the_committed_max_sim(
     assert fused.path.endswith("fused_dense_cloud-0.3.ply")
     again = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
     assert again["evidence"] == evidence.version
+
+
+def test_a_committed_max_sim_cloud_that_cannot_be_made_is_named_in_the_notes(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch, fake_scene
+) -> None:
+    def fuse(run_dir: Path, *, max_sim: float | None = None, **_) -> FusedOutput:
+        if max_sim is not None:
+            raise FusionError("DepthMap_1 is ERROR (test)")
+        path = run_dir / "evaluation" / "fused_dense_cloud-plain.ply"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        points = fake_scene.points[:200]
+        write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
+        return FusedOutput(path, len(points), 0.01, 3, reused=False)
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    record_commit(
+        _job(jobs_root, job_id), make_manifest(("max-sim",), n=preview), {"max-sim": 0.3}, None
+    )
+    stale = (
+        "the committed max_sim cloud could not be made: DepthMap_1 is ERROR (test); the fused "
+        "cloud in this bundle ignores the commit"
+    )
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    assert stale in evidence["notes"]
+
+    evaluated = client.ok(
+        "record_evaluation",
+        job_id=job_id,
+        experiment=preview,
+        hypothesis_held="yes",
+        reason="the mesh is whole",
+    )
+    assert stale in evaluated["notes"]
+
+
+def test_a_fresh_bundle_without_the_committed_cloud_says_why(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    def fuse(run_dir: Path, *, max_sim: float | None = None, **_) -> FusedOutput:
+        raise FusionError("DepthMap_1 is ERROR (test)")
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    record_commit(
+        _job(jobs_root, job_id), make_manifest(("max-sim",), n=preview), {"max-sim": 0.3}, None
+    )
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    assert (
+        "no fused dense cloud: the committed max_sim cloud could not be made: DepthMap_1 is "
+        "ERROR (test)" in evidence["notes"]
+    )

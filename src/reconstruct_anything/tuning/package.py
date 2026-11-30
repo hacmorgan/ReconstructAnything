@@ -4,8 +4,10 @@ threshold, written once for the browser viewer.
 **Format.** Two files under `<run_dir>/evaluation/tuning/`, named `<stopping-point>-<digest>`:
 a JSON manifest (`Manifest`) and a `.bin` of little-endian arrays, each starting on an 8-byte
 boundary so the browser can view it as a typed array in place. The digest is the first 16 hex
-of the sha256 of the identity (scheme, stopping point, engine, source node folders, budgets), so
-a package is reused while its sources are.
+of the sha256 of the identity (scheme, stopping point, engine, source node folders, budgets
+and, for a Meshroom package, the experiment's committed max_sim), so a package is reused while
+its sources and that setting are. A Meshroom dense-cloud package shows the committed max_sim
+as max-sim's stock; a Meshroom mesh package measures cloud distance to the fused cloud with it.
 
 **Thinning.** Above the budget, a uniform random subset of the items is kept, seeded by the
 digest, so a rebuild keeps the same items. Each knob's histogram counts every item before
@@ -14,7 +16,8 @@ thinning, so its removed counts are the full-resolution ones.
 **Sources.** A package is read from the experiment's own node folders (its run plan), which
 must all be SUCCESS and complete: a pruned or unfinished folder holds a partial set of maps, and
 a package of those must never be built. Building writes only the package files and the tuning
-lock file, and holds that lock shared while it reads the cache, so pruning waits.
+lock file, and holds that lock shared while it reads the cache, so pruning waits. It never
+writes a fused cloud: a Meshroom mesh package reads the one `fuse_run` made, or fuses in memory.
 
 **Builders.** `package_clouds` builds the dense-cloud packages and `package_meshes` the mesh
 packages; this module dispatches to them.
@@ -42,6 +45,7 @@ from ..evaluation.outputs import run_folders
 from ..experiments.experiment import Experiment, ExperimentState, get_experiment
 from ..experiments.node_status import SUCCESS, node_status
 from ..job import Job
+from .commit import committed_max_sim
 from .knobs import Knob, StoppingPoint, knobs_for, stock_value
 
 SCHEME = 1
@@ -99,7 +103,11 @@ def tuning_build_lock(job: Job) -> Iterator[None]:
 
     PackageError if a prune holds it: the folders it is deleting are what a build reads.
     """
-    with job.paths.tuning_lock_file.open("a") as f:
+    try:
+        f = job.paths.tuning_lock_file.open("a")
+    except OSError as err:
+        raise PackageError(f"cannot open the job's tuning lock file: {err}") from err
+    with f:
         try:
             fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -141,6 +149,8 @@ class _Context:
     budget: int
     # Each knob's stock value, by knob id.
     stocks: dict[str, float | None]
+    # The experiment's committed highest similarity cost (`committed_max_sim`), if any.
+    max_sim: float | None
 
     def missing(self, what: str) -> PackageError:
         return PackageError(
@@ -167,6 +177,9 @@ class _Builder:
     nodes: tuple[str, ...]
     budget: Literal["max_points", "max_faces"]
     build: Callable[[_Context], _Built]
+    # Whether a committed max_sim changes the package; with one, `max_sim_nodes` are sources too.
+    uses_max_sim: bool = False
+    max_sim_nodes: tuple[str, ...] = ()
 
 
 def build_package(
@@ -197,23 +210,31 @@ def build_package(
         folders = run_folders(run_dir)
     except FileNotFoundError as err:
         raise PackageError(f"experiment {experiment}'s outputs cannot be found: {err}") from None
-    absent = [n for n in builder.nodes if n not in folders]
+    max_sim = committed_max_sim(job, experiment) if builder.uses_max_sim else None
+    nodes = builder.nodes + (builder.max_sim_nodes if max_sim is not None else ())
+    absent = [n for n in nodes if n not in folders]
     if absent:
         raise PackageError(
             f"experiment {experiment} ran {configuration.stage}, which stops before the "
             f"{stopping_point} stopping point (its run has no {', '.join(absent)})"
         )
     budgets = {"max_points": max_points, "max_faces": max_faces}
-    identity = {
+    identity: dict[str, object] = {
         "scheme": SCHEME,
         "stopping_point": stopping_point,
         "engine": engine,
-        "folders": {n: str(folders[n]) for n in builder.nodes},
+        "folders": {n: str(folders[n]) for n in nodes},
         "budgets": {builder.budget: budgets[builder.budget]},
     }
+    # Added only when set, as the fused cloud's identity does.
+    if max_sim is not None:
+        identity["max_sim"] = max_sim
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
     knobs = knobs_for(engine, stopping_point)
     catalogue = load_catalogue(configuration.engine_version)
+    stocks = {k.id: stock_value(k, configuration, catalogue) for k in knobs}
+    if "max-sim" in stocks:
+        stocks["max-sim"] = max_sim
     context = _Context(
         experiment=experiment,
         stopping_point=stopping_point,
@@ -223,7 +244,8 @@ def build_package(
         knobs=knobs,
         digest=digest,
         budget=budgets[builder.budget],
-        stocks={k.id: stock_value(k, configuration, catalogue) for k in knobs},
+        stocks=stocks,
+        max_sim=max_sim,
     )
     path = run_dir / PACKAGE_DIR / f"{stopping_point}-{digest}.json"
     # Held before the folders are checked, so a prune cannot start between check and read.
@@ -233,7 +255,7 @@ def build_package(
             return existing
         problems = [
             f"{n} is {state}"
-            for n in builder.nodes
+            for n in nodes
             if (state := node_status(n, NODES[n].type, folders[n]).state) != SUCCESS
         ]
         if problems:
@@ -256,6 +278,35 @@ def _run_dir(found: Experiment) -> Path:
     return Path(found.run.run_dir)
 
 
+def _arrays_end(manifest: Manifest) -> int:
+    """The size the arrays file must have at least."""
+    return max(
+        (a.offset + a.count * a.width * np.dtype(a.dtype).itemsize for a in manifest.arrays),
+        default=0,
+    )
+
+
+def open_package(manifest_path: Path) -> Manifest:
+    """The package's manifest, once its arrays file is checked complete; PackageError naming
+    the file otherwise."""
+    manifest_file, data_file = package_paths(manifest_path)
+    try:
+        manifest = read_manifest(manifest_file)
+    except (OSError, ValueError) as err:
+        raise PackageError(f"the package's manifest {manifest_file} cannot be read: {err}") from err
+    try:
+        size = data_file.stat().st_size
+    except OSError as err:
+        raise PackageError(f"the package's arrays file {data_file} is missing: {err}") from err
+    end = _arrays_end(manifest)
+    if size < end:
+        raise PackageError(
+            f"the package's arrays file {data_file} is truncated: it holds {size:,} bytes of "
+            f"the {end:,} bytes its manifest needs; build the package again"
+        )
+    return manifest
+
+
 def _reusable(path: Path, digest: str) -> Manifest | None:
     manifest_file, data_file = package_paths(path)
     try:
@@ -263,11 +314,7 @@ def _reusable(path: Path, digest: str) -> Manifest | None:
         size = data_file.stat().st_size
     except (OSError, ValueError, ValidationError):
         return None
-    end = max(
-        (a.offset + a.count * a.width * np.dtype(a.dtype).itemsize for a in manifest.arrays),
-        default=0,
-    )
-    return manifest if manifest.digest == digest and size >= end else None
+    return manifest if manifest.digest == digest and size >= _arrays_end(manifest) else None
 
 
 def _write(path: Path, context: _Context, engine: DenseEngine, built: _Built) -> Manifest:
@@ -304,8 +351,11 @@ def _write(path: Path, context: _Context, engine: DenseEngine, built: _Built) ->
     )
     manifest_file, data_file = package_paths(path)
     # The manifest goes last: a package is only reused once both files are complete.
-    write_atomic(data_file, b"".join(parts))
-    write_atomic(manifest_file, manifest.model_dump_json(indent=1).encode())
+    try:
+        write_atomic(data_file, b"".join(parts))
+        write_atomic(manifest_file, manifest.model_dump_json(indent=1).encode())
+    except OSError as err:
+        raise PackageError(f"cannot write the package {manifest_file}: {err}") from err
     return manifest
 
 
