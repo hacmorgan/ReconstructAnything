@@ -4,8 +4,137 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tuning viewer</title>
+<style>
+:root {
+  --bg: #f6f6f4;
+  --panel: #ffffff;
+  --text: #1d1f22;
+  --muted: #5d6168;
+  --line: #dcdcd8;
+  --accent: #2459c9;
+  --exact: #1f7a4a;
+  --estimate: #a35b00;
+  --warn-bg: #fff4e0;
+  --removed: #ff1f8f;
+  --error: #b3261e;
+  --scene: #202226;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17181b;
+    --panel: #1f2125;
+    --text: #e8e8e6;
+    --muted: #a3a6ad;
+    --line: #34373d;
+    --accent: #7aa2ff;
+    --exact: #5fcf8e;
+    --estimate: #f0a54a;
+    --warn-bg: #3a2c16;
+    --error: #ff8a80;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.app { display: grid; grid-template-columns: 1fr 400px; height: 100vh; }
+.view { position: relative; background: var(--scene); min-height: 0; }
+#scene { display: block; width: 100%; height: 100%; }
+.readout {
+  position: absolute; left: 12px; bottom: 12px;
+  padding: 6px 10px; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55); color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.readout:empty { display: none; }
+.panel {
+  background: var(--panel); border-left: 1px solid var(--line);
+  overflow-y: auto; padding: 16px;
+}
+h1 { font-size: 18px; margin: 0 0 4px; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 20px 0 8px; }
+.summary { color: var(--muted); margin: 0; }
+.notes { margin: 12px 0 0; padding: 10px 12px 10px 28px; background: var(--warn-bg); border-radius: 6px; }
+.notes:empty { display: none; }
+.knob { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+.knob.moved { border-color: var(--accent); }
+.knob-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.knob-label { font-weight: 600; }
+.badge { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 10px; border: 1px solid currentColor; }
+.badge.exact { color: var(--exact); }
+.badge.estimate { color: var(--estimate); }
+.slider-row { display: flex; align-items: center; gap: 10px; margin: 8px 0 4px; }
+.track { position: relative; flex: 1; }
+.track input { width: 100%; margin: 0; accent-color: var(--accent); }
+.tick {
+  position: absolute; top: -5px; width: 2px; height: 8px;
+  background: var(--text); transform: translateX(-1px); pointer-events: none;
+}
+.num { width: 86px; font: inherit; padding: 2px 4px; }
+.knob-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+.knob-meta strong { color: var(--text); }
+.knob-note { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
+.knob-note.warn { color: var(--estimate); }
+.row { display: flex; align-items: center; gap: 12px; margin: 6px 0; flex-wrap: wrap; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--removed); }
+.totals { font-variant-numeric: tabular-nums; }
+textarea { width: 100%; min-height: 60px; font: inherit; padding: 6px; resize: vertical; }
+button {
+  font: inherit; padding: 6px 12px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text);
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button:disabled { opacity: 0.5; cursor: default; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.actions button { white-space: nowrap; }
+.message { margin: 10px 0 0; }
+.message.error { color: var(--error); }
+.outcome { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 16px; }
+.outcome p { margin: 0 0 8px; }
+.outcome ul { margin: 0; padding-left: 20px; }
+@media (max-width: 800px) {
+  .app { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; }
+  .panel { border-left: 0; border-top: 1px solid var(--line); }
+}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
 </head>
 <body>
-<p>The tuning viewer is not written yet.</p>
+<main class="app">
+  <section class="view">
+    <canvas id="scene"></canvas>
+    <div id="readout" class="readout"></div>
+  </section>
+  <aside class="panel">
+    <h1>Tuning viewer</h1>
+    <p id="summary" class="summary"></p>
+    <div id="body">
+      <p id="status" class="message">Loading the viewer…</p>
+    </div>
+  </aside>
+</main>
+<script type="module">
+// Scripts cannot send the token header, so the script URL carries it.
+const token = new URLSearchParams(location.search).get("token") ?? "";
+import(`/static/viewer.js?token=${encodeURIComponent(token)}`).catch((err) => {
+  const status = document.getElementById("status");
+  if (status === null) return;
+  status.className = "message error";
+  status.textContent =
+    "The viewer could not load. It needs three.js from cdn.jsdelivr.net, so check this " +
+    "computer's internet connection. The session may also have ended: ask the agent to open " +
+    `a new one. (${err.message})`;
+});
+</script>
 </body>
 </html>
