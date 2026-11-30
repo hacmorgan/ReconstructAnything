@@ -26,7 +26,7 @@ def test_emulation_does_not_change_its_inputs() -> None:
 @pytest.mark.parametrize("seed", range(10))
 def test_filter_keeps_agrees_with_emulation(seed: int) -> None:
     rng = np.random.default_rng(seed)
-    sim = rng.uniform(-1.0, 3.0, size=5000).astype(np.float32)
+    sim = rng.uniform(-1.0, 5.0, size=5000).astype(np.float32)
     nmod = rng.integers(0, 12, size=5000).astype(np.int32)
     depth = np.ones_like(sim)
     for min_cc in range(7):

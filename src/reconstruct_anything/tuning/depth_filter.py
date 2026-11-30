@@ -29,10 +29,10 @@ def filter_keeps(sim: np.ndarray, nmod: np.ndarray, min_cc: int, min_cc_low: int
     """Which pixels survive the filter, for pixels whose unfiltered depth is above 0.
 
     The same rule as `emulate_filter`, without building the filtered maps. A weak match
-    (similarity of 1 or more) is promoted by 2 when it has enough views, so it can then
-    pass the strong test.
+    (similarity of 1 or more) is promoted by 2 when it has enough views. It counts as strong
+    only if its lowered similarity is below 1.
     """
     promoted = (nmod >= min_cc_low - 1) & (sim >= 1.0)
-    weak = ~promoted & (sim >= 1.0)
-    strong = sim < 1.0
-    return ~(weak & (nmod <= 1)) & ~((strong | promoted) & (nmod < min_cc - 1))
+    lowered = np.where(promoted, sim - 2.0, sim)
+    weak = lowered >= 1.0
+    return ~(weak & (nmod <= 1)) & ~(~weak & (nmod < min_cc - 1))
