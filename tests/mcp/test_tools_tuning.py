@@ -211,6 +211,7 @@ def test_wait_returns_commit_and_follow_ups(client: McpClient, job: Job) -> None
     assert follow["fused_cloud"] == {"max_sim": 2.5} and follow["cut"] == {}
     next_steps = " ".join(waited["next"])
     assert f"tuning_commit={seq}" in next_steps and "propose_experiment" in next_steps
+    assert 'stage="S2", dense_engine="meshroom", parent=1' in next_steps
     assert "get_evidence" in next_steps
     assert _tuning_entries(job) == [TUNING_COMMITTED]
     # A final state stops the session's server.
@@ -280,12 +281,74 @@ def test_wait_on_a_cut_commit_names_cut_deliverables(
     assert "propose_experiment" not in next_steps
 
 
+def test_openmvs_commit_names_the_experiments_stage_and_engine(
+    client: McpClient, host: TuningHost, job: Job
+) -> None:
+    from reconstruct_anything.tuning.commit import Commit, CommittedValue
+    from reconstruct_anything.tuning.session import SessionInfo
+
+    reopened = Job.open_dir(job.paths.root)
+    experiment = propose_stage(reopened, Stage.S3, "openmvs", {})
+    commit = Commit(
+        seq=9,
+        experiment=experiment,
+        stopping_point="dense-cloud",
+        package="digest",
+        values=(
+            CommittedValue(
+                knob="min-views",
+                value=4,
+                stock=None,
+                kind="exact",
+                target="engine-override",
+                path="DensifyPointCloud.number-views-fuse",
+                translation="views",
+            ),
+        ),
+        comment=None,
+        at="2026-11-30T10:00:00Z",
+    )
+    info = SessionInfo(
+        job=job.id,
+        experiment=experiment,
+        stopping_point="dense-cloud",
+        port=1,
+        token="t",
+        url="http://127.0.0.1:1/?token=t",
+        ssh_command="ssh -N -L 1:127.0.0.1:1 enzo.example",
+        state="committed",
+        commit=commit,
+        reason="committed in the viewer",
+    )
+
+    class Finished:
+        def info(self) -> SessionInfo:
+            return info
+
+        def wait(self, timeout: float) -> SessionInfo:
+            return info
+
+        def stop(self, reason: str) -> None:
+            pass
+
+    host._session = Finished()  # type: ignore[assignment]
+
+    waited = client.ok("wait_for_tuning", job_id=job.id, timeout_seconds=1)
+
+    next_steps = " ".join(waited["next"])
+    assert (
+        f'propose_experiment(stage="S3", dense_engine="openmvs", parent={experiment}' in next_steps
+    )
+    assert "tuning_commit=9" in next_steps
+
+
 def test_wait_returns_open_on_timeout(client: McpClient, job: Job) -> None:
     opened = _open(client, job)
 
     waited = client.ok("wait_for_tuning", job_id=job.id, timeout_seconds=0.1)
 
     assert waited["state"] == "open" and "wait_for_tuning" in " ".join(waited["next"])
+    assert "a commit is being recorded" in " ".join(waited["next"])
     assert httpx.get(opened["url"]).status_code == 200
 
 

@@ -243,6 +243,24 @@ def test_build_refuses_while_a_prune_holds_the_tuning_lock(meshroom: Job) -> Non
         os.close(fd)
 
 
+def test_build_refuses_an_unreadable_consistent_cameras_image(meshroom: Job) -> None:
+    (folders_of(meshroom, 1)["DepthMapFilter_1"] / "102_nmodMap.png").write_bytes(b"not a png")
+    with pytest.raises(PackageError, match="102_nmodMap.png.*not a readable image.*rerun"):
+        build_package(meshroom, 1, "dense-cloud")
+
+
+def test_build_refuses_maps_that_differ_in_size(meshroom: Job, maps: Maps) -> None:
+    short = maps.sim["101"][:-1]
+    write_exr(folders_of(meshroom, 1)["DepthMap_1"] / "101_simMap.exr", {"Y": short})
+    with pytest.raises(PackageError, match="view 101.*differ in size"):
+        build_package(meshroom, 1, "dense-cloud")
+
+
+def test_build_refuses_an_experiment_that_does_not_exist(meshroom: Job) -> None:
+    with pytest.raises(PackageError, match="no experiment 99"):
+        build_package(meshroom, 99, "dense-cloud")
+
+
 def test_build_refuses_unfinished_experiment(tmp_path: Path) -> None:
     job = make_job(tmp_path)
     experiment = propose_stage(job, Stage.S2, "meshroom", {})
@@ -290,6 +308,19 @@ def test_openmvs_cloud_package_has_view_counts(openmvs: Job) -> None:
 def test_openmvs_build_refuses_pruned_sources(openmvs: Job) -> None:
     shutil.rmtree(folders_of(openmvs, 2)["DensifyPointCloud_1"])
     with pytest.raises(PackageError, match="rerun"):
+        build_package(openmvs, 2, "dense-cloud")
+
+
+def test_openmvs_build_refuses_a_missing_cloud_file(openmvs: Job) -> None:
+    (folders_of(openmvs, 2)["DensifyPointCloud_1"] / "scene_dense.ply").unlink()
+    with pytest.raises(PackageError, match="scene_dense.ply is missing.*rerun"):
+        build_package(openmvs, 2, "dense-cloud")
+
+
+def test_openmvs_build_refuses_an_empty_cloud(openmvs: Job) -> None:
+    ply = folders_of(openmvs, 2)["DensifyPointCloud_1"] / "scene_dense.ply"
+    ply.write_bytes(PLY_HEADER.format(n=0).encode())
+    with pytest.raises(PackageError, match="holds no points.*rerun"):
         build_package(openmvs, 2, "dense-cloud")
 
 

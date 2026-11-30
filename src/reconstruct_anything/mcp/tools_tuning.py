@@ -15,6 +15,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from ..experiments import get_experiment
+from ..job import Job
 from ..tuning.commit import Commit, follow_ups
 from ..tuning.knobs import StoppingPoint, knob
 from ..tuning.package import Manifest, build_package, manifest_path
@@ -49,15 +51,18 @@ def _knobs(manifest: Manifest) -> list[dict[str, Any]]:
     ]
 
 
-def _commit_steps(commit: Commit) -> dict[str, Any]:
+def _commit_steps(job: Job, commit: Commit) -> dict[str, Any]:
     follow = follow_ups(commit)
     steps = []
     if follow.overrides:
+        configuration = get_experiment(job, commit.experiment).record.configuration
         steps.append(
-            f"Propose a child of experiment {commit.experiment} on the same stage and engine: "
-            f"propose_experiment(parent={commit.experiment}, overrides=follow_ups.overrides, "
-            f"tuning_commit={commit.seq}), with a hypothesis of what the run should show. The "
-            "commit is not an approval to spend: the run follows the normal rules."
+            f"Propose a child of experiment {commit.experiment} on its stage and engine: "
+            f'propose_experiment(stage="{configuration.stage}", '
+            f'dense_engine="{configuration.dense_engine}", parent={commit.experiment}, '
+            f"overrides=follow_ups.overrides, tuning_commit={commit.seq}), with a hypothesis "
+            "of what the run should show. The commit is not an approval to spend: the run "
+            "follows the normal rules."
         )
     if follow.fused_cloud:
         steps.append(
@@ -89,7 +94,7 @@ def _commit_steps(commit: Commit) -> dict[str, Any]:
     }
 
 
-def _outcome(info: SessionInfo) -> dict[str, Any]:
+def _outcome(job: Job, info: SessionInfo) -> dict[str, Any]:
     result: dict[str, Any] = {
         "state": info.state,
         "reason": info.reason,
@@ -102,10 +107,10 @@ def _outcome(info: SessionInfo) -> dict[str, Any]:
             **result,
             "url": info.url,
             "ssh_command": info.ssh_command,
-            "next": ["The user is still tuning: call wait_for_tuning again."],
+            "next": ["Still tuning, or a commit is being recorded: call wait_for_tuning again."],
         }
     if info.commit is not None:
-        return {**result, **_commit_steps(info.commit)}
+        return {**result, **_commit_steps(job, info.commit)}
     return {**result, "next": ["No commit: carry on without the tuning session."]}
 
 
@@ -175,6 +180,7 @@ def register(server: MCPServer, services: Services) -> None:
         On a commit: its values and the follow-ups (overrides for propose_experiment, the
         fused-cloud and cut settings, notes on translations and estimates)."""
         session = session_for(job_id)
+        job = services.job(job_id, read_only=True)
         deadline = time.monotonic() + timeout_seconds
         while True:
             stop_if_cancelled()
@@ -183,7 +189,7 @@ def register(server: MCPServer, services: Services) -> None:
             if info.state != "open" or deadline <= time.monotonic():
                 break
         finish(session, info)
-        return _outcome(info)
+        return _outcome(job, info)
 
     @server.tool(structured_output=False)
     @tool_errors
@@ -191,9 +197,10 @@ def register(server: MCPServer, services: Services) -> None:
         """Cancel the open tuning session. A commit the user already made wins and is
         returned instead."""
         session = session_for(job_id)
+        job = services.job(job_id, read_only=True)
         info = session.cancel(reason)
         finish(session, info)
-        result = _outcome(info)
+        result = _outcome(job, info)
         if info.state == "open":
             result["note"] = (
                 "Not cancelled: the user's commit is still being recorded. Call "

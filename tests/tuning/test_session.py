@@ -358,3 +358,9 @@ def test_requests_to_an_ended_session_do_not_keep_it_alive(started):
 
     # _refused_within polls GET / with the token, as an open viewer page would.
     assert _refused_within(s.info().url, seconds=3)
+
+
+def test_a_package_without_its_arrays_file_is_refused(job, package):
+    package.with_suffix(".bin").unlink()
+    with pytest.raises(FileNotFoundError, match="arrays file"):
+        TuningSession(job.paths.root, package, ssh_host="enzo", idle_seconds=60)

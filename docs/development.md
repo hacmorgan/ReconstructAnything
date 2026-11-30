@@ -148,7 +148,24 @@ the checkout). Uses a throwaway jobs root and a folder of a few non-private phot
     no answer, since the session stopped. Open again and ask the agent to cancel it: the result
     is `cancelled` and no ledger entry is added. Open a third time and quit Claude Code: the
     URL stops answering.
-16. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
+16. Tuning on a real job (run it on enzo with the user; it reads the euphonium job, so register
+    the server for that job's jobs root instead of `/tmp/ra-live-check/jobs`). Job
+    `20261112-025521-euphonium`:
+    - OpenMVS experiment 7. Ask the agent to open a session at `dense-cloud`, then another (after
+      cancelling the first) at `mesh`. For each: run the `ssh -N -L` command on the laptop and
+      open the URL there. Flip the orientation and check the cloud or mesh turns the right way up.
+      Read the redraw time shown on the page while you move a knob (`min-views` for the cloud,
+      `cloud-distance` for the mesh): it should stay interactive, and note the figure.
+    - A Meshroom experiment (5 or 6), at both `dense-cloud` and `mesh`. Same checks, with
+      `min-consistent-cams` and `max-sim` on the cloud and `cloud-distance` on the mesh.
+    - Commit once on the OpenMVS dense cloud with a comment. Check `wait_for_tuning` returns
+      `committed`, and that the agent proposes the follow-up with
+      `propose_experiment(stage=..., dense_engine="openmvs", parent=7, overrides=...,
+      tuning_commit=<seq>)`, naming the experiment's own stage and engine. The agent must still
+      ask before the run spends GPU time.
+    - If a build is refused with "rerun", the experiment's cache was pruned. That is the
+      expected message, not a fault.
+17. Afterwards: `claude mcp remove --scope local reconstruct-anything` (removes the entry from
     `~/.claude.json`) and `rm -r /tmp/ra-live-check`.
 
 ## Progress pane

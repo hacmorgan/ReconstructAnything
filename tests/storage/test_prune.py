@@ -33,7 +33,7 @@ from reconstruct_anything.storage.retention import (
     retention,
     unpin_experiment,
 )
-from reconstruct_anything.tuning.package import tuning_build_lock
+from reconstruct_anything.tuning.package import PACKAGE_DIR, tuning_build_lock
 
 
 @pytest.fixture
@@ -243,6 +243,22 @@ def test_nothing_is_pruned_while_a_tuning_package_builds(job: Job) -> None:
             prune(job, reason="r")
     prune(job, reason="r")
     assert retention(job).pruned == (3,)
+
+
+def test_a_prune_leaves_the_tuning_package_files_of_a_pruned_experiment(job: Job) -> None:
+    # A session serves these files from the run directory, not from the cache.
+    package = job.paths.experiments_dir / "5" / PACKAGE_DIR
+    package.mkdir(parents=True)
+    (package / "dense-cloud-abc.json").write_text("{}", encoding="utf-8")
+    (package / "dense-cloud-abc.bin").write_bytes(b"\0")
+
+    end_job(job, best=2, outcome="satisfied", reason="done")
+
+    assert 5 in retention(job).pruned
+    assert sorted(p.name for p in package.iterdir()) == [
+        "dense-cloud-abc.bin",
+        "dense-cloud-abc.json",
+    ]
 
 
 def test_a_prune_holds_the_tuning_lock_while_it_deletes(
