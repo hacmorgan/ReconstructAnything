@@ -141,6 +141,7 @@ def _meshroom_cloud(context: _Context) -> _Built:
     return _Built(
         kind="points",
         items_full=full,
+        items_shown=len(position),
         arrays=(
             ("position", position),
             ("color", np.concatenate(colours)),
@@ -217,6 +218,7 @@ def _openmvs_cloud(context: _Context) -> _Built:
     return _Built(
         kind="points",
         items_full=full,
+        items_shown=shown,
         arrays=(
             ("position", cloud.points[pick].astype(np.float32)),
             ("color", colours[pick]),

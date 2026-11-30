@@ -16,7 +16,8 @@ must all be SUCCESS and complete: a pruned or unfinished folder holds a partial 
 a package of those must never be built. Building writes only the package files and the tuning
 lock file, and holds that lock shared while it reads the cache, so pruning waits.
 
-**Builders.** `package_clouds` builds the dense-cloud packages; this module dispatches to it.
+**Builders.** `package_clouds` builds the dense-cloud packages and `package_meshes` the mesh
+packages; this module dispatches to them.
 """
 
 from __future__ import annotations
@@ -133,6 +134,7 @@ class _Context:
     experiment: int
     stopping_point: StoppingPoint
     configuration: PipelineConfiguration
+    run_dir: Path
     folders: dict[str, Path]
     knobs: tuple[Knob, ...]
     digest: str
@@ -152,6 +154,8 @@ class _Context:
 class _Built:
     kind: Literal["points", "mesh"]
     items_full: int
+    # Points, or faces of a mesh.
+    items_shown: int
     arrays: tuple[tuple[str, np.ndarray], ...]
     knobs: tuple[KnobInfo, ...]
     notes: tuple[str, ...]
@@ -214,6 +218,7 @@ def build_package(
         experiment=experiment,
         stopping_point=stopping_point,
         configuration=configuration,
+        run_dir=run_dir,
         folders=folders,
         knobs=knobs,
         digest=digest,
@@ -240,8 +245,9 @@ def build_package(
 def _builder(engine: DenseEngine, stopping_point: StoppingPoint) -> _Builder | None:
     # Imported here because the builder modules import this one's format and helpers.
     from .package_clouds import CLOUD_BUILDERS
+    from .package_meshes import MESH_BUILDERS
 
-    return CLOUD_BUILDERS.get((engine, stopping_point))
+    return {**CLOUD_BUILDERS, **MESH_BUILDERS}.get((engine, stopping_point))
 
 
 def _run_dir(found: Experiment) -> Path:
@@ -283,7 +289,6 @@ def _write(path: Path, context: _Context, engine: DenseEngine, built: _Built) ->
         padding = -len(data) % _ALIGN
         parts.extend((data, bytes(padding)))
         offset += len(data) + padding
-    shown = entries[0].count if entries else 0
     manifest = Manifest(
         digest=context.digest,
         experiment=context.experiment,
@@ -291,8 +296,8 @@ def _write(path: Path, context: _Context, engine: DenseEngine, built: _Built) ->
         stopping_point=context.stopping_point,
         kind=built.kind,
         items_full=built.items_full,
-        items_shown=shown,
-        thinned=shown < built.items_full,
+        items_shown=built.items_shown,
+        thinned=built.items_shown < built.items_full,
         notes=built.notes,
         knobs=built.knobs,
         arrays=tuple(entries),

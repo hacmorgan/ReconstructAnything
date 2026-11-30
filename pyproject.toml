@@ -5,6 +5,7 @@ description = "MCP server that lets an LLM agent drive AliceVision/Meshroom phot
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "fast-simplification>=0.1.7",
     "mcp==2.3.0",
     "moderngl==5.13.0",
     "numpy>=2",
