@@ -6,18 +6,23 @@ header. It serves the viewer page, two allow-listed scripts, the package's manif
 arrays file, and nothing else on disk.
 
 **One outcome.** A commit (`record_commit`, the only job write) or a cancel ends the session,
-and one lock serialises them, so a race records at most one. Once the session is not open,
+and one lock serialises them, so a race records at most one. The lock is not held while the
+commit writes the ledger, which waits on the job's lock: a commit in flight is marked, and a
+second commit is refused. A cancel waits (up to `_COMMIT_WAIT_SECONDS`) for a commit in flight,
+which wins if it lands. `stop` never waits: a commit in flight still finishes, and the session
+then ends as committed if it landed, or ended if it failed. Once the session is not open,
 `GET /` serves a "session ended" page, `POST /commit` answers 409 and every other route 410.
 
 **Lifetime.** The server keeps running after a commit or cancel, so the page can say the
 session ended. It stops on `stop` (the MCP server is stopping, or a new session replaces this
-one) or once no authenticated request has come for `idle_seconds`. An idle timeout of an open
-session ends it.
+one) or once no authenticated request has come for `idle_seconds` while it was open. An idle
+timeout of an open session ends it; requests to an ended session do not keep it alive.
 """
 
 from __future__ import annotations
 
 import contextlib
+import logging
 import secrets
 import threading
 import time
@@ -40,6 +45,8 @@ from .commit import Commit, CommitError, record_commit
 from .knobs import StoppingPoint
 from .package import package_paths, read_manifest
 
+_log = logging.getLogger(__name__)
+
 SessionState = Literal["open", "committed", "cancelled", "ended"]
 
 HOST = "127.0.0.1"
@@ -48,6 +55,7 @@ STATIC_DIR = files(__package__) / "static"
 _STATIC = ("viewer.js", "filter.js")
 _STARTUP_SECONDS = 10.0
 _JOIN_SECONDS = 5.0
+_COMMIT_WAIT_SECONDS = 10.0
 # Bounds how long an open browser connection can hold up `stop`.
 _GRACEFUL_SECONDS = 2
 _ENDED_PAGE = """<!doctype html>
@@ -109,7 +117,9 @@ class TuningSession:
         self._state: SessionState = "open"
         self._commit: Commit | None = None
         self._reason: str | None = None
+        self._committing = False
         self._stopping = False
+        self._stop_reason: str | None = None
         self._last_seen = time.monotonic()
         self.server: uvicorn.Server | None = None
         self._threads: tuple[threading.Thread, ...] = ()
@@ -152,17 +162,22 @@ class TuningSession:
             return self._info()
 
     def cancel(self, reason: str) -> SessionInfo:
+        """Cancel an open session. A commit in flight wins: the cancel waits for it, and does
+        nothing if it lands or is still running after `_COMMIT_WAIT_SECONDS`."""
         with self._changed:
-            if self._state == "open":
+            self._changed.wait_for(lambda: not self._committing, _COMMIT_WAIT_SECONDS)
+            if self._state == "open" and not self._committing:
                 self._end("cancelled", reason)
             return self._info()
 
     def stop(self, reason: str) -> None:
         """End the session if open and shut its server down; safe to call again, from any
-        thread."""
+        thread. It does not wait for a commit in flight (see the module docstring)."""
         with self._changed:
-            if self._state == "open":
+            if self._state == "open" and not self._committing:
                 self._end("ended", reason)
+            if self._stop_reason is None:
+                self._stop_reason = reason
             self._stopping = True
             self._changed.notify_all()
         if self.server is not None:
@@ -244,9 +259,9 @@ class TuningSession:
                     "this tuning session needs its token", 403
                 )
             else:
-                self._last_seen = time.monotonic()
                 state = self._state
                 if state == "open":
+                    self._last_seen = time.monotonic()
                     response = await handler(request)
                 elif when_ended == "page":
                     response = HTMLResponse(_ENDED_PAGE)
@@ -281,7 +296,11 @@ class TuningSession:
         return FileResponse(self._arrays_file, media_type="application/octet-stream")
 
     async def _cancel_route(self, request: Request) -> StarletteResponse:
-        info = self.cancel("cancelled in the viewer")
+        # In the threadpool: a cancel may wait for a commit in flight.
+        info = await run_in_threadpool(self.cancel, "cancelled in the viewer")
+        if info.state != "cancelled":
+            what = "a commit is still being recorded" if info.state == "open" else info.state
+            return PlainTextResponse(f"this tuning session is {what}", 409)
         return JSONResponse({"state": info.state})
 
     async def _commit_route(self, request: Request) -> StarletteResponse:
@@ -299,13 +318,30 @@ class TuningSession:
         with self._changed:
             if self._state != "open":
                 return PlainTextResponse(f"this tuning session is {self._state}", 409)
-            try:
-                commit = record_commit(Job.open_dir(self._job_dir), self._manifest, values, comment)
-            except CommitError as err:
-                return PlainTextResponse(str(err), 400)
+            if self._committing:
+                return PlainTextResponse("another commit is being recorded", 409)
+            self._committing = True
+        try:
+            commit = record_commit(Job.open_dir(self._job_dir), self._manifest, values, comment)
+        except CommitError as err:
+            self._commit_failed()
+            return PlainTextResponse(str(err), 400)
+        except Exception as err:
+            _log.exception("the tuning commit could not be recorded")
+            self._commit_failed()
+            return JSONResponse({"error": f"the commit could not be recorded: {err}"}, 500)
+        with self._changed:
+            self._committing = False
             self._commit = commit
             self._end("committed", "committed in the viewer")
         return JSONResponse(commit.model_dump(mode="json"))
+
+    def _commit_failed(self) -> None:
+        with self._changed:
+            self._committing = False
+            if self._stop_reason is not None:
+                self._end("ended", self._stop_reason)
+            self._changed.notify_all()
 
 
 def _commit_body(body: object) -> tuple[Mapping[str, float], str | None]:

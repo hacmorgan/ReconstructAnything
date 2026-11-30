@@ -244,3 +244,117 @@ def test_stop_after_commit_keeps_the_commit(client, session):
     session.stop("server stopping")
 
     assert session.info().state == "committed" and session.info().commit is not None
+
+
+BODY = {"values": {"max-sim": 0.4}, "comment": None}
+
+
+def _in_thread(call) -> tuple[threading.Thread, list]:
+    out: list = []
+
+    def run() -> None:
+        try:
+            out.append(call())
+        except Exception as err:
+            out.append(err)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def _post(s: TuningSession, path: str, **kwargs):
+    info = s.info()
+    return lambda: httpx.post(f"http://127.0.0.1:{info.port}{path}?token={info.token}", **kwargs)
+
+
+def _pending_commit(s: TuningSession) -> tuple[threading.Thread, list]:
+    thread, out = _in_thread(_post(s, "/commit", json=BODY, timeout=30))
+    time.sleep(0.3)
+    assert thread.is_alive(), out
+    return thread, out
+
+
+def _within(seconds: float, call):
+    began = time.monotonic()
+    result = call()
+    assert time.monotonic() - began < seconds
+    return result
+
+
+def test_a_commit_waiting_on_the_job_lock_blocks_nothing_else(started, job):
+    s = started()
+    with job.locked():
+        commit, replies = _pending_commit(s)
+
+        assert _within(1, s.info).state == "open"
+        assert _within(1, lambda: s.wait(timeout=0.2)).state == "open"
+        assert _within(1, lambda: httpx.get(s.info().url)).status_code == 200
+    commit.join(timeout=10)
+
+    assert replies[0].status_code == 200 and s.info().state == "committed"
+
+
+def test_a_browser_cancel_during_a_commit_loses_to_it(started, job):
+    s = started()
+    with job.locked():
+        commit, _ = _pending_commit(s)
+        cancel, cancels = _in_thread(_post(s, "/cancel", timeout=30))
+        time.sleep(0.2)
+
+        assert _within(1, lambda: httpx.get(s.info().url)).status_code == 200
+    commit.join(timeout=10)
+    cancel.join(timeout=10)
+
+    assert cancels[0].status_code == 409 and s.info().state == "committed"
+    assert len(_committed(job)) == 1
+
+
+def test_stop_does_not_wait_for_a_commit_that_then_lands(started, job):
+    s = started()
+    with job.locked():
+        commit, _ = _pending_commit(s)
+
+        _within(4, lambda: s.stop("server stopping"))
+    commit.join(timeout=10)
+
+    assert s.wait(timeout=5).state == "committed" and len(_committed(job)) == 1
+
+
+def test_stop_during_a_commit_that_fails_ends_the_session(session, client, monkeypatch):
+    release = threading.Event()
+
+    def failing(*args):
+        release.wait(10)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_module, "record_commit", failing)
+    commit, replies = _in_thread(lambda: client.post("/commit", json=BODY))
+    time.sleep(0.2)
+
+    session.stop("server stopping")
+    release.set()
+    commit.join(timeout=10)
+
+    info = session.wait(timeout=5)
+    assert info.state == "ended" and info.reason == "server stopping"
+
+
+def test_an_unexpected_commit_error_is_a_500_with_its_text(session, client, monkeypatch):
+    def failing(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_module, "record_commit", failing)
+
+    reply = client.post("/commit", json=BODY)
+
+    assert reply.status_code == 500 and "disk full" in reply.json()["error"]
+    assert session.info().state == "open"
+
+
+def test_requests_to_an_ended_session_do_not_keep_it_alive(started):
+    s = started(idle_seconds=0.5)
+    assert httpx.post(f"{s.info().url}".replace("/?", "/commit?"), json=BODY).status_code == 200
+
+    # _refused_within polls GET / with the token, as an open viewer page would.
+    assert _refused_within(s.info().url, seconds=3)
