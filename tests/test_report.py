@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from pruning_job import build_scenario, node_folder
+from tuning_manifest import make_manifest
 from two_objects import two_objects
 
 from reconstruct_anything.deliverables import Source, cut_deliverables
@@ -21,6 +22,7 @@ from reconstruct_anything.report import (
     write_report,
 )
 from reconstruct_anything.storage.prune import end_job
+from reconstruct_anything.tuning.commit import record_commit
 
 CONTENT = ReportContent(
     summary="Experiment 2's preview kept the legs; nothing better came after it.",
@@ -99,6 +101,7 @@ def test_the_report_has_every_section_from_the_records_and_the_agents_words(job:
         "Goals",
         "Lineage",
         "Approvals",
+        "Tuning",
         "Capture advice",
         "Open issues",
         "Budget",
@@ -210,3 +213,14 @@ def test_check_content_refuses_unknown_experiments(job: Job):
     with pytest.raises(ValueError, match=r"notes on experiments \[9\]"):
         check_content(job, content)
     check_content(job, CONTENT)
+
+
+def test_report_lists_commits_next_to_approvals(job: Job):
+    assert "No tuning commits" in _sections(render_report(job, CONTENT))["Tuning"]
+    manifest = make_manifest(("min-consistent-cams", "max-sim"))
+    record_commit(job, manifest, {"min-consistent-cams": 3, "max-sim": 0.4}, "keep the bow")
+    text = _sections(render_report(job, CONTENT))
+    assert "user, in the tuning viewer" in text["Tuning"]
+    assert "min-consistent-cams" in text["Tuning"] and "0.4" in text["Tuning"]
+    assert "keep the bow" in text["Tuning"]
+    assert list(text).index("Tuning") == list(text).index("Approvals") + 1

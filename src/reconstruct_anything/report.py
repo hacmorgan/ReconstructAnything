@@ -16,8 +16,9 @@ experiments). Its sections:
    metrics or failure, its retention, and the agent's note on it.
 7. **Approvals**: each decision with its source (asked in a dialog, or relayed by the agent),
    the user's answer and the message the user was shown.
-8. **Capture advice** and 9. **Open issues**, in the agent's words.
-10. **Budget** and 11. **Storage**: usage against the limits; pins, prunes and archives.
+8. **Tuning**: each commit made in the tuning viewer, with its values.
+9. **Capture advice** and 10. **Open issues**, in the agent's words.
+11. **Budget** and 12. **Storage**: usage against the limits; pins, prunes and archives.
 
 Writing it is ledgered (`report.written`, with the agent's content, the file's hash and the
 deliverable set it lists), so a report can be traced to what it was written from, and
@@ -44,6 +45,7 @@ from .job import Actor, Job
 from .storage.policy import format_bytes
 from .storage.prune import AUTO_PRUNE_REFUSED
 from .storage.retention import JOB_ENDED, PRUNED, Retention, retention
+from .tuning.commit import commits
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
@@ -304,6 +306,25 @@ def _approvals(job: Job) -> list[str]:
     return lines
 
 
+def _tuning(job: Job) -> list[str]:
+    lines = ["## Tuning", ""]
+    made = commits(job)
+    if not made:
+        return [*lines, "No tuning commits."]
+    for c in made:
+        chosen = ", ".join(
+            f"{v.knob} = {v.value:g}" + ("" if v.stock is None else f" (stock {v.stock:g})")
+            for v in c.values
+        )
+        lines.append(
+            f"- **Experiment {c.experiment}**, {c.stopping_point}: {chosen}. "
+            f"Source: user, in the tuning viewer, {c.at:%Y-%m-%d %H:%M} UTC."
+        )
+        if c.comment:
+            lines.append(f"  Comment: {_inline(c.comment)}")
+    return lines
+
+
 def _budget(job: Job) -> list[str]:
     lines = ["## Budget", "", "| Resource | Used | Limit | Kind |", "|---|---|---|---|"]
     for line in job.record.budget.summary():
@@ -374,6 +395,7 @@ def render_report(job: Job, content: ReportContent) -> str:
         _goals(job, held.best),
         ["## Lineage", "", *(_lineage(lineage(job), held, notes) or ["No experiments."])],
         _approvals(job),
+        _tuning(job),
         ["## Capture advice", "", *_bullets(content.capture_advice, "None given.")],
         ["## Open issues", "", *_bullets(content.open_issues, "None.")],
         _budget(job),
