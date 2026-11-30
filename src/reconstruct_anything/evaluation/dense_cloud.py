@@ -187,6 +187,21 @@ def _read(path: Path, names: Sequence[str]) -> list[np.ndarray]:
         raise FusionError(str(err)) from None
 
 
+def view_colours(
+    images_folder: Path, view_id: str, pixels: np.ndarray, depth_shape: tuple[int, ...]
+) -> np.ndarray:
+    """The sRGB colour of each depth-map pixel `(row, column)` from the view's undistorted
+    image, or mid grey when PrepareDenseScene wrote none."""
+    image = images_folder / f"{view_id}.exr"
+    if not image.is_file():
+        return np.full((len(pixels), 3), 128, dtype=np.uint8)
+    rgb = np.stack(_read(image, ("R", "G", "B")), axis=2)
+    sy, sx = rgb.shape[0] / depth_shape[0], rgb.shape[1] / depth_shape[1]
+    rows = np.minimum((pixels[:, 0] * sy + sy / 2).astype(np.int64), rgb.shape[0] - 1)
+    cols = np.minimum((pixels[:, 1] * sx + sx / 2).astype(np.int64), rgb.shape[1] - 1)
+    return linear_to_srgb8(rgb[rows, cols])
+
+
 def fuse_depth_maps(
     sfm: SfmData,
     depth_folder: Path,
@@ -207,15 +222,7 @@ def fuse_depth_maps(
             sfm.intrinsic(view.intrinsic_id), sfm.poses[view.pose_id], depth.shape[1]
         )
         points, pixels = back_project(depth, camera)
-        image = images_folder / f"{view.view_id}.exr"
-        if image.is_file():
-            rgb = np.stack(_read(image, ("R", "G", "B")), axis=2)
-            sy, sx = rgb.shape[0] / depth.shape[0], rgb.shape[1] / depth.shape[1]
-            rows = np.minimum((pixels[:, 0] * sy + sy / 2).astype(np.int64), rgb.shape[0] - 1)
-            cols = np.minimum((pixels[:, 1] * sx + sx / 2).astype(np.int64), rgb.shape[1] - 1)
-            colors = linear_to_srgb8(rgb[rows, cols])
-        else:
-            colors = np.full((len(points), 3), 128, dtype=np.uint8)
+        colors = view_colours(images_folder, view.view_id, pixels, depth.shape)
         all_points.append(points.astype(np.float32))
         all_colors.append(colors)
         all_views.append(np.full(len(points), k, dtype=np.int32))

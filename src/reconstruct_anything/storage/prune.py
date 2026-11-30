@@ -21,8 +21,9 @@ is the dry run: what would go, its size, and what is kept.
 
 **Live runs.** A prune holds the job lock and the job's run lock for its whole length, so no run
 starts while it deletes; it is refused while an experiment is running, while a run (or an
-orphaned launch) holds the run lock, and while a segmenter holds the machine's GPU lock. The dry
-run reports the same refusals without taking any lock or creating any file.
+orphaned launch) holds the run lock, while a segmenter holds the machine's GPU lock, and while
+a tuning package is being built from the cache. The dry run reports the same refusals without
+taking any lock or creating any file.
 
 **Deleting.** The prune is ledgered first, then each folder is renamed into `.trash` and deleted
 from there, so the engine never sees a half-deleted folder and a crash leaves only trash (swept
@@ -202,6 +203,9 @@ def _live_reasons(
     # Shared: engine starts hold it shared, a segmenter exclusively.
     if _probe_held(job.paths.gpu_lock_file, exclusive=False):
         reasons.append("a segmenter holds the GPU lock; prune once the mask set is made")
+    # Builders hold it shared; any holder blocks an exclusive probe.
+    if _probe_held(job.paths.tuning_lock_file, exclusive=True):
+        reasons.append("a tuning package is being built; prune once it is done")
     return reasons
 
 

@@ -14,6 +14,7 @@ from pruning_job import (
     queue,
     run,
 )
+from reconstruct_anything.tuning.package import tuning_build_lock
 
 from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.experiments import RunResult, finish_run, get_experiment, list_experiments
@@ -232,6 +233,15 @@ def test_nothing_is_pruned_while_a_segmenter_holds_the_gpu(job: Job) -> None:
             prune(job, reason="r")
     finally:
         os.close(fd)
+
+
+def test_nothing_is_pruned_while_a_tuning_package_builds(job: Job) -> None:
+    with tuning_build_lock(job):
+        assert "tuning package" in (plan_prune(job).refused or "")
+        with pytest.raises(PruneRefusedError, match="tuning package"):
+            prune(job, reason="r")
+    prune(job, reason="r")
+    assert retention(job).pruned == (3,)
 
 
 def test_nothing_is_pruned_while_an_experiment_is_running(job: Job) -> None:

@@ -115,6 +115,11 @@ class JobPaths:
         return self.root / ".run.lock"
 
     @property
+    def tuning_lock_file(self) -> Path:
+        """Held shared while a tuning package is built from the job's cache, so prune waits."""
+        return self.root / "tuning.lock"
+
+    @property
     def gpu_lock_file(self) -> Path:
         """Shared by every job under the jobs root: an engine start takes it shared, a GPU
         segmenter exclusive, so neither starts on the GPU while the other is using it."""
