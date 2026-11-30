@@ -9,6 +9,7 @@ from two_objects import (
     B_SIZE,
     CELLS_ACROSS,
     YAW_DEG,
+    box_corners,
     contained,
     two_objects,
     write_box_meshes,
@@ -297,6 +298,90 @@ def test_a_source_with_nothing_inside_the_cut_is_noted(job: Job):
     (deliverable,) = recorded.deliverables
     assert deliverable.files == ()
     assert deliverable.notes == ("mesh-openmvs-e5: no faces inside the cut",)
+
+
+def _flapped_top(path: Path, scene) -> None:
+    """A's top as two triangles, and a flap of two more 0.1 under it inside A, which the
+    cloud (on A's surface) does not reach."""
+    corners = box_corners(A_SIZE, scene.a_centre, 0.0)
+    top = corners[[1, 3, 7, 5]]
+    centre = top.mean(axis=0)
+    flap = centre + (top - centre) * 0.2 - np.array([0.0, 0.0, 0.1])
+    verts = np.concatenate([top, flap])
+    faces = [(1, 2, 3), (1, 3, 4), (5, 6, 7), (5, 7, 8)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(f"v {x:.6f} {y:.6f} {z:.6f}\n" for x, y, z in verts)
+        + "".join(f"f {a} {b} {c}\n" for a, b, c in faces)
+    )
+
+
+def test_cut_drops_faces_far_from_the_cloud(job: Job):
+    scene = two_objects(gap=1.2)
+    cloud = _cloud(job, scene, "scene_dense.ply")
+    obj = job.paths.root / "cache" / "RefineMesh" / ("e" * 40) / "refined.obj"
+    _flapped_top(obj, scene)
+    mesh = Source(5, "mesh", "openmvs", obj, reference=cloud)
+    dense = Source(5, "dense_cloud", "openmvs", cloud)
+
+    recorded = _cut(job, scene, [dense, mesh], max_cloud_distance=0.02)
+
+    (deliverable,) = recorded.deliverables
+    cloud_cut, mesh_cut = deliverable.files
+    assert mesh_cut.faces == 2 and mesh_cut.points == 4
+    assert read_obj(mesh_cut.resolve(job), frame="sfm").vertices[:, 2].min() > 0.69
+    # Clouds are not filtered by the distance.
+    assert cloud_cut.points == int(_expected(scene, 1).sum())
+    assert recorded.params.max_cloud_distance == 0.02
+    (_, mesh_ref) = recorded.sources
+    assert mesh_ref.reference is not None and mesh_ref.reference.role == "dense_cloud"
+    assert mesh_ref.reference.path.endswith("scene_dense.ply")
+    assert any("2 of 4 faces" in n for n in recorded.notes)
+    assert check_deliverables(job, recorded) == ()
+
+
+def test_cut_without_distance_is_unchanged(job: Job):
+    scene = two_objects(gap=1.2)
+    cloud = _cloud(job, scene, "scene_dense.ply")
+    obj = job.paths.root / "cache" / "RefineMesh" / ("e" * 40) / "refined.obj"
+    _flapped_top(obj, scene)
+
+    recorded = _cut(job, scene, [Source(5, "mesh", "openmvs", obj, reference=cloud)])
+
+    (cut,) = recorded.deliverables[0].files
+    assert cut.faces == 4
+    assert recorded.params.max_cloud_distance is None and recorded.sources[0].reference is None
+
+
+def test_a_distance_needs_each_meshs_reference_cloud(job: Job):
+    scene = two_objects(gap=1.2)
+    obj = job.paths.root / "cache" / "RefineMesh" / ("e" * 40) / "refined.obj"
+    _flapped_top(obj, scene)
+    with pytest.raises(DeliverableError, match="reference cloud"):
+        _cut(job, scene, [Source(5, "mesh", "openmvs", obj)], max_cloud_distance=0.02)
+
+
+def test_old_deliverable_sets_without_the_new_fields_still_load(job: Job):
+    scene = two_objects(gap=0.1)
+    recorded = _cut(job, scene, [Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))])
+    data = recorded.model_dump(mode="json")
+    del data["tuning_commit"]
+    del data["params"]["max_cloud_distance"]
+    for source in data["sources"]:
+        del source["reference"]
+
+    old = type(recorded).model_validate(data)
+
+    assert old.tuning_commit is None and old.params.max_cloud_distance is None
+
+
+def test_a_cut_records_its_tuning_commit(job: Job):
+    scene = two_objects(gap=0.1)
+    source = Source(3, "fused_dense_cloud", "meshroom", _cloud(job, scene))
+    recorded = cut_deliverables(
+        job, scene.frame, [source], ("object",), PARAMS, tuning_commit=7, reason="r"
+    )
+    assert recorded.tuning_commit == 7 and DELIVERABLES.load(job, 1).tuning_commit == 7
 
 
 # --- recording, retention -------------------------------------------------------------------

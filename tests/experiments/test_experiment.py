@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from experiment_helpers import GB, RUN, config, estimate, propose
 from pydantic import ValidationError
+from tuning_manifest import make_manifest
 
 from reconstruct_anything.engine.stages import Stage
 from reconstruct_anything.experiments import (
@@ -34,9 +35,10 @@ from reconstruct_anything.experiments import (
     start_experiment,
     withdraw_experiment,
 )
-from reconstruct_anything.experiments.experiment import queue_experiment
+from reconstruct_anything.experiments.experiment import ExperimentRecord, queue_experiment
 from reconstruct_anything.job import Job, LedgerCorruptError, StaleJobError
 from reconstruct_anything.storage import StoragePolicy
+from reconstruct_anything.tuning.commit import CommitError, record_commit
 
 S = ExperimentState
 PLENTY = 500 * GB
@@ -101,6 +103,47 @@ def test_propose_records_a_proposed_experiment(job: Job, library, images) -> Non
         configuration.fingerprint,
     )
     assert EXPERIMENTS.file(job, 1).parent == job.paths.experiment_records_dir
+
+
+def test_propose_experiment_records_tuning_commit(job: Job, library, images) -> None:
+    commit = record_commit(job, make_manifest(("max-sim",)), {"max-sim": 0.3}, None)
+
+    record = propose_experiment(
+        job,
+        lambda: config(library, images),
+        hypothesis=Hypothesis(change="the committed values", expectation="the bow survives"),
+        tuning_commit=commit.seq,
+        reason=f"tuning commit #{commit.seq}",
+    )
+
+    assert record.tuning_commit == commit.seq == EXPERIMENTS.load(job, 1).tuning_commit
+    assert job.ledger.entries()[-1].details["tuning_commit"] == commit.seq
+
+
+def test_propose_experiment_refuses_a_non_commit_seq(job: Job, library, images) -> None:
+    commit = record_commit(job, make_manifest(("max-sim",)), {"max-sim": 0.3}, None)
+    before = len(job.ledger.entries())
+
+    with pytest.raises(CommitError, match=f"#1 is not a tuning commit.*#{commit.seq}"):
+        propose_experiment(
+            job,
+            lambda: config(library, images),
+            hypothesis=Hypothesis(change="c", expectation="e"),
+            tuning_commit=1,
+            reason="r",
+        )
+
+    assert len(job.ledger.entries()) == before
+
+
+def test_old_records_without_tuning_commit_still_load(job: Job, library, images) -> None:
+    record = propose(job, config(library, images))
+    data = record.model_dump(mode="json")
+    del data["tuning_commit"]
+
+    old = ExperimentRecord.model_validate(data)
+
+    assert old.tuning_commit is None and old == record
 
 
 def test_a_full_lifecycle_moves_through_every_state(

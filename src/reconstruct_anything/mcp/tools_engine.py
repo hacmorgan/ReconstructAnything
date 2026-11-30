@@ -327,6 +327,14 @@ def register(server: MCPServer, services: Services) -> None:
         object_frame: Annotated[
             int | None, Field(ge=1, description="Object frame version to bound meshing with.")
         ] = None,
+        tuning_commit: Annotated[
+            int | None,
+            Field(
+                ge=1,
+                description="The tuning.committed ledger sequence number this experiment "
+                "follows; recorded with it.",
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Validate a configuration against the catalogue, record it as a proposed
         experiment with its hypothesis, list the stages it re-runs and estimate its cost.
@@ -345,5 +353,6 @@ def register(server: MCPServer, services: Services) -> None:
             dense_engine=dense_engine,
             mask_set=_mask_set(job, mask_set),
             object_frame=frame,
+            tuning_commit=tuning_commit,
         )
         return proposal_summary(services.job(job_id, read_only=True), proposal, frame)

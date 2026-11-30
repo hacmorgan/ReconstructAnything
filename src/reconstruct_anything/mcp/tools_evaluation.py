@@ -33,7 +33,13 @@ from pydantic import Field
 from ..alicevision import Mesh, PointCloud, read_ply_points, read_sfm_json
 from ..capture.sampling import DEFAULT_MAX_SIDE
 from ..capture.segmenter import live_engine_jobs
-from ..evaluation.dense_cloud import DEPTH_NODE, FusionError, fuse_run, fused_artefact
+from ..evaluation.dense_cloud import (
+    DEPTH_NODE,
+    FusedOutput,
+    FusionError,
+    fuse_run,
+    fused_artefact,
+)
 from ..evaluation.engine_comparison import record_engine_comparison
 from ..evaluation.evidence import (
     Artefact,
@@ -89,6 +95,7 @@ from ..experiments.experiment import HypothesisHeld, record_evaluation
 from ..job import Job
 from ..render.cameras import cameras_from_sfm
 from ..render.renderer import SceneRenderer
+from ..tuning.commit import committed_max_sim
 from .services import Services, image_result, known, tool_errors
 from .tools_capture import solve_sfm_json
 from .tools_experiments import ExperimentId
@@ -342,6 +349,12 @@ def fusable(located: Located) -> bool:
     )
 
 
+def committed_fused_cloud(job: Job, located: Located) -> FusedOutput:
+    """The run's fused cloud with the experiment's committed highest similarity cost, made
+    once (`fuse_run`); FusionError if it cannot be made."""
+    return fuse_run(located.run_dir, max_sim=committed_max_sim(job, located.id))
+
+
 def load_mesh(located: Located) -> tuple[Mesh, str]:
     mesh = read_run_mesh(located.outputs)
     if mesh is None:
@@ -426,7 +439,7 @@ def register(server: MCPServer, services: Services) -> None:
         artefacts = list(artefacts_from_outputs(job, located.outputs))
         if fuse and fusable(located):
             try:
-                artefacts.append(fused_artefact(job, fuse_run(located.run_dir)))
+                artefacts.append(fused_artefact(job, committed_fused_cloud(job, located)))
             except FusionError as err:
                 notes.append(f"no fused dense cloud: {err}")
         evidence = collect_evidence(
@@ -445,7 +458,8 @@ def register(server: MCPServer, services: Services) -> None:
         job: Job, located: Located, reason: str, *, refresh: bool = False, fuse: bool = True
     ) -> tuple[Evidence, list[str]]:
         """The experiment's bundle, collected first when there is none, it was measured
-        against another frame or solve, or it lacks the fused cloud a fusion can now make.
+        against another frame or solve, or it lacks the fused cloud a fusion can now make
+        (or its fused cloud predates the experiment's committed highest similarity cost).
         The notes say what was collected or why there is no fused cloud."""
         latest = latest_evidence(job, located.id)
         frame = frame_of(job, located, None)
@@ -456,14 +470,23 @@ def register(server: MCPServer, services: Services) -> None:
         if refresh or stale:
             return collect(job, located, reason, fuse=fuse)
         assert latest is not None
-        if fuse and fusable(located) and _fused(latest) is None:
-            try:
-                fuse_run(located.run_dir)
-            except FusionError as err:
-                return latest, [f"no fused dense cloud: {err}"]
-            evidence, notes = collect(job, located, reason, fuse=True)
-            return evidence, [*notes, "fused the run's depth maps into a dense cloud"]
-        return latest, []
+        if not (fuse and fusable(located)):
+            return latest, []
+        fused = _fused(latest)
+        max_sim = committed_max_sim(job, located.id)
+        if fused is not None and max_sim is None:
+            return latest, []
+        try:
+            made = fuse_run(located.run_dir, max_sim=max_sim)
+        except FusionError as err:
+            return latest, [f"no fused dense cloud: {err}"]
+        if fused is not None and fused.resolve(job).resolve() == made.path.resolve():
+            return latest, []
+        evidence, notes = collect(job, located, reason, fuse=True)
+        what = "fused the run's depth maps into a dense cloud"
+        if max_sim is not None:
+            what += f" with the committed highest similarity cost {max_sim:g}"
+        return evidence, [*notes, what]
 
     # --- object frames ---
 

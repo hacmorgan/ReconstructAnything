@@ -9,6 +9,7 @@ import pytest
 from mcp_client import McpClient, images_of, parsed, text_of
 from runs import FakeRunner
 from splat import SplatRenderer
+from tuning_manifest import make_manifest
 
 from reconstruct_anything.evaluation.dense_cloud import FusedOutput, FusionError, write_ply
 from reconstruct_anything.evaluation.evidence import latest_evidence
@@ -17,6 +18,7 @@ from reconstruct_anything.experiments import ExperimentState, get_experiment
 from reconstruct_anything.experiments._procs import try_gpu_lock, try_run_lock
 from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, build_server, tools_evaluation
+from reconstruct_anything.tuning.commit import record_commit
 
 HYPOTHESIS = {"change": "baseline", "expectation": "the object is reconstructed"}
 
@@ -608,3 +610,34 @@ def test_a_missing_fused_cloud_is_made_when_fusion_becomes_possible(
     assert "fused the run's depth maps into a dense cloud" in notes
     evidence = latest_evidence(_job(jobs_root, job_id), preview)
     assert "fused_dense_cloud:meshroom" in {a.key for a in evidence.artefacts}
+
+
+def test_evidence_fuses_with_the_committed_max_sim(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch, fake_scene
+) -> None:
+    asked: list[float | None] = []
+
+    def fuse(run_dir: Path, *, max_sim: float | None = None, **_) -> FusedOutput:
+        asked.append(max_sim)
+        path = run_dir / "evaluation" / f"fused_dense_cloud-{max_sim}.ply"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        points = fake_scene.points[:200]
+        write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
+        return FusedOutput(path, len(points), 0.01, 3, reused=False)
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+    sparse = _ran(client, job_id)
+    preview = _ran(client, job_id, stage="S2", parent=sparse)
+    client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    record_commit(
+        _job(jobs_root, job_id), make_manifest(("max-sim",), n=preview), {"max-sim": 0.3}, None
+    )
+
+    client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    assert asked[0] is None and set(asked[1:]) == {0.3}
+    evidence = latest_evidence(_job(jobs_root, job_id), preview)
+    (fused,) = [a for a in evidence.artefacts if a.role == "fused_dense_cloud"]
+    assert fused.path.endswith("fused_dense_cloud-0.3.ply")
+    again = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    assert again["evidence"] == evidence.version

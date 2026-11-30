@@ -21,8 +21,14 @@ default) keeps the redux capture's thin legs and tubes; two left a halo of float
 instruments (docs/devtools/spikes/2026-10-openmvs.md). The default voxel is 1.5 depth-map
 pixels at the median depth.
 
+**Highest similarity cost.** With `max_sim` (a tuning commit's fused-cloud setting), a sample
+is dropped before merging when its similarity cost in DepthMap's unfiltered `<viewId>_simMap.exr`
+(channel `Y`, on the filtered maps' pixel grid) is above `max_sim`. Lower costs are better
+matches. A non-finite cost counts as above.
+
 The cloud of a run is written once next to the run's other evaluation files and named by the
-digest of what made it (the node folders, voxel and support), so it is reused while they are.
+digest of what made it (the node folders, voxel, support and any `max_sim`), so it is reused
+while they are. Without `max_sim` the digest is the one clouds had before the setting existed.
 """
 
 from __future__ import annotations
@@ -47,11 +53,13 @@ from .evidence import Artefact
 from .outputs import OutputFormatError, run_folders
 
 DEPTH_SUFFIX = "_depthMap.exr"
+SIM_SUFFIX = "_simMap.exr"
 FUSED_DIR = "evaluation"
 DEFAULT_MIN_VIEWS = 3
 DEFAULT_VOXEL_PIXELS = 1.5
 FUSION_SCHEME = 1
 DEPTH_NODE = "DepthMapFilter_1"
+SIM_NODE = "DepthMap_1"
 IMAGES_NODE = "PrepareDenseScene_1"
 SFM_NODE = "ConvertSfMFormat_1"
 
@@ -202,6 +210,19 @@ def view_colours(
     return linear_to_srgb8(rgb[rows, cols])
 
 
+def _within_sim(depth: np.ndarray, sim_path: Path, max_sim: float) -> np.ndarray:
+    """`depth` with every pixel whose similarity cost is above `max_sim` cleared."""
+    if not sim_path.is_file():
+        raise FusionError(f"{sim_path} is missing: a highest similarity cost needs DepthMap's maps")
+    (sim,) = _read(sim_path, ("Y",))
+    if sim.shape != depth.shape:
+        raise FusionError(
+            f"{sim_path} is {sim.shape[1]}x{sim.shape[0]} but its filtered depth map is "
+            f"{depth.shape[1]}x{depth.shape[0]}"
+        )
+    return np.where(sim <= max_sim, depth, 0.0)
+
+
 def fuse_depth_maps(
     sfm: SfmData,
     depth_folder: Path,
@@ -209,15 +230,23 @@ def fuse_depth_maps(
     *,
     voxel: float | None = None,
     min_views: int = DEFAULT_MIN_VIEWS,
+    max_sim: float | None = None,
+    sim_folder: Path | None = None,
 ) -> FusedCloud:
-    """Fuse every registered view's filtered depth map (see the module docstring)."""
+    """Fuse every registered view's filtered depth map (see the module docstring); with
+    `max_sim`, only samples whose similarity cost in `sim_folder` is at most `max_sim`."""
     views = _depth_views(sfm, depth_folder)
     if not views:
         raise FusionError(f"no depth maps for the solve's registered views in {depth_folder}")
+    if max_sim is not None and sim_folder is None:
+        raise FusionError("a highest similarity cost needs the folder of DepthMap's maps")
     voxel = default_voxel(sfm, depth_folder) if voxel is None else voxel
     all_points, all_colors, all_views = [], [], []
     for k, view in enumerate(views):
         (depth,) = _read(depth_folder / f"{view.view_id}{DEPTH_SUFFIX}", ("Y",))
+        if max_sim is not None:
+            assert sim_folder is not None
+            depth = _within_sim(depth, sim_folder / f"{view.view_id}{SIM_SUFFIX}", max_sim)
         camera = DepthCamera.scaled(
             sfm.intrinsic(view.intrinsic_id), sfm.poses[view.pose_id], depth.shape[1]
         )
@@ -282,30 +311,46 @@ class FusedOutput:
 
 
 def fused_cloud_path(
-    run_dir: Path, folders: dict[str, Path], voxel: float | None, min_views: int
+    run_dir: Path,
+    folders: dict[str, Path],
+    voxel: float | None,
+    min_views: int,
+    *,
+    max_sim: float | None = None,
 ) -> Path:
-    identity = {
+    nodes = (DEPTH_NODE, IMAGES_NODE, SFM_NODE)
+    identity: dict[str, object] = {
         "scheme": FUSION_SCHEME,
-        "folders": {n: str(folders[n]) for n in (DEPTH_NODE, IMAGES_NODE, SFM_NODE)},
+        "folders": {n: str(folders[n]) for n in nodes},
         "voxel": voxel,
         "min_views": min_views,
     }
+    # Added only when set: clouds fused before max_sim existed keep their digest and are reused.
+    if max_sim is not None:
+        identity["folders"] = {n: str(folders[n]) for n in (*nodes, SIM_NODE)}
+        identity["max_sim"] = max_sim
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
     return run_dir / FUSED_DIR / f"fused_dense_cloud-{digest}.ply"
 
 
 def fuse_run(
-    run_dir: Path, *, voxel: float | None = None, min_views: int = DEFAULT_MIN_VIEWS
+    run_dir: Path,
+    *,
+    voxel: float | None = None,
+    min_views: int = DEFAULT_MIN_VIEWS,
+    max_sim: float | None = None,
 ) -> FusedOutput:
     """The fused cloud of the run in `run_dir`, made once; FusionError if it cannot be made.
 
     The node folders are the run's own (its plan) and must be SUCCESS: a cancelled or failed
-    DepthMapFilter leaves a partial set of maps, and a cloud of those must never be kept. A cloud
-    is reused only while the views that have depth maps are the ones it was fused from.
+    DepthMapFilter leaves a partial set of maps, and a cloud of those must never be kept. With
+    `max_sim`, DepthMap's folder must be SUCCESS too. A cloud is reused only while the views
+    that have depth maps are the ones it was fused from.
     """
     folders = run_folders(run_dir)
     problems = []
-    for node in (DEPTH_NODE, IMAGES_NODE, SFM_NODE):
+    nodes = (DEPTH_NODE, IMAGES_NODE, SFM_NODE)
+    for node in nodes if max_sim is None else (*nodes, SIM_NODE):
         if node not in folders:
             problems.append(f"no {node}")
             continue
@@ -322,7 +367,7 @@ def fuse_run(
     except OutputFormatError as err:
         raise FusionError(str(err)) from None
     present = tuple(v.view_id for v in _depth_views(sfm, folders[DEPTH_NODE]))
-    path = fused_cloud_path(run_dir, folders, voxel, min_views)
+    path = fused_cloud_path(run_dir, folders, voxel, min_views, max_sim=max_sim)
     meta = path.with_suffix(".json")
     if path.is_file() and meta.is_file():
         try:
@@ -334,23 +379,27 @@ def fuse_run(
         except (OSError, ValueError, KeyError, TypeError):
             pass  # remade below
     fused = fuse_depth_maps(
-        sfm, folders[DEPTH_NODE], folders[IMAGES_NODE], voxel=voxel, min_views=min_views
+        sfm,
+        folders[DEPTH_NODE],
+        folders[IMAGES_NODE],
+        voxel=voxel,
+        min_views=min_views,
+        max_sim=max_sim,
+        sim_folder=folders.get(SIM_NODE),
     )
     write_ply(path, fused.points, fused.colors)
-    write_atomic(
-        meta,
-        json.dumps(
-            {
-                "points": len(fused.points),
-                "samples": fused.samples,
-                "views": fused.views,
-                "view_ids": list(fused.view_ids),
-                "voxel": fused.voxel,
-                "min_views": min_views,
-                "scheme": FUSION_SCHEME,
-            }
-        ).encode(),
-    )
+    record: dict[str, object] = {
+        "points": len(fused.points),
+        "samples": fused.samples,
+        "views": fused.views,
+        "view_ids": list(fused.view_ids),
+        "voxel": fused.voxel,
+        "min_views": min_views,
+        "scheme": FUSION_SCHEME,
+    }
+    if max_sim is not None:
+        record["max_sim"] = max_sim
+    write_atomic(meta, json.dumps(record).encode())
     return FusedOutput(path, len(fused.points), fused.voxel, min_views, reused=False)
 
 

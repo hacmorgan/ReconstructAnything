@@ -4,6 +4,7 @@ import pytest
 from mcp_client import McpClient
 from pruning_job import queue
 from synthetic_scene import synthetic_scene
+from tuning_manifest import make_manifest
 
 from reconstruct_anything.evaluation.object_frame import (
     CameraRays,
@@ -17,6 +18,7 @@ from reconstruct_anything.evaluation.outputs import SFM_JSON_NODE
 from reconstruct_anything.experiments import ExperimentState, get_experiment
 from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services
+from reconstruct_anything.tuning.commit import record_commit
 
 HYPOTHESIS = {"change": "baseline", "expectation": "every camera registers"}
 
@@ -91,6 +93,44 @@ def test_propose_records_and_estimates_but_never_runs(
         "agent",
         "start with the sparse stage",
     )
+
+
+def test_propose_experiment_records_tuning_commit(
+    client: McpClient, job_id: str, jobs_root: Path
+) -> None:
+    commit = record_commit(
+        Job.open(jobs_root, job_id), make_manifest(("max-sim",)), {"max-sim": 0.3}, None
+    )
+
+    proposed = client.ok(
+        "propose_experiment",
+        job_id=job_id,
+        stage="S1",
+        tuning_commit=commit.seq,
+        reason=f"tuning commit #{commit.seq}",
+        **HYPOTHESIS,
+    )
+
+    record = get_experiment(Job.open(jobs_root, job_id), proposed["experiment"]).record
+    assert record.tuning_commit == commit.seq
+
+
+def test_propose_experiment_refuses_a_non_commit_seq(
+    client: McpClient, job_id: str, jobs_root: Path
+) -> None:
+    job = Job.open(jobs_root, job_id)
+    text = client.error(
+        "propose_experiment", job_id=job_id, stage="S1", tuning_commit=1, reason="r", **HYPOTHESIS
+    )
+    assert "#1 is not in this job: it has no tuning commits" in text
+
+    first = record_commit(job, make_manifest(("max-sim",)), {"max-sim": 0.3}, None)
+    second = record_commit(job, make_manifest(("max-sim",)), {"max-sim": 0.2}, None)
+    text = client.error(
+        "propose_experiment", job_id=job_id, stage="S1", tuning_commit=1, reason="r", **HYPOTHESIS
+    )
+    assert f"its latest are #{second.seq}, #{first.seq}" in text
+    assert not any(e.action == "experiment.proposed" for e in job.ledger.entries())
 
 
 def test_a_child_lists_the_stages_it_reruns_and_a_repeat_is_flagged(

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from mcp_client import McpClient, images_of, parsed, text_of
 from runs import FakeRunner
+from tuning_manifest import make_manifest
 
 from reconstruct_anything.deliverables import DELIVERABLES, check_deliverables, latest_deliverables
 from reconstruct_anything.evaluation.dense_cloud import FusedOutput, write_ply
@@ -11,6 +12,7 @@ from reconstruct_anything.job import Job
 from reconstruct_anything.mcp import Services, tools_evaluation, tools_report
 from reconstruct_anything.storage.policy import check_disk
 from reconstruct_anything.storage.retention import retention
+from reconstruct_anything.tuning.commit import record_commit
 
 HYPOTHESIS = {"change": "baseline", "expectation": "the object is reconstructed"}
 FEATURES = {"path": "FeatureExtraction.maxNbFeatures", "value": 5000, "reason": "r"}
@@ -109,6 +111,49 @@ def test_deliverables_need_the_frames_solve_and_outputs(
         "cut_deliverables", job_id=job_id, experiments=[preview], targets=["object", 9], reason="r"
     )
     assert "targets [9] are not in object frame 1; its targets: object" in text
+
+
+def test_a_cut_follows_a_tuning_commit_with_its_distance(
+    client: McpClient, job_id: str, jobs_root: Path, fused
+) -> None:
+    _, preview = _framed(client, job_id)
+    commit = record_commit(
+        Job.open(jobs_root, job_id),
+        make_manifest(("cloud-distance",), n=preview),
+        {"cloud-distance": 0.05},
+        None,
+    )
+
+    done = client.ok(
+        "cut_deliverables",
+        job_id=job_id,
+        experiments=[preview],
+        tuning_commit=commit.seq,
+        reason=f"tuning commit #{commit.seq}",
+        show=False,
+    )
+
+    assert done["tuning_commit"] == commit.seq and done["max_cloud_distance"] == 0.05
+    recorded = latest_deliverables(Job.open(jobs_root, job_id))
+    assert recorded is not None and recorded.tuning_commit == commit.seq
+    (mesh,) = [s for s in recorded.sources if s.artefact.role == "mesh"]
+    assert mesh.reference is not None and mesh.reference.role == "fused_dense_cloud"
+
+
+def test_a_cut_refuses_a_sequence_number_that_is_not_a_commit(
+    client: McpClient, job_id: str, jobs_root: Path, fused
+) -> None:
+    _, preview = _framed(client, job_id)
+    commit = record_commit(
+        Job.open(jobs_root, job_id), make_manifest(("max-sim",), n=preview), {"max-sim": 0.3}, None
+    )
+
+    text = client.error(
+        "cut_deliverables", job_id=job_id, experiments=[preview], tuning_commit=1, reason="r"
+    )
+
+    assert "#1 is not a tuning commit" in text and f"#{commit.seq}" in text
+    assert latest_deliverables(Job.open(jobs_root, job_id)) is None
 
 
 def test_a_draft_report_is_written_and_readable_as_a_resource(

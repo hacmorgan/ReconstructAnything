@@ -4,8 +4,13 @@
 entry holds everything `commits` needs to rebuild the `Commit`, so nothing else is stored.
 """
 
+from __future__ import annotations
+
+import math
+import numbers
 from collections.abc import Mapping
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
@@ -13,7 +18,10 @@ from reconstruct_anything.engine.pipeline_config import Override
 from reconstruct_anything.job import Job
 
 from .knobs import Kind, StoppingPoint, Target, knob
-from .package import Manifest
+
+if TYPE_CHECKING:
+    # Imported lazily: experiments import this module, and the package module imports them.
+    from .package import Manifest
 
 TUNING_COMMITTED = "tuning.committed"
 _REASON = "chosen in the tuning viewer"
@@ -70,6 +78,11 @@ def _validated(manifest: Manifest, values: Mapping[str, float]) -> tuple[Committ
                 f"{knob_id!r} is not a knob of this package; its knobs are {', '.join(shown)}"
             )
         spec = knob(knob_id)
+        # bool is an int, and NaN or inf fail int() with a library error, not a refusal.
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise CommitError(f"{knob_id} needs a number, not {value!r}")
+        if not math.isfinite(value):
+            raise CommitError(f"{knob_id} needs a finite number, not {value}")
         if spec.integer and float(value) != int(value):
             raise CommitError(f"{knob_id} needs a whole number, not {value}")
         if not info.minimum <= value <= info.maximum:
@@ -142,6 +155,24 @@ def commits(job: Job, experiment: int | None = None) -> tuple[Commit, ...]:
         if e.action == TUNING_COMMITTED
     )
     return tuple(c for c in found if experiment is None or c.experiment == experiment)
+
+
+_LATEST_SHOWN = 5
+
+
+def commit_by_seq(job: Job, seq: int) -> Commit:
+    """The commit recorded at ledger sequence number `seq`; CommitError naming the latest
+    commits when `seq` is not a `tuning.committed` entry of this job."""
+    found = commits(job)
+    for commit in found:
+        if commit.seq == seq:
+            return commit
+    if not found:
+        raise CommitError(f"tuning commit #{seq} is not in this job: it has no tuning commits")
+    latest = ", ".join(f"#{c.seq}" for c in reversed(found[-_LATEST_SHOWN:]))
+    raise CommitError(
+        f"tuning commit #{seq} is not a tuning commit of this job; its latest are {latest}"
+    )
 
 
 def committed_max_sim(job: Job, experiment: int) -> float | None:

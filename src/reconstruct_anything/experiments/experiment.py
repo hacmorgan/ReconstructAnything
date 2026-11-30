@@ -62,6 +62,7 @@ from ..job import (
     NotRecordedError,
 )
 from ..job.ledger import LedgerCorruptError
+from ..tuning.commit import commit_by_seq
 
 _MODEL_CONFIG = ConfigDict(
     frozen=True, extra="forbid", ser_json_timedelta="float", revalidate_instances="always"
@@ -252,6 +253,8 @@ class ExperimentRecord(BaseModel):
     # image paths only, so content identity is what shows a re-curated image at the same path.
     image_sha256: tuple[tuple[str, str], ...]
     estimate: CostEstimate | None = None
+    # The `tuning.committed` ledger entry this experiment follows.
+    tuning_commit: PositiveInt | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
@@ -645,18 +648,22 @@ def propose_experiment(
     hypothesis: Hypothesis,
     parent: int | None = None,
     estimate: CostEstimate | None = None,
+    tuning_commit: int | None = None,
     actor: Actor = "agent",
     reason: str,
 ) -> ExperimentRecord:
     """Record a new experiment in state proposed. Never runs anything (spec 6).
 
     `configure` is called while the job lock is held, as `configure_for_job` requires, e.g.
-    `lambda: configure_for_job(job, stage, composed, selection="all")`.
+    `lambda: configure_for_job(job, stage, composed, selection="all")`. A `tuning_commit` must
+    be the sequence number of a `tuning.committed` entry (CommitError otherwise).
     """
     with job.locked():
         job.check_current()
         if parent is not None:
             get_experiment(job, parent)
+        if tuning_commit is not None:
+            commit_by_seq(job, tuning_commit)
         configuration = configure()
         images = _image_identity(job, configuration)
         created_at = job.clock()
@@ -670,15 +677,13 @@ def propose_experiment(
                 configuration=configuration,
                 image_sha256=images,
                 estimate=estimate,
+                tuning_commit=tuning_commit,
             )
 
-        return EXPERIMENTS.record_next(
-            job,
-            build,
-            actor=actor,
-            reason=reason,
-            details={"parent": parent, "fingerprint": configuration.fingerprint},
-        )
+        details: dict[str, Any] = {"parent": parent, "fingerprint": configuration.fingerprint}
+        if tuning_commit is not None:
+            details["tuning_commit"] = tuning_commit
+        return EXPERIMENTS.record_next(job, build, actor=actor, reason=reason, details=details)
 
 
 def check_transition(experiment: Experiment, target: ExperimentState) -> None:

@@ -32,7 +32,10 @@ The same lines apply to every source, so a cloud and a mesh of one target are cu
 **Outputs** are written once under the job (`deliverables/<version>/<label>/`), in the SfM frame
 (Meshroom's OBJ meshes are flipped back), and recorded as a versioned document. Clouds are
 binary PLY. Meshes are OBJ with only the faces whose three corners are kept, their UVs and
-materials; a textured mesh gets its own folder with an opaque MTL (`d 1.0`: OpenMVS writes
+materials. With `max_cloud_distance` (a tuning commit's cut setting) a face is also kept only
+when its centroid is within that distance of the mesh's reference cloud: the fused cloud for a
+Meshroom mesh, OpenMVS's dense cloud for an OpenMVS one. Clouds are not filtered by it. A
+textured mesh gets its own folder with an opaque MTL (`d 1.0`: OpenMVS writes
 `Tr 1`, which some viewers read as fully transparent) and the textures its kept materials use,
 hard-linked where the filesystem allows. A source whose MTL or textures cannot be used is cut
 untextured, with a note.
@@ -69,6 +72,7 @@ from .render.cameras import Vec3, as_vec3
 from .storage.policy import StoragePolicy, check_disk, format_bytes
 from .storage.retention import retention
 from .storage.usage import job_usage
+from .tuning.scores import cloud_distance
 
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
@@ -109,6 +113,9 @@ class CutParams(BaseModel):
     angle_step_deg: float = Field(default=1.0, gt=0, le=15)
     refine_step_deg: float = Field(default=0.05, gt=0, le=1)
     preview_side: int = Field(default=768, ge=128, le=2048)
+    # A mesh face is kept only within this distance of its reference cloud (centroid to
+    # nearest point); None keeps every face.
+    max_cloud_distance: float | None = Field(default=None, gt=0)
 
 
 # --- records --------------------------------------------------------------------------------
@@ -121,6 +128,8 @@ class SourceRef(BaseModel):
 
     experiment: PositiveInt
     artefact: Artefact
+    # The cloud a mesh's faces were measured against, when the cut had a max_cloud_distance.
+    reference: Artefact | None = None
 
     @property
     def stem(self) -> str:
@@ -188,6 +197,8 @@ class DeliverableSet(BaseModel):
     # Plan view of every source's points by unit, with the separating lines.
     overview: FileRef
     notes: tuple[str, ...] = ()
+    # The `tuning.committed` ledger entry this cut follows.
+    tuning_commit: PositiveInt | None = None
 
 
 DELIVERABLES = DocumentStore.versioned(
@@ -220,14 +231,17 @@ def check_deliverables(job: Job, recorded: DeliverableSet) -> tuple[str, ...]:
                 if problem:
                     problems.append(f"{deliverable.label}: {problem}")
     state = retention(job)
-    for source in recorded.sources:
-        if source.artefact.problem(job) is None:
+    read = [s.artefact for s in recorded.sources]
+    read += [s.reference for s in recorded.sources if s.reference is not None]
+    for artefact in dict.fromkeys(read):
+        problem = artefact.problem(job)
+        if problem is None:
             continue
-        note = state.removed_note(source.artefact.path)
+        note = state.removed_note(artefact.path)
         if note:
-            problems.append(f"source {source.artefact.path} was {note} (the cuts are kept)")
+            problems.append(f"source {artefact.path} was {note} (the cuts are kept)")
         else:
-            problems.append(f"source {source.artefact.problem(job)}")
+            problems.append(f"source {problem}")
     return tuple(problems)
 
 
@@ -670,6 +684,8 @@ class Source:
     role: SourceRole
     engine: str
     path: Path
+    # A mesh's reference cloud for `CutParams.max_cloud_distance`, in the SfM frame.
+    reference: Path | None = None
 
     @property
     def mesh_frame(self) -> MeshFrame:
@@ -683,15 +699,21 @@ class _Loaded:
     points: np.ndarray
     colors: np.ndarray | None = None
     mesh: Mesh | None = None
+    # Per face: within max_cloud_distance of the reference cloud; None when not filtered.
+    near: np.ndarray | None = None
 
 
-def _load(job: Job, source: Source) -> _Loaded:
+def _missing(job: Job, path: Path) -> str | None:
+    root = job.paths.root.resolve()
+    resolved = path.resolve()
+    return retention(job).removed_note(
+        resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else str(path)
+    )
+
+
+def _load(job: Job, source: Source, max_cloud_distance: float | None = None) -> _Loaded:
     if not source.path.is_file():
-        note = retention(job).removed_note(
-            source.path.resolve().relative_to(job.paths.root.resolve()).as_posix()
-            if source.path.resolve().is_relative_to(job.paths.root.resolve())
-            else str(source.path)
-        )
+        note = _missing(job, source.path)
         raise DeliverableError(
             f"experiment {source.experiment}'s {source.role} {source.path} "
             + (f"was {note}" if note else "is missing")
@@ -709,7 +731,36 @@ def _load(job: Job, source: Source) -> _Loaded:
         )
     except OutputFormatError as err:
         raise DeliverableError(str(err)) from None
-    return _Loaded(ref, source.path, mesh.vertices, mesh=mesh)
+    if max_cloud_distance is None:
+        return _Loaded(ref, source.path, mesh.vertices, mesh=mesh)
+    reference, cloud = _reference(job, source)
+    near = cloud_distance(mesh.vertices, mesh.faces, cloud) <= max_cloud_distance
+    ref = ref.model_copy(update={"reference": reference})
+    return _Loaded(ref, source.path, mesh.vertices, mesh=mesh, near=near)
+
+
+def _reference(job: Job, source: Source) -> tuple[Artefact, np.ndarray]:
+    what = "fused cloud" if source.engine == "meshroom" else "dense cloud"
+    path = source.reference
+    if path is None:
+        raise DeliverableError(
+            f"experiment {source.experiment}'s {source.role} has no reference cloud (its "
+            f"{what}) to measure max_cloud_distance against"
+        )
+    if not path.is_file():
+        note = _missing(job, path)
+        raise DeliverableError(
+            f"experiment {source.experiment}'s reference cloud {path} "
+            + (f"was {note}" if note else "is missing")
+        )
+    role: SourceRole = "fused_dense_cloud" if source.engine == "meshroom" else "dense_cloud"
+    try:
+        points = read_ply_points(path).points
+    except OutputFormatError as err:
+        raise DeliverableError(str(err)) from None
+    if len(points) == 0:
+        raise DeliverableError(f"experiment {source.experiment}'s reference cloud {path} is empty")
+    return Artefact.of(job, role, path, engine=source.engine), points
 
 
 # --- writing --------------------------------------------------------------------------------
@@ -1058,6 +1109,7 @@ class PreparedCut:
     deliverables: tuple[_Planned, ...]
     overview: tuple[str, str]
     notes: tuple[str, ...]
+    tuning_commit: int | None = None
 
 
 _PREVIEW_BYTES = 8 << 20
@@ -1102,11 +1154,13 @@ def prepare_cut(
     params: CutParams | None = None,
     *,
     policy: StoragePolicy | None = None,
+    tuning_commit: int | None = None,
 ) -> PreparedCut:
     """Cut every source to each requested target (or touching group) into a staging folder.
 
-    Sources must be of the frame's solve: the caller checks that (by experiment). With a
-    `policy`, refused when the cut's upper-bound size would break the disk floor or quota."""
+    Sources must be of the frame's solve: the caller checks that (by experiment), and that
+    `tuning_commit` is a commit of the job. With a `policy`, refused when the cut's upper-bound
+    size would break the disk floor or quota."""
     params = params or CutParams()
     known = frame_targets(frame)
     unknown = [t for t in requested if t not in known]
@@ -1118,7 +1172,7 @@ def prepare_cut(
     if not sources:
         raise DeliverableError("no sources to cut: name experiments with clouds or meshes")
     try:
-        loaded = [_load(job, s) for s in sources]
+        loaded = [_load(job, s, params.max_cloud_distance) for s in sources]
     except FileNotFoundError as err:
         raise DeliverableError(
             f"a source went while it was read ({err.filename}); it may have been pruned "
@@ -1168,6 +1222,12 @@ def prepare_cut(
         shutil.rmtree(staging, ignore_errors=True)
         raise
     notes = [f"floor removed up to {cut:.4g} above the floor"]
+    for source in loaded:
+        if source.near is not None:
+            notes.append(
+                f"{source.ref.stem}: {int((~source.near).sum())} of {len(source.near)} faces "
+                f"farther than {params.max_cloud_distance:g} from its reference cloud dropped"
+            )
     return PreparedCut(
         staging=staging,
         frame=frame,
@@ -1178,6 +1238,7 @@ def prepare_cut(
         deliverables=tuple(planned),
         overview=_relative(staging, overview_path),
         notes=tuple(notes),
+        tuning_commit=tuning_commit,
     )
 
 
@@ -1221,6 +1282,8 @@ def _cut_unit(
         else:
             mesh = source.mesh
             keep_faces = keep[mesh.faces].all(axis=1)
+            if source.near is not None:
+                keep_faces &= source.near
             if not keep_faces.any():
                 notes.append(f"{stem}: no faces inside the cut")
                 continue
@@ -1352,6 +1415,7 @@ def record_cut(job: Job, prepared: PreparedCut, *, actor: Actor, reason: str) ->
             deliverables=deliverables,
             overview=_ref(folder, prepared.overview),
             notes=prepared.notes,
+            tuning_commit=prepared.tuning_commit,
         )
 
     try:
@@ -1364,6 +1428,7 @@ def record_cut(job: Job, prepared: PreparedCut, *, actor: Actor, reason: str) ->
                 "frame_version": prepared.frame.version,
                 "targets": [target_label(t) for t in prepared.requested],
                 "experiments": sorted({s.experiment for s in prepared.sources}),
+                "tuning_commit": prepared.tuning_commit,
             },
         )
     finally:
@@ -1379,11 +1444,11 @@ def cut_deliverables(
     *,
     actor: Actor = "agent",
     reason: str,
+    tuning_commit: int | None = None,
 ) -> DeliverableSet:
     """`prepare_cut` then `record_cut` with the same handle."""
-    return record_cut(
-        job, prepare_cut(job, frame, sources, requested, params), actor=actor, reason=reason
-    )
+    prepared = prepare_cut(job, frame, sources, requested, params, tuning_commit=tuning_commit)
+    return record_cut(job, prepared, actor=actor, reason=reason)
 
 
 _SHEET_GUTTER = 4

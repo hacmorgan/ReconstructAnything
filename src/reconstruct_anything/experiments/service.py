@@ -441,6 +441,7 @@ class ExperimentService:
         dense_engine: DenseEngine = "meshroom",
         mask_set: MaskSet | None = None,
         object_frame: ObjectFrame | None = None,
+        tuning_commit: int | None = None,
     ) -> Proposal:
         """Validate, estimate and record an experiment. Never runs anything (spec 6).
 
@@ -492,6 +493,7 @@ class ExperimentService:
             hypothesis=hypothesis,
             parent=parent,
             estimate=estimated.estimate,
+            tuning_commit=tuning_commit,
             reason=reason,
         )
         if parent is None:

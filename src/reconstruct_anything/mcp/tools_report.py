@@ -38,8 +38,9 @@ from ..report import ExperimentNote, ReportContent, check_content, write_report
 from ..storage.policy import format_bytes
 from ..storage.prune import EndedJob, end_job
 from ..storage.retention import StopReason
+from ..tuning.commit import commit_by_seq, committed_max_sim, follow_ups
 from .services import Services, image_result, known, tool_errors
-from .tools_evaluation import Located, locate
+from .tools_evaluation import Located, committed_fused_cloud, fusable, locate
 from .tools_experiments import ExperimentId
 from .tools_job import JobId, Reason
 from .tools_storage import plan_summary
@@ -91,23 +92,55 @@ def _frame(job: Job, version: int | None) -> ObjectFrame:
     return OBJECT_FRAMES.load(job, version)
 
 
-def _sources(job: Job, located: Located, roles: tuple[SourceRole, ...]) -> list[Source]:
+def _fused_cloud(job: Job, located: Located, *, make: bool) -> Path | None:
+    """The fused cloud the agent sees in evidence. With a committed highest similarity cost it
+    is the cloud fused with it, made here if need be, so a cut never uses an older cloud."""
+    if committed_max_sim(job, located.id) is None:
+        evidence = latest_evidence(job, located.id)
+        fused = next(
+            (a for a in (evidence.artefacts if evidence else ()) if a.role == "fused_dense_cloud"),
+            None,
+        )
+        if fused is not None or not make:
+            return None if fused is None else fused.resolve(job)
+    if not fusable(located):
+        return None
+    return committed_fused_cloud(job, located).path
+
+
+def _reference(job: Job, located: Located) -> Path:
+    if located.outputs.engine == "meshroom":
+        path = _fused_cloud(job, located, make=True)
+        what = "fused cloud (a finished Meshroom dense run's depth maps)"
+    else:
+        path = located.outputs.dense_cloud_ply
+        what = "dense cloud (scene_dense.ply)"
+    if path is None:
+        raise ToolError(
+            f"experiment {located.id}'s meshes need its {what} to measure max_cloud_distance "
+            "against, and it has none"
+        )
+    return path
+
+
+def _sources(
+    job: Job, located: Located, roles: tuple[SourceRole, ...], *, measured: bool = False
+) -> list[Source]:
+    """The experiment's outputs to cut; with `measured`, each mesh with its reference cloud."""
     outputs = located.outputs
     found: list[Source] = []
-    evidence = latest_evidence(job, located.id)
-    fused = next(
-        (a for a in (evidence.artefacts if evidence else ()) if a.role == "fused_dense_cloud"),
-        None,
-    )
+    fused = _fused_cloud(job, located, make=False) if "fused_dense_cloud" in roles else None
     candidates: list[tuple[SourceRole, str, Path | None]] = [
-        ("fused_dense_cloud", "meshroom", fused.resolve(job) if fused else None),
+        ("fused_dense_cloud", "meshroom", fused),
         ("dense_cloud", outputs.engine, outputs.dense_cloud_ply),
         ("mesh", outputs.engine, outputs.mesh),
         ("textured_mesh", outputs.engine, outputs.textured_mesh),
     ]
     for role, engine, path in candidates:
         if role in roles and path is not None:
-            found.append(Source(located.id, role, engine, path))
+            mesh = role in ("mesh", "textured_mesh")
+            reference = _reference(job, located) if measured and mesh else None
+            found.append(Source(located.id, role, engine, path, reference=reference))
     return found
 
 
@@ -117,6 +150,8 @@ def deliverables_summary(job: Job, recorded: DeliverableSet) -> dict[str, Any]:
         "folder": recorded.folder,
         "frame_version": recorded.frame_version,
         "floor_cut": round(recorded.floor_cut, 5),
+        "max_cloud_distance": recorded.params.max_cloud_distance,
+        "tuning_commit": recorded.tuning_commit,
         "overview": recorded.overview.path,
         "deliverables": [
             {
@@ -200,6 +235,23 @@ def register(server: MCPServer, services: Services) -> None:
                 "(when a cut misses parts outside the sparse box).",
             ),
         ] = 0.0,
+        max_cloud_distance: Annotated[
+            float | None,
+            Field(
+                gt=0,
+                description="Keep a mesh face only when its centroid is this close to the "
+                "reference cloud (a Meshroom mesh's fused cloud, an OpenMVS mesh's dense "
+                "cloud). Default: the tuning commit's cut setting, if any; else no filter.",
+            ),
+        ] = None,
+        tuning_commit: Annotated[
+            int | None,
+            Field(
+                ge=1,
+                description="The tuning.committed ledger sequence number this cut follows; "
+                "recorded with the deliverables.",
+            ),
+        ] = None,
         show: Annotated[
             bool, Field(description="Show one sheet of the cuts (one image from the budget).")
         ] = True,
@@ -212,6 +264,10 @@ def register(server: MCPServer, services: Services) -> None:
         each file's dimensions and top-above-floor height (model units) and its previews."""
         job = services.job(job_id, read_only=True)
         frame = _frame(job, frame_version)
+        if tuning_commit is not None:
+            committed = follow_ups(commit_by_seq(job, tuning_commit)).cut
+            if max_cloud_distance is None:
+                max_cloud_distance = committed.get("max_cloud_distance")
         sources: list[Source] = []
         for experiment in dict.fromkeys(experiments):
             located = locate(job, experiment)
@@ -220,7 +276,7 @@ def register(server: MCPServer, services: Services) -> None:
                     f"experiment {experiment} is of another solve than object frame "
                     f"{frame.version} ({frame.derived_from}); cut it with a frame of its own solve"
                 )
-            found = _sources(job, located, roles)
+            found = _sources(job, located, roles, measured=max_cloud_distance is not None)
             if not found:
                 raise ToolError(
                     f"experiment {experiment} has none of {', '.join(roles)} (a fused cloud "
@@ -228,7 +284,13 @@ def register(server: MCPServer, services: Services) -> None:
                 )
             sources.extend(found)
         prepared = prepare_cut(
-            job, frame, sources, targets, CutParams(margin=margin), policy=services.policy
+            job,
+            frame,
+            sources,
+            targets,
+            CutParams(margin=margin, max_cloud_distance=max_cloud_distance),
+            policy=services.policy,
+            tuning_commit=tuning_commit,
         )
         recorded = record_cut(services.job(job_id), prepared, actor="agent", reason=reason)
         summary = deliverables_summary(job, recorded)

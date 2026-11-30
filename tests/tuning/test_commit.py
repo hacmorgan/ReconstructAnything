@@ -8,6 +8,7 @@ from reconstruct_anything.job import Job
 from reconstruct_anything.tuning.commit import (
     TUNING_COMMITTED,
     CommitError,
+    commit_by_seq,
     commits,
     committed_max_sim,
     follow_ups,
@@ -108,3 +109,26 @@ def test_committed_max_sim_is_the_latest(job, dense):
     record_commit(job, dense, {"max-sim": 0.2}, None)
     assert committed_max_sim(job, 1) == 0.2
     assert committed_max_sim(job, 2) is None
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("knob_id", ["min-consistent-cams", "max-sim"])
+def test_non_finite_values_are_refused(job, dense, knob_id, value):
+    with pytest.raises(CommitError, match="finite"):
+        record_commit(job, dense, {knob_id: value}, None)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_bools_are_refused(job, dense, value):
+    with pytest.raises(CommitError, match="number"):
+        record_commit(job, dense, {"min-consistent-cams": value}, None)
+
+
+def test_commit_by_seq_finds_a_commit_and_names_the_latest_otherwise(job, dense):
+    with pytest.raises(CommitError, match="no tuning commits"):
+        commit_by_seq(job, 1)
+    first = record_commit(job, dense, {"max-sim": 0.4}, None)
+    second = record_commit(job, dense, {"max-sim": 0.2}, None)
+    assert commit_by_seq(job, second.seq) == second
+    with pytest.raises(CommitError, match=f"#{second.seq}, #{first.seq}"):
+        commit_by_seq(job, 1)

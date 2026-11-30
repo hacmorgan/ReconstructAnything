@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from reconstruct_anything.evaluation.dense_cloud import (
     fuse_depth_maps,
     fuse_run,
     fused_artefact,
+    fused_cloud_path,
     view_colours,
     voxel_merge,
 )
@@ -156,14 +158,38 @@ def test_no_depth_maps_is_an_error(solve: Solve, tmp_path: Path) -> None:
         fuse_depth_maps(read_sfm_json(solve.sfm_json), tmp_path / "empty", tmp_path / "empty")
 
 
-def fused_run(solve: Solve, tmp_path: Path, depth_state: str = "SUCCESS") -> tuple[Path, dict]:
-    """A run dir whose plan names finished DepthMapFilter, PrepareDenseScene and convert folders."""
+def sim_maps(solve: Solve, folder: Path, high: float = 0.5) -> int:
+    """DepthMap_1 similarity maps on the depth maps' grid: 0 in each map's left half and `high`
+    in its right half. Returns how many valid depth pixels lie in the left halves."""
+    sfm = read_sfm_json(solve.sfm_json)
+    plane = Plane(solve.scene)
+    folder.mkdir(parents=True, exist_ok=True)
+    left = 0
+    for view in sfm.registered:
+        intrinsic = sfm.intrinsic(view.intrinsic_id)
+        w, h = intrinsic.width // DOWNSCALE, intrinsic.height // DOWNSCALE
+        sim = np.zeros((h, w))
+        sim[:, w // 2 :] = high
+        write_exr(folder / f"{view.view_id}_simMap.exr", {"Y": sim})
+        depth = plane.ray_depths(DepthCamera.scaled(intrinsic, sfm.poses[view.pose_id], w), w, h)
+        left += int((depth[:, : w // 2] > 0).sum())
+    return left
+
+
+def fused_run(
+    solve: Solve, tmp_path: Path, depth_state: str = "SUCCESS", *, sims: bool = False
+) -> tuple[Path, dict]:
+    """A run dir whose plan names finished DepthMapFilter, PrepareDenseScene and convert folders
+    (and DepthMap's similarity maps with `sims`)."""
     cache = tmp_path / "cache"
     folders = {
         "DepthMapFilter_1": cache / "DepthMapFilter" / "a",
         "PrepareDenseScene_1": cache / "PrepareDenseScene" / "b",
         "ConvertSfMFormat_1": cache / "ConvertSfMFormat" / "c",
     }
+    if sims:
+        folders["DepthMap_1"] = cache / "DepthMap" / "d"
+        sim_maps(solve, folders["DepthMap_1"])
     depth_maps(solve, folders["DepthMapFilter_1"], folders["PrepareDenseScene_1"])
     folders["ConvertSfMFormat_1"].mkdir(parents=True)
     (folders["ConvertSfMFormat_1"] / "sfm.json").write_bytes(solve.sfm_json.read_bytes())
@@ -227,6 +253,58 @@ def test_a_cloud_of_other_views_is_not_reused(solve: Solve, tmp_path: Path) -> N
     assert not again.reused and again.path == first.path
     meta = json.loads(again.path.with_suffix(".json").read_text())
     assert view not in meta["view_ids"]
+
+
+def test_max_sim_drops_samples_and_changes_identity(solve: Solve, tmp_path: Path) -> None:
+    run_dir, folders = fused_run(solve, tmp_path, sims=True)
+    left = sim_maps(solve, tmp_path / "unused")
+
+    plain = fuse_run(run_dir)
+    strict = fuse_run(run_dir, max_sim=0.2)
+    loose = fuse_run(run_dir, max_sim=0.6)
+
+    assert len({plain.path, strict.path, loose.path}) == 3
+    plain_meta = json.loads(plain.path.with_suffix(".json").read_text())
+    strict_meta = json.loads(strict.path.with_suffix(".json").read_text())
+    loose_meta = json.loads(loose.path.with_suffix(".json").read_text())
+    assert strict_meta["samples"] == left < plain_meta["samples"]
+    assert loose_meta["samples"] == plain_meta["samples"]
+    assert strict_meta["max_sim"] == 0.2 and "max_sim" not in plain_meta
+    assert strict.points < plain.points
+    assert fuse_run(run_dir, max_sim=0.2).reused
+
+
+def test_no_max_sim_keeps_the_old_identity(solve: Solve, tmp_path: Path) -> None:
+    run_dir, folders = fused_run(solve, tmp_path, sims=True)
+    identity = {
+        "scheme": 1,
+        "folders": {
+            n: str(folders[n])
+            for n in ("DepthMapFilter_1", "PrepareDenseScene_1", "ConvertSfMFormat_1")
+        },
+        "voxel": None,
+        "min_views": 3,
+    }
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    old = run_dir / "evaluation" / f"fused_dense_cloud-{digest}.ply"
+
+    assert fused_cloud_path(run_dir, folders, None, 3) == old
+    assert fused_cloud_path(run_dir, folders, None, 3, max_sim=None) == old
+    assert fuse_run(run_dir).path == old
+
+
+def test_max_sim_without_the_similarity_maps_is_an_error(solve: Solve, tmp_path: Path) -> None:
+    run_dir, _ = fused_run(solve, tmp_path)
+    with pytest.raises(FusionError, match="DepthMap_1"):
+        fuse_run(run_dir, max_sim=0.2)
+
+    sfm = read_sfm_json(solve.sfm_json)
+    depth_maps(solve, tmp_path / "depth")
+    (tmp_path / "sims").mkdir()
+    with pytest.raises(FusionError, match="_simMap.exr"):
+        fuse_depth_maps(
+            sfm, tmp_path / "depth", tmp_path / "depth", max_sim=0.2, sim_folder=tmp_path / "sims"
+        )
 
 
 def test_the_fused_cloud_is_an_evidence_artefact(tmp_path: Path) -> None:
