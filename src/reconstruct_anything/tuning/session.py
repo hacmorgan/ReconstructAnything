@@ -1,0 +1,325 @@
+"""The tuning session: a loopback web server for one package, which takes one commit or cancel.
+
+**Safe on the network.** The server binds 127.0.0.1 only; the user reaches it over `ssh -L`.
+Every route needs the session's token, as the `token` query parameter or the `X-Tuning-Token`
+header. It serves the viewer page, two allow-listed scripts, the package's manifest and its
+arrays file, and nothing else on disk.
+
+**One outcome.** A commit (`record_commit`, the only job write) or a cancel ends the session,
+and one lock serialises them, so a race records at most one. Once the session is not open,
+`GET /` serves a "session ended" page, `POST /commit` answers 409 and every other route 410.
+
+**Lifetime.** The server keeps running after a commit or cancel, so the page can say the
+session ended. It stops on `stop` (the MCP server is stopping, or a new session replaces this
+one) or once no authenticated request has come for `idle_seconds`. An idle timeout of an open
+session ends it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import secrets
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from importlib.resources import files
+from pathlib import Path
+from typing import Literal
+
+import uvicorn
+from pydantic import BaseModel, ConfigDict
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from starlette.responses import Response as StarletteResponse
+from starlette.routing import Route
+
+from ..job import Job
+from .commit import Commit, CommitError, record_commit
+from .knobs import StoppingPoint
+from .package import package_paths, read_manifest
+
+SessionState = Literal["open", "committed", "cancelled", "ended"]
+
+HOST = "127.0.0.1"
+TOKEN_HEADER = "X-Tuning-Token"
+STATIC_DIR = files(__package__) / "static"
+_STATIC = ("viewer.js", "filter.js")
+_STARTUP_SECONDS = 10.0
+_JOIN_SECONDS = 5.0
+# Bounds how long an open browser connection can hold up `stop`.
+_GRACEFUL_SECONDS = 2
+_ENDED_PAGE = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Tuning session ended</title></head>
+<body><p>This tuning session has ended. Ask the agent to open a new one to tune again.</p></body>
+</html>
+"""
+_ENDED_TEXT = "This tuning session has ended"
+_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+
+_MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid")
+
+
+class SessionInfo(BaseModel):
+    model_config = _MODEL_CONFIG
+
+    job: str
+    experiment: int
+    stopping_point: StoppingPoint
+    port: int
+    token: str
+    url: str
+    ssh_command: str
+    state: SessionState
+    commit: Commit | None
+    # Why the session ended; None while open.
+    reason: str | None
+
+
+class _Server(uvicorn.Server):
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        # The MCP server owns the process's signals; `stop` shuts this server down.
+        yield
+
+
+Handler = Callable[[Request], Awaitable[StarletteResponse]]
+
+
+class TuningSession:
+    """Built unserved (its `app` alone, as tests use it); `start` builds and serves one."""
+
+    def __init__(
+        self, job_dir: Path, manifest_path: Path, *, ssh_host: str, idle_seconds: float = 7200
+    ) -> None:
+        self._job_dir = job_dir
+        # Read now to refuse a bad directory early; the commit opens the job afresh.
+        self._job_id = Job.open_dir(job_dir, read_only=True).id
+        self._manifest_file, self._arrays_file = package_paths(manifest_path)
+        self._manifest = read_manifest(self._manifest_file)
+        if not self._arrays_file.is_file():
+            raise FileNotFoundError(f"the package's arrays file {self._arrays_file} is missing")
+        self._ssh_host = ssh_host
+        self._idle_seconds = idle_seconds
+        self._token = secrets.token_urlsafe(24)
+        self._port = 0
+        self._changed = threading.Condition(threading.Lock())
+        self._state: SessionState = "open"
+        self._commit: Commit | None = None
+        self._reason: str | None = None
+        self._stopping = False
+        self._last_seen = time.monotonic()
+        self.server: uvicorn.Server | None = None
+        self._threads: tuple[threading.Thread, ...] = ()
+        self.app = Starlette(
+            routes=[
+                Route("/", self._guarded(self._page, when_ended="page")),
+                Route("/static/{name}", self._guarded(self._static)),
+                Route("/manifest", self._guarded(self._manifest_route)),
+                Route("/arrays", self._guarded(self._arrays)),
+                Route(
+                    "/commit", self._guarded(self._commit_route, when_ended=409), methods=["POST"]
+                ),
+                Route("/cancel", self._guarded(self._cancel_route), methods=["POST"]),
+            ]
+        )
+
+    @classmethod
+    def start(
+        cls,
+        job_dir: Path,
+        manifest_path: Path,
+        *,
+        ssh_host: str,
+        idle_seconds: float = 7200,
+    ) -> TuningSession:
+        session = cls(job_dir, manifest_path, ssh_host=ssh_host, idle_seconds=idle_seconds)
+        session._serve()
+        return session
+
+    # --- the agent's side ---------------------------------------------------------------
+
+    def info(self) -> SessionInfo:
+        with self._changed:
+            return self._info()
+
+    def wait(self, timeout: float) -> SessionInfo:
+        """The session once it is no longer open, or as it is after `timeout` seconds."""
+        with self._changed:
+            self._changed.wait_for(lambda: self._state != "open", timeout)
+            return self._info()
+
+    def cancel(self, reason: str) -> SessionInfo:
+        with self._changed:
+            if self._state == "open":
+                self._end("cancelled", reason)
+            return self._info()
+
+    def stop(self, reason: str) -> None:
+        """End the session if open and shut its server down; safe to call again, from any
+        thread."""
+        with self._changed:
+            if self._state == "open":
+                self._end("ended", reason)
+            self._stopping = True
+            self._changed.notify_all()
+        if self.server is not None:
+            self.server.should_exit = True
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(_JOIN_SECONDS)
+
+    # --- serving ------------------------------------------------------------------------
+
+    def _serve(self) -> None:
+        config = uvicorn.Config(
+            self.app,
+            host=HOST,
+            port=0,
+            lifespan="off",
+            access_log=False,
+            # Leaves logging to the MCP server, whose stdout is the protocol channel.
+            log_config=None,
+            log_level="warning",
+            timeout_graceful_shutdown=_GRACEFUL_SECONDS,
+        )
+        server = _Server(config)
+        thread = threading.Thread(target=server.run, name="tuning-session", daemon=True)
+        thread.start()
+        deadline = time.monotonic() + _STARTUP_SECONDS
+        while not server.started:
+            if not thread.is_alive() or time.monotonic() > deadline:
+                server.should_exit = True
+                thread.join(_JOIN_SECONDS)
+                raise RuntimeError("the tuning session's web server did not start")
+            time.sleep(0.01)
+        self._port = server.servers[0].sockets[0].getsockname()[1]
+        self.server = server
+        self._last_seen = time.monotonic()
+        idle = threading.Thread(target=self._watch_idle, name="tuning-session-idle", daemon=True)
+        idle.start()
+        self._threads = (thread, idle)
+
+    def _watch_idle(self) -> None:
+        with self._changed:
+            while not self._stopping:
+                remaining = self._last_seen + self._idle_seconds - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._changed.wait(remaining)
+            if self._stopping:
+                return
+        self.stop(f"idle for {self._idle_seconds:g} seconds with no request from the viewer")
+
+    def _info(self) -> SessionInfo:
+        port = self._port
+        return SessionInfo(
+            job=self._job_id,
+            experiment=self._manifest.experiment,
+            stopping_point=self._manifest.stopping_point,
+            port=port,
+            token=self._token,
+            url=f"http://{HOST}:{port}/?token={self._token}",
+            ssh_command=f"ssh -N -L {port}:{HOST}:{port} {self._ssh_host}",
+            state=self._state,
+            commit=self._commit,
+            reason=self._reason,
+        )
+
+    def _end(self, state: SessionState, reason: str) -> None:
+        self._state = state
+        self._reason = reason
+        self._changed.notify_all()
+
+    def _authorised(self, request: Request) -> bool:
+        given = request.query_params.get("token") or request.headers.get(TOKEN_HEADER) or ""
+        return secrets.compare_digest(given.encode(), self._token.encode())
+
+    def _guarded(self, handler: Handler, *, when_ended: Literal["page", 409, 410] = 410) -> Handler:
+        async def guarded(request: Request) -> StarletteResponse:
+            if not self._authorised(request):
+                response: StarletteResponse = PlainTextResponse(
+                    "this tuning session needs its token", 403
+                )
+            else:
+                self._last_seen = time.monotonic()
+                state = self._state
+                if state == "open":
+                    response = await handler(request)
+                elif when_ended == "page":
+                    response = HTMLResponse(_ENDED_PAGE)
+                elif when_ended == 409:
+                    response = PlainTextResponse(f"this tuning session is {state}", 409)
+                else:
+                    response = PlainTextResponse(_ENDED_TEXT, 410)
+            response.headers.update(_HEADERS)
+            return response
+
+        return guarded
+
+    # --- routes -------------------------------------------------------------------------
+
+    async def _page(self, request: Request) -> StarletteResponse:
+        return HTMLResponse(STATIC_DIR.joinpath("viewer.html").read_text(encoding="utf-8"))
+
+    async def _static(self, request: Request) -> StarletteResponse:
+        name = request.path_params["name"]
+        if name not in _STATIC:
+            return PlainTextResponse("not found", 404)
+        try:
+            body = STATIC_DIR.joinpath(name).read_bytes()
+        except FileNotFoundError:
+            return PlainTextResponse("not found", 404)
+        return StarletteResponse(body, media_type="text/javascript")
+
+    async def _manifest_route(self, request: Request) -> StarletteResponse:
+        return FileResponse(self._manifest_file, media_type="application/json")
+
+    async def _arrays(self, request: Request) -> StarletteResponse:
+        return FileResponse(self._arrays_file, media_type="application/octet-stream")
+
+    async def _cancel_route(self, request: Request) -> StarletteResponse:
+        info = self.cancel("cancelled in the viewer")
+        return JSONResponse({"state": info.state})
+
+    async def _commit_route(self, request: Request) -> StarletteResponse:
+        try:
+            body = await request.json()
+        except ValueError:
+            return PlainTextResponse("the commit must be JSON", 400)
+        try:
+            values, comment = _commit_body(body)
+        except CommitError as err:
+            return PlainTextResponse(str(err), 400)
+        return await run_in_threadpool(self._record, values, comment)
+
+    def _record(self, values: Mapping[str, float], comment: str | None) -> StarletteResponse:
+        with self._changed:
+            if self._state != "open":
+                return PlainTextResponse(f"this tuning session is {self._state}", 409)
+            try:
+                commit = record_commit(Job.open_dir(self._job_dir), self._manifest, values, comment)
+            except CommitError as err:
+                return PlainTextResponse(str(err), 400)
+            self._commit = commit
+            self._end("committed", "committed in the viewer")
+        return JSONResponse(commit.model_dump(mode="json"))
+
+
+def _commit_body(body: object) -> tuple[Mapping[str, float], str | None]:
+    # Checked by hand: a pydantic float field would turn true or "3" into a number that
+    # record_commit then accepts.
+    if not isinstance(body, dict):
+        raise CommitError('the commit must be an object {"values": {...}, "comment": ...}')
+    extra = set(body) - {"values", "comment"}
+    if extra:
+        raise CommitError(f"the commit has extra fields: {', '.join(sorted(extra))}")
+    values = body.get("values")
+    if not isinstance(values, dict):
+        raise CommitError("the commit's values must be an object of knob to value")
+    comment = body.get("comment")
+    if comment is not None and not isinstance(comment, str):
+        raise CommitError("the commit's comment must be text or null")
+    return values, comment

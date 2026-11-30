@@ -829,7 +829,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rich" },
     { name = "scipy" },
+    { name = "starlette" },
     { name = "trimesh" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -861,9 +863,11 @@ requires-dist = [
     { name = "sam2", marker = "extra == 'segment'", specifier = "==1.1.0" },
     { name = "scipy", specifier = ">=1.13" },
     { name = "segment-anything", marker = "extra == 'segment'", specifier = "==1.0" },
+    { name = "starlette", specifier = "==1.10.0" },
     { name = "torch", marker = "extra == 'segment'", specifier = "==2.5.1" },
     { name = "torchvision", marker = "extra == 'segment'", specifier = "==0.20.1" },
     { name = "trimesh", specifier = ">=5" },
+    { name = "uvicorn", specifier = "==0.54.0" },
 ]
 provides-extras = ["segment"]
 
