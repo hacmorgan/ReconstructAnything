@@ -29,10 +29,12 @@ from reconstruct_anything.evaluation.object_frame import (
     accepted_object_frame,
     adjust_geometry,
     adjust_object_frame,
+    and_list,
     converge,
     derive,
     derive_object_frame,
     euler_yxz_degrees,
+    frame_version_from_name,
     meshing_bounds,
     object_frame_sheet,
     point_roles,
@@ -897,3 +899,43 @@ def test_a_frame_document_without_loose_parts_loads() -> None:
     data = _derive(synthetic_scene()).model_dump(mode="json")
     del data["loose_parts"], data["loose_faces"]
     assert FrameGeometry.model_validate(data).loose_parts == ()
+
+
+def test_the_loose_parts_note_lists_three_faces_with_commas() -> None:
+    scene = synthetic_scene()
+    points = _with_fragment(scene, _derive(scene), up_links=2.0, side_links=0.0)
+    frame = _derive_points(scene, points).model_copy(
+        update={"loose_faces": ("front", "back", "top")}
+    )
+    note = next(n for n in frame.notes() if n.kind == "loose_parts")
+    assert "the front, back and top face(s) moved out" in note.text
+
+
+@pytest.mark.parametrize(
+    ("words", "text"),
+    [
+        ((), ""),
+        (("top",), "top"),
+        (("front", "top"), "front and top"),
+        (("front", "back", "top"), "front, back and top"),
+    ],
+)
+def test_words_are_listed_with_a_final_and(words, text) -> None:
+    assert and_list(words) == text
+
+
+@pytest.mark.parametrize(
+    ("name", "version"),
+    [
+        ("object-frame-1", 1),
+        ("object-frame-12", 12),
+        ("object-frame-0", None),
+        ("object-frame-", None),
+        ("object-frame-x", None),
+        ("frame-3", None),
+        ("other-frame-3", None),
+        ("3", None),
+    ],
+)
+def test_a_frame_version_is_read_from_its_name(name, version) -> None:
+    assert frame_version_from_name(name) == version

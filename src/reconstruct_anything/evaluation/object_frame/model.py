@@ -31,6 +31,21 @@ FACES: dict[Face, tuple[int, int]] = {
 REGION_KIND = "object-frame"
 
 
+def and_list(words: Sequence[str]) -> str:
+    """Words in a sentence: "top", "front and top", "front, back and top"."""
+    if len(words) < 2:
+        return "".join(words)
+    return f"{', '.join(words[:-1])} and {words[-1]}"
+
+
+def frame_version_from_name(name: str) -> int | None:
+    """The version in a frame's name (`ObjectFrame.name`), or None when it is not one."""
+    prefix, _, version = name.rpartition("-")
+    if prefix != REGION_KIND or not version.isdecimal() or int(version) < 1:
+        return None
+    return int(version)
+
+
 class ObjectFrameError(ValueError):
     """The reconstruction does not support an Object Frame (and why)."""
 
@@ -343,7 +358,7 @@ class FrameGeometry(BaseModel):
             points = sum(p.points for p in self.loose_parts)
             text = f"took in {len(self.loose_parts)} small fragment(s) ({points} points)"
             if self.loose_faces:
-                faces = " and ".join(self.loose_faces)
+                faces = and_list(self.loose_faces)
                 text += f"; the {faces} face(s) moved out to reach them: a shiny or thin part?"
             notes.append(Note(kind="loose_parts", text=text))
         if self.fills_ring:

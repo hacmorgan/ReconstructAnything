@@ -429,7 +429,6 @@ def derive_object_frame(
         local[candidates],
         labels,
         counts,
-        [object_label, *support_labels],
         _trimmed_bounds(local[own_idx], params.trim_points),
         link,
         params,
@@ -463,12 +462,7 @@ def derive_object_frame(
 
     neighbours = []
     for label in range(len(counts)):
-        if (
-            label == object_label
-            or label in support_labels
-            or label in loose_labels
-            or not sizeable[label]
-        ):
+        if label == object_label or label in support_labels or not sizeable[label]:
             continue
         member_points = points[candidates[labels == label]]
         cluster = _cluster(member_points, axes, params.trim_points)
@@ -602,15 +596,15 @@ def _loose_parts(
     local: np.ndarray,
     labels: np.ndarray,
     counts: np.ndarray,
-    taken: list[int],
     footprint: tuple[np.ndarray, np.ndarray],
     link: float,
     params: FrameParams,
     box: _Box,
 ) -> list[int]:
-    """Labels of the small clusters that belong to the object: too small to be sizeable, with
-    at least `aim_points` points, mostly in its footprint (grown by one link), and within one
-    link of its box. A shiny part may survive in the sparse cloud only as such fragments.
+    """Labels of the small clusters that belong to the object: too small to be sizeable (so
+    never the object or a support), with at least `aim_points` points, mostly in its footprint
+    (grown by one link), and within one link of its box. A shiny part may survive in the
+    sparse cloud only as such fragments.
 
     `local` holds the clustered points in the frame's axes; `footprint` is the object's trimmed
     bounds in them.
@@ -620,8 +614,6 @@ def _loose_parts(
     for label in np.flatnonzero(
         (counts < params.min_cluster_points) & (counts >= params.aim_points)
     ):
-        if label in taken:
-            continue
         mine = local[labels == label]
         inside = np.all((mine[:, :2] >= low[:2] - link) & (mine[:, :2] <= high[:2] + link), axis=1)
         outside = np.maximum(np.maximum(box.low - mine, mine - box.high), 0.0)

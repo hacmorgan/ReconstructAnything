@@ -31,6 +31,8 @@ from .model import (
     ReachFloor,
     SfmIdentity,
     Target,
+    and_list,
+    frame_version_from_name,
 )
 from .sheet import SHEET_VIEW_SET, context_frame, object_frame_sheet, point_roles
 from .store import (
@@ -76,12 +78,14 @@ __all__ = [
     "accepted_object_frame",
     "adjust_geometry",
     "adjust_object_frame",
+    "and_list",
     "check_frame",
     "context_frame",
     "converge",
     "derive_object_frame",
     "euler_yxz_degrees",
     "fit_floor",
+    "frame_version_from_name",
     "meshing_bounds",
     "object_frame_sheet",
     "point_roles",
