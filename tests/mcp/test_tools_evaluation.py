@@ -817,6 +817,23 @@ def test_the_bounding_frame_comes_from_the_run_configuration(
     assert evidence["frame_check"]["proposed_version"] == 3
 
 
+def test_a_configured_frame_of_another_solve_does_not_bound_the_run(
+    client: McpClient, job_id: str, jobs_root: Path, no_fusion
+) -> None:
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+    job = _job(jobs_root, job_id)
+    located = tools_evaluation.locate(job, preview)
+    assert located.sfm is not None
+    assert tools_evaluation.bounding_frame(job, located) is not None
+
+    other = located.sfm.model_copy(update={"sha256": "0" * 64})
+
+    assert tools_evaluation.bounding_frame(job, replace(located, sfm=other)) is None
+    assert tools_evaluation.bounding_frame(job, replace(located, sfm=None)) is None
+
+
 def _openmvs_cloud(monkeypatch, jobs_root: Path, job_id: str, write) -> None:
     """Make every run write `write(frame_or_None, path)` as OpenMVS's dense cloud."""
     from reconstruct_anything.evaluation.outputs import OPENMVS_CLOUD_NODE

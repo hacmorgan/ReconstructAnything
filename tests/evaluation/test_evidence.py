@@ -641,3 +641,19 @@ def test_evidence_without_a_frame_check_loads(job: Job) -> None:
     document = evidence.model_dump(mode="json", exclude={"frame_check"})
 
     assert Evidence.model_validate(document).frame_check is None
+
+
+def test_attaching_evidence_keeps_the_frame_check(job: Job, solve: Solve) -> None:
+    root = propose(job)
+    check = _frame_check()
+    collect_evidence(
+        job, root, metrics=metrics(root), sfm=solve.identity, frame_check=check, reason="r"
+    )
+
+    attach_reprojection(job, root, _reprojection(solve.identity, {"0": 0.1}), reason="r")
+    evidence = attach_image(
+        job, root, sample(job), kind="photo", selection="the nearest photo", reason="r"
+    )
+
+    assert evidence.frame_check == check
+    assert load_evidence(job, evidence.version).frame_check == check
