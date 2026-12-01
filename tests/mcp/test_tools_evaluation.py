@@ -13,7 +13,7 @@ from tuning_manifest import make_manifest
 
 from reconstruct_anything.evaluation.dense_cloud import FusedOutput, FusionError, write_ply
 from reconstruct_anything.evaluation.evidence import latest_evidence
-from reconstruct_anything.evaluation.object_frame import OBJECT_FRAMES
+from reconstruct_anything.evaluation.object_frame import OBJECT_FRAMES, FaceCheck, FrameCheck
 from reconstruct_anything.evaluation.outputs import RunOutputs
 from reconstruct_anything.experiments import ExperimentState, get_experiment
 from reconstruct_anything.experiments._procs import try_gpu_lock, try_run_lock
@@ -705,8 +705,17 @@ def test_a_fresh_bundle_without_the_committed_cloud_says_why(
 # --- the dense-cloud check of the frame -------------------------------------------------------
 
 
-def _fuse_through_top(monkeypatch, jobs_root: Path, job_id: str, version: int = 1) -> None:
-    """Fuse a synthetic cloud that fills the frame's box and runs on 30% above its top face."""
+def _fuse_through_top(
+    monkeypatch,
+    jobs_root: Path,
+    job_id: str,
+    version: int = 1,
+    *,
+    top: float = 1.3,
+    shift: float = 0.0,
+) -> None:
+    """Fuse a synthetic cloud that fills the frame's box and runs on above its top face to
+    `top` half extents, moved `shift` half extents along the frame's x."""
 
     def fuse(run_dir: Path, **_) -> FusedOutput:
         frame = OBJECT_FRAMES.load(_job(jobs_root, job_id), version)
@@ -714,8 +723,10 @@ def _fuse_through_top(monkeypatch, jobs_root: Path, job_id: str, version: int = 
         half = np.array(frame.half_extents)
         local = rng.uniform(-half, half, size=(60_000, 3))
         above = rng.uniform(-half, half, size=(8_000, 3))
-        above[:, 2] = rng.uniform(half[2], 1.3 * half[2], size=len(above))
-        points = np.vstack([local, above]) @ np.array(frame.axes) + np.array(frame.centre)
+        above[:, 2] = rng.uniform(half[2], top * half[2], size=len(above))
+        local = np.vstack([local, above])
+        local[:, 0] += shift * half[0]
+        points = local @ np.array(frame.axes) + np.array(frame.centre)
         path = run_dir / "evaluation" / "fused_dense_cloud-test.ply"
         path.parent.mkdir(parents=True, exist_ok=True)
         write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
@@ -743,6 +754,9 @@ def test_collecting_a_dense_run_proposes_a_grown_frame(
     assert (check["frame_version"], check["proposed_version"]) == (1, 2)
     assert check["cloud"] == "fused_dense_cloud:meshroom"
     assert [f["face"] for f in check["faces"]] == ["top"]
+    assert check["faces"][0]["capped"] is False
+    assert check["points_checked"] == check["region_points"] > 0
+    assert check["sampled_stride"] == 1
     assert all(v > 0 for v in (check["faces"][0]["fraction"], check["faces"][0]["move"]))
     note = next(n for n in evidence["notes"] if "runs out through" in n)
     assert "the top face of object frame 1: proposed object frame 2, which moves top out by" in note
@@ -772,6 +786,134 @@ def test_collecting_again_reuses_the_proposal(
 
     listed = client.ok("list_object_frames", job_id=job_id)
     assert [f["version"] for f in listed["object_frames"]] == [1, 2]
+
+
+def test_a_proposal_already_accepted_says_to_run_again(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+    client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+    client.ok("accept_object_frame", job_id=job_id, version=2, reason="r")
+
+    evidence = client.ok(
+        "get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1, refresh=True
+    )
+
+    assert evidence["frame_check"]["proposed_version"] == 2
+    note = next(n for n in evidence["notes"] if "runs out through" in n)
+    assert ": object frame 2, which moves top out by" in note
+    assert note.endswith("is already accepted; re-run Meshing")
+    assert "accept it" not in note
+
+
+def test_a_cloud_past_the_checked_region_says_the_face_may_move_further(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id, top=4.0)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    (top,) = evidence["frame_check"]["faces"]
+    assert top["face"] == "top" and top["capped"] is True
+    note = next(n for n in evidence["notes"] if "runs out through" in n)
+    assert "which moves top out by at least " in note
+
+
+def test_a_cloud_away_from_the_frame_is_named_in_the_notes(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id, shift=20.0)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    check = evidence["frame_check"]
+    assert (check["region_points"], check["faces"]) == (0, [])
+    assert check["points_checked"] > 0
+    assert (
+        "frame check: only 0 cloud points fall near object frame 1; the cloud and the frame "
+        "may not match"
+    ) in evidence["notes"]
+
+
+@pytest.mark.parametrize(
+    ("version", "reason"),
+    [
+        (7, "no frame check: the bounding object frame cannot be read: no recorded object frame 7"),
+        (
+            None,
+            "no frame check: the bounding object frame cannot be read: the run was bounded by "
+            "'object-frame-1', which is not a frame's name",
+        ),
+    ],
+)
+def test_a_bounding_frame_that_cannot_be_loaded_still_collects_evidence(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch, version, reason
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+    monkeypatch.setattr(tools_evaluation, "frame_version_from_name", lambda name: version)
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    assert evidence["evidence"] == 1
+    assert evidence["frame_check"] is None
+    assert any(n.startswith(reason) for n in evidence["notes"])
+
+
+def test_a_missing_dense_cloud_still_collects_evidence(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+
+    def gone(path: Path):
+        raise FileNotFoundError(2, "No such file or directory", str(path))
+
+    monkeypatch.setattr(tools_evaluation, "read_ply_points", gone)
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    assert evidence["evidence"] == 1
+    assert evidence["frame_check"] is None
+    assert any(
+        n.startswith("no frame check: the dense cloud cannot be read: [Errno 2]")
+        for n in evidence["notes"]
+    )
+
+
+def test_the_frame_check_note_lists_three_faces_with_commas() -> None:
+    def face(name: str, flagged: bool) -> FaceCheck:
+        moved = 0.1 if flagged else None
+        return FaceCheck(face=name, beyond=0, inner=0, share=0.0, fraction=moved, move=moved)
+
+    faces = [("front", True), ("back", True), ("left", False), ("right", False), ("top", True)]
+    check = FrameCheck(
+        frame_version=1,
+        cloud="dense_cloud:openmvs",
+        points_checked=0,
+        share_threshold=0.02,
+        min_points=50,
+        inner_band=0.1,
+        faces=tuple(face(n, f) for n, f in faces),
+        proposed_version=2,
+    )
+
+    note = tools_evaluation._frame_check_note(check, openmvs=True, accepted=False)
+
+    assert note.startswith("the dense cloud runs out through the front, back and top faces of")
 
 
 def test_no_check_without_a_frame_of_the_solve(
