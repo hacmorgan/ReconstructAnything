@@ -9,6 +9,7 @@ Frame axes follow the view framing (`views.OrientedBox`): `x` out of the front f
 the floor normal, `y = z × x`. Faces are named as seen from the front: right is `+y`.
 """
 
+from .dense_check import FaceCheck, FrameCheck, check_frame
 from .derive import adjust_geometry, converge, derive_object_frame, fit_floor, voxel_components
 from .meshing import euler_yxz_degrees, meshing_bounds, rotation_from_euler_yxz
 from .model import (
@@ -55,7 +56,9 @@ __all__ = [
     "Cluster",
     "Convergence",
     "FaceAdjustment",
+    "FaceCheck",
     "FloorPlane",
+    "FrameCheck",
     "FrameGeometry",
     "FrameParams",
     "IncludeNeighbour",
@@ -72,6 +75,7 @@ __all__ = [
     "accepted_object_frame",
     "adjust_geometry",
     "adjust_object_frame",
+    "check_frame",
     "context_frame",
     "converge",
     "derive_object_frame",
