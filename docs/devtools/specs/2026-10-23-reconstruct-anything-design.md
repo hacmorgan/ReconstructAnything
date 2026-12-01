@@ -164,6 +164,12 @@ Projecting the box into every photo yields coarse region-of-interest masks for f
 reconstruction has no points on a part (e.g. the legs), the box visibly stops short of the floor;
 the Object Frame reports this, which is a direct cue for capture advice.
 
+A shiny part may survive in the sparse cloud only as small fragments, each too small to count as
+a cluster. A fragment of at least a few points that lies mostly in the object's footprint and
+within one link of the padded box is a loose part. It joins the object's own points, so it can
+move any face of the box (a top face included), and the Object Frame reports it with the faces
+it moved.
+
 *Assumption: static object, moving camera.* Turntable captures are out of scope.
 
 ### 3.6 Storage

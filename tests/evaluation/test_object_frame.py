@@ -752,3 +752,99 @@ def test_an_accepted_frame_steers_a_re_derivation_only_from_the_same_sfm(job: Jo
     assert np.array(other.axes[0]) @ np.array(flipped.axes[0]) < -0.99
     assert (same.sfm, other.sfm) == (SFM, OTHER_SFM)
     assert adjust_object_frame(job, other.version, [ReachFloor()], reason="r").sfm == OTHER_SFM
+
+
+def _with_fragment(
+    scene: SyntheticScene,
+    frame: FrameGeometry,
+    *,
+    up_links: float,
+    side_links: float,
+    points: int = 20,
+    z: float | None = None,
+) -> np.ndarray:
+    """The scene's points plus a small cube fragment, 0.5 link across.
+
+    It sits `up_links` above the frame's own top (or at frame height `z`), `side_links` along
+    frame y from the object's centre.
+    """
+    link = frame.params.link * frame.convergence.ring_radius
+    height = frame.object.high[2] + up_links * link if z is None else z
+    axes = np.array(frame.axes)
+    centre = axes @ np.array(frame.object.centre)
+    centre[2] = height
+    centre[1] += side_links * link
+    local = centre + np.random.default_rng(1).uniform(-0.25 * link, 0.25 * link, (points, 3))
+    return np.vstack([scene.points, local @ axes])
+
+
+def _derive_points(scene: SyntheticScene, points: np.ndarray) -> FrameGeometry:
+    return derive_object_frame(points, CameraRays.from_cameras(scene.cameras))
+
+
+def test_a_fragment_above_the_object_in_its_footprint_is_taken_in() -> None:
+    scene = synthetic_scene()
+    base = _derive(scene)
+    link = base.params.link * base.convergence.ring_radius
+    top = base.box_top_above_floor
+    points = _with_fragment(scene, base, up_links=2.0, side_links=0.0)
+
+    frame = _derive_points(scene, points)
+
+    assert len(frame.loose_parts) == 1 and frame.loose_parts[0].points == 20
+    assert frame.box_top_above_floor > top + link
+    assert frame.loose_faces == ("top",)
+    note = next(n for n in frame.notes() if n.kind == "loose_parts")
+    assert "1 small fragment(s) (20 points)" in note.text and "top face" in note.text
+    assert not note.warn
+    assert not frame.neighbours
+
+
+def test_a_fragment_outside_the_footprint_is_not_taken_in() -> None:
+    scene = synthetic_scene()
+    base = _derive(scene)
+    link = base.params.link * base.convergence.ring_radius
+    reach = (base.object.high[1] - (np.array(base.axes) @ base.object.centre)[1]) / link + 3
+    points = _with_fragment(scene, base, up_links=1.0, side_links=reach)
+
+    frame = _derive_points(scene, points)
+
+    assert frame.loose_parts == () and frame.loose_faces == ()
+    assert "loose_parts" not in _kinds(frame)
+    assert np.allclose(frame.centre, base.centre) and np.allclose(
+        frame.half_extents, base.half_extents
+    )
+
+
+def test_a_fragment_far_above_the_box_is_not_taken_in() -> None:
+    scene = synthetic_scene()
+    base = _derive(scene)
+    points = _with_fragment(scene, base, up_links=8.0, side_links=0.0)
+
+    frame = _derive_points(scene, points)
+
+    assert frame.loose_parts == ()
+    assert np.allclose(frame.centre, base.centre)
+    assert np.allclose(frame.half_extents, base.half_extents)
+
+
+def test_fragments_inside_the_box_join_without_moving_a_face() -> None:
+    scene = synthetic_scene()
+    base = _derive(scene)
+    mid = base.floor.level + 0.5 * scene.leg_length * scene.scale
+    points = _with_fragment(scene, base, up_links=0.0, side_links=0.0, z=mid)
+
+    frame = _derive_points(scene, points)
+
+    assert len(frame.loose_parts) == 1
+    assert frame.loose_faces == ()
+    note = next(n for n in frame.notes() if n.kind == "loose_parts")
+    assert "moved out" not in note.text
+    assert np.allclose(frame.centre, base.centre)
+    assert np.allclose(frame.half_extents, base.half_extents)
+
+
+def test_a_frame_document_without_loose_parts_loads() -> None:
+    data = _derive(synthetic_scene()).model_dump(mode="json")
+    del data["loose_parts"], data["loose_faces"]
+    assert FrameGeometry.model_validate(data).loose_parts == ()

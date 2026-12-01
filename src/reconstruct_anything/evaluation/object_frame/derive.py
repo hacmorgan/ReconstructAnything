@@ -20,7 +20,9 @@ arbitrary, so every threshold is a share of the camera ring radius.
    and join it, lowering its bottom only: its other faces come from its own points. Other
    sizeable clusters are neighbours, reported with their distance from the box, for the agent
    to take in (a second instrument) or leave out; one inside the box is under the object's
-   overhang.
+   overhang. A cluster too small to be sizeable (`aim_points` points or more), mostly in the
+   object's footprint and within one link of its box, is a loose part: a fragment of the object
+   (a shiny part's top). It joins the object's own points, so it can move any face.
 4. **Near-floor parts** (casters, feet): points just below the band, inside the footprint, are
    re-admitted when they link to the object; like supports, they only lower its bottom.
 5. **Box**: up is the floor normal; yaw from the footprint's minimum-area rectangle, `x` along
@@ -34,6 +36,7 @@ supported plane; the inlier refit makes such planes agree closely, but not bit f
 
 import math
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import numpy as np
 
@@ -46,6 +49,7 @@ from .model import (
     CameraRays,
     Cluster,
     Convergence,
+    Face,
     FaceAdjustment,
     FloorPlane,
     FrameGeometry,
@@ -418,21 +422,39 @@ def derive_object_frame(
         points, heights, in_ring, candidates[joined], axes, floor, params, link
     )
 
-    # Supports and near-floor parts may only lower the bottom: a shelf sticking out of the
-    # legs must not move the object's faces.
-    own = _cluster(points[candidates[labels == object_label]], axes, params.trim_points)
-    everything = _cluster(points[members], axes, params.trim_points)
-    low, high = np.array(own.low), np.array(own.high)
-    low[2] = min(low[2], everything.low[2])
-    obj = Cluster(
-        points=everything.points, centre=everything.centre, low=as_vec3(low), high=as_vec3(high)
+    own_idx = candidates[labels == object_label]
+    provisional = _fit_box(points, own_idx, members, axes, floor, params)
+    local = points @ axes.T
+    loose_labels = _loose_parts(
+        local[candidates],
+        labels,
+        counts,
+        [object_label, *support_labels],
+        _trimmed_bounds(local[own_idx], params.trim_points),
+        link,
+        params,
+        provisional,
     )
-    points_gap = max(0.0, float(low[2] - floor.level))
-    height = high[2] - min(low[2], floor.level)
-    reaches = points_gap <= max(2 * floor.band, params.reach_share * height)
-    pad = params.padding * (high - low)
-    low, high = low - pad, high + pad
-    low[2] = floor.level - floor.band if reaches else low[2]
+    loose_parts = tuple(
+        _cluster(points[candidates[labels == s]], axes, params.trim_points) for s in loose_labels
+    )
+    box = provisional
+    loose_faces: tuple[Face, ...] = ()
+    if loose_labels:
+        loose_idx = candidates[np.isin(labels, loose_labels)]
+        members = np.union1d(members, loose_idx)
+        box = _fit_box(points, np.union1d(own_idx, loose_idx), members, axes, floor, params)
+        loose_faces = tuple(
+            face
+            for face, (axis, side) in FACES.items()
+            if (
+                box.high[axis] > provisional.high[axis] + 1e-9
+                if side > 0
+                else box.low[axis] < provisional.low[axis] - 1e-9
+            )
+        )
+    obj, low, high = box.obj, box.low, box.high
+    points_gap, reaches = box.points_gap, box.reaches
     half = as_vec3((high - low) / 2)
     box_centre = ((low + high) / 2) @ axes
 
@@ -441,7 +463,12 @@ def derive_object_frame(
 
     neighbours = []
     for label in range(len(counts)):
-        if label == object_label or label in support_labels or not sizeable[label]:
+        if (
+            label == object_label
+            or label in support_labels
+            or label in loose_labels
+            or not sizeable[label]
+        ):
             continue
         member_points = points[candidates[labels == label]]
         cluster = _cluster(member_points, axes, params.trim_points)
@@ -457,12 +484,51 @@ def derive_object_frame(
         floor=floor,
         object=obj,
         supports=supports,
+        loose_parts=loose_parts,
+        loose_faces=loose_faces,
         neighbours=tuple(neighbours),
         points_floor_gap=points_gap,
         points_reach_floor=bool(reaches),
         fills_ring=fills_ring,
         params=params,
     )
+
+
+class _Box(NamedTuple):
+    obj: Cluster
+    low: np.ndarray
+    high: np.ndarray
+    points_gap: float
+    reaches: bool
+
+
+def _fit_box(
+    points: np.ndarray,
+    own: np.ndarray,
+    members: np.ndarray,
+    axes: np.ndarray,
+    floor: FloorPlane,
+    params: FrameParams,
+) -> _Box:
+    """The padded box, in the frame's axes, from the object's own points `own` (indices).
+
+    Supports and near-floor parts (the rest of `members`) may only lower the bottom: a shelf
+    sticking out of the legs must not move the object's faces.
+    """
+    mine = _cluster(points[own], axes, params.trim_points)
+    everything = _cluster(points[members], axes, params.trim_points)
+    low, high = np.array(mine.low), np.array(mine.high)
+    low[2] = min(low[2], everything.low[2])
+    obj = Cluster(
+        points=everything.points, centre=everything.centre, low=as_vec3(low), high=as_vec3(high)
+    )
+    points_gap = max(0.0, float(low[2] - floor.level))
+    height = high[2] - min(low[2], floor.level)
+    reaches = points_gap <= max(2 * floor.band, params.reach_share * height)
+    pad = params.padding * (high - low)
+    low, high = low - pad, high + pad
+    low[2] = floor.level - floor.band if reaches else low[2]
+    return _Box(obj, low, high, points_gap, bool(reaches))
 
 
 def _aim_votes(
@@ -530,6 +596,39 @@ def _supports(
         if under.mean() >= params.support_share and top[2] <= mass_bottom + link:
             supports.append(int(label))
     return supports
+
+
+def _loose_parts(
+    local: np.ndarray,
+    labels: np.ndarray,
+    counts: np.ndarray,
+    taken: list[int],
+    footprint: tuple[np.ndarray, np.ndarray],
+    link: float,
+    params: FrameParams,
+    box: _Box,
+) -> list[int]:
+    """Labels of the small clusters that belong to the object: too small to be sizeable, with
+    at least `aim_points` points, mostly in its footprint (grown by one link), and within one
+    link of its box. A shiny part may survive in the sparse cloud only as such fragments.
+
+    `local` holds the clustered points in the frame's axes; `footprint` is the object's trimmed
+    bounds in them.
+    """
+    low, high = footprint
+    loose = []
+    for label in np.flatnonzero(
+        (counts < params.min_cluster_points) & (counts >= params.aim_points)
+    ):
+        if label in taken:
+            continue
+        mine = local[labels == label]
+        inside = np.all((mine[:, :2] >= low[:2] - link) & (mine[:, :2] <= high[:2] + link), axis=1)
+        outside = np.maximum(np.maximum(box.low - mine, mine - box.high), 0.0)
+        near = float(np.linalg.norm(outside, axis=1).min()) <= link
+        if inside.mean() >= params.support_share and near:
+            loose.append(int(label))
+    return loose
 
 
 def _floor_axes(

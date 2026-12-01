@@ -162,7 +162,13 @@ class Neighbour(Cluster):
 NEIGHBOUR_SAMPLE = 128
 
 NoteKind = Literal[
-    "stops_short", "box_above_floor", "supports", "fills_ring", "neighbour", "overhang"
+    "stops_short",
+    "box_above_floor",
+    "supports",
+    "loose_parts",
+    "fills_ring",
+    "neighbour",
+    "overhang",
 ]
 
 
@@ -250,6 +256,10 @@ class FrameGeometry(BaseModel):
     object: Cluster
     # Clusters under the object taken into it (legs, a stand), in its axes.
     supports: tuple[Cluster, ...] = ()
+    # Small clusters in the object's footprint, touching its box, taken into it (a shiny part's
+    # fragments), in its axes; and the faces they moved.
+    loose_parts: tuple[Cluster, ...] = ()
+    loose_faces: tuple[Face, ...] = ()
     neighbours: tuple[Neighbour, ...]
     # Height of the object's lowest points above the floor, model units: the sparse evidence
     # for whether the object stands on it, unchanged by adjustments.
@@ -329,6 +339,13 @@ class FrameGeometry(BaseModel):
                     "legs, a stand?) were taken into it",
                 )
             )
+        if self.loose_parts:
+            points = sum(p.points for p in self.loose_parts)
+            text = f"took in {len(self.loose_parts)} small fragment(s) ({points} points)"
+            if self.loose_faces:
+                faces = " and ".join(self.loose_faces)
+                text += f"; the {faces} face(s) moved out to reach them: a shiny or thin part?"
+            notes.append(Note(kind="loose_parts", text=text))
         if self.fills_ring:
             notes.append(
                 Note(
