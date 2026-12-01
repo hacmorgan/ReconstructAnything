@@ -815,3 +815,68 @@ def test_the_bounding_frame_comes_from_the_run_configuration(
     assert evidence["measured_against"]["object_frame"] == 2
     assert evidence["frame_check"]["frame_version"] == 1
     assert evidence["frame_check"]["proposed_version"] == 3
+
+
+def _openmvs_cloud(monkeypatch, jobs_root: Path, job_id: str, write) -> None:
+    """Make every run write `write(frame_or_None, path)` as OpenMVS's dense cloud."""
+    from reconstruct_anything.evaluation.outputs import OPENMVS_CLOUD_NODE
+
+    original = FakeRunner._write_outputs
+
+    def write_outputs(self, folders):
+        original(self, folders)
+        if OPENMVS_CLOUD_NODE in folders:
+            write(folders[OPENMVS_CLOUD_NODE] / "scene_dense.ply")
+
+    monkeypatch.setattr(FakeRunner, "_write_outputs", write_outputs)
+
+
+def _cloud_through_top(frame, path: Path) -> None:
+    rng = np.random.default_rng(1)
+    half = np.array(frame.half_extents)
+    local = rng.uniform(-half, half, size=(60_000, 3))
+    above = rng.uniform(-half, half, size=(8_000, 3))
+    above[:, 2] = rng.uniform(half[2], 1.3 * half[2], size=len(above))
+    points = np.vstack([local, above]) @ np.array(frame.axes) + np.array(frame.centre)
+    write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
+
+
+def test_an_openmvs_dense_cloud_is_checked_and_the_note_says_to_cut_again(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _openmvs_cloud(
+        monkeypatch,
+        jobs_root,
+        job_id,
+        lambda path: _cloud_through_top(OBJECT_FRAMES.load(_job(jobs_root, job_id), 1), path),
+    )
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    dense = _ran(
+        client, job_id, stage="S3", parent=sparse, dense_engine="openmvs", override_reason="test"
+    )
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=dense, reason="r", tier=1)
+
+    assert evidence["frame_check"]["cloud"] == "dense_cloud:openmvs"
+    assert evidence["frame_check"]["proposed_version"] == 2
+    note = next(n for n in evidence["notes"] if "runs out through" in n)
+    assert note.endswith(
+        "accept it (accept_object_frame) or adjust it, then cut the deliverables again"
+    )
+
+
+def test_an_unreadable_dense_cloud_still_collects_evidence(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _openmvs_cloud(monkeypatch, jobs_root, job_id, lambda path: path.write_text("not a ply"))
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    dense = _ran(
+        client, job_id, stage="S3", parent=sparse, dense_engine="openmvs", override_reason="test"
+    )
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=dense, reason="r", tier=1)
+
+    assert evidence["frame_check"] is None
+    assert any(n.startswith("no frame check:") for n in evidence["notes"])

@@ -30,7 +30,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from ..alicevision import Mesh, PointCloud, read_ply_points, read_sfm_json
+from ..alicevision import Mesh, OutputFormatError, PointCloud, read_ply_points, read_sfm_json
 from ..capture.sampling import DEFAULT_MAX_SIDE
 from ..capture.segmenter import live_engine_jobs
 from ..evaluation.dense_cloud import (
@@ -513,13 +513,16 @@ def register(server: MCPServer, services: Services) -> None:
         frame_check: FrameCheck | None = None
         if cloud is not None and bounding is not None:
             path, key = cloud
-            frame_check = check_frame(
-                bounding,
-                read_ply_points(path).points,
-                cloud=key,
-                frame_version=bounding.version,
-            )
-            if frame_check.grown:
+            try:
+                frame_check = check_frame(
+                    bounding,
+                    read_ply_points(path).points,
+                    cloud=key,
+                    frame_version=bounding.version,
+                )
+            except OutputFormatError as err:
+                notes.append(f"no frame check: the dense cloud cannot be read: {err}")
+            if frame_check is not None and frame_check.grown:
                 proposed = propose_grown_frame(
                     job,
                     bounding,
