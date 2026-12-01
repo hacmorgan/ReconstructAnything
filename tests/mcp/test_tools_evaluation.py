@@ -13,6 +13,7 @@ from tuning_manifest import make_manifest
 
 from reconstruct_anything.evaluation.dense_cloud import FusedOutput, FusionError, write_ply
 from reconstruct_anything.evaluation.evidence import latest_evidence
+from reconstruct_anything.evaluation.object_frame import OBJECT_FRAMES
 from reconstruct_anything.evaluation.outputs import RunOutputs
 from reconstruct_anything.experiments import ExperimentState, get_experiment
 from reconstruct_anything.experiments._procs import try_gpu_lock, try_run_lock
@@ -699,3 +700,118 @@ def test_a_fresh_bundle_without_the_committed_cloud_says_why(
         "no fused dense cloud: the committed max_sim cloud could not be made: DepthMap_1 is "
         "ERROR (test)" in evidence["notes"]
     )
+
+
+# --- the dense-cloud check of the frame -------------------------------------------------------
+
+
+def _fuse_through_top(monkeypatch, jobs_root: Path, job_id: str, version: int = 1) -> None:
+    """Fuse a synthetic cloud that fills the frame's box and runs on 30% above its top face."""
+
+    def fuse(run_dir: Path, **_) -> FusedOutput:
+        frame = OBJECT_FRAMES.load(_job(jobs_root, job_id), version)
+        rng = np.random.default_rng(1)
+        half = np.array(frame.half_extents)
+        local = rng.uniform(-half, half, size=(60_000, 3))
+        above = rng.uniform(-half, half, size=(8_000, 3))
+        above[:, 2] = rng.uniform(half[2], 1.3 * half[2], size=len(above))
+        points = np.vstack([local, above]) @ np.array(frame.axes) + np.array(frame.centre)
+        path = run_dir / "evaluation" / "fused_dense_cloud-test.ply"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_ply(path, points, np.full((len(points), 3), 180, np.uint8))
+        return FusedOutput(path, len(points), 0.01, 3, reused=False)
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+
+
+def _bounded_preview(client: McpClient, job_id: str, sparse: int, frame: int | None) -> int:
+    options = {} if frame is None else {"object_frame": frame}
+    return _ran(client, job_id, stage="S2", parent=sparse, **options)
+
+
+def test_collecting_a_dense_run_proposes_a_grown_frame(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    check = evidence["frame_check"]
+    assert (check["frame_version"], check["proposed_version"]) == (1, 2)
+    assert check["cloud"] == "fused_dense_cloud:meshroom"
+    assert [f["face"] for f in check["faces"]] == ["top"]
+    assert all(v > 0 for v in (check["faces"][0]["fraction"], check["faces"][0]["move"]))
+    note = next(n for n in evidence["notes"] if "runs out through" in n)
+    assert "the top face of object frame 1: proposed object frame 2, which moves top out by" in note
+    assert note.endswith("accept it (accept_object_frame) or adjust it, then re-run Meshing")
+    listed = client.ok("list_object_frames", job_id=job_id)
+    assert [(f["version"], f["accepted"]) for f in listed["object_frames"]] == [
+        (1, True),
+        (2, False),
+    ]
+    stored = latest_evidence(_job(jobs_root, job_id), preview)
+    assert stored is not None and stored.frame_check is not None
+    assert stored.frame_check.proposed_version == 2
+
+
+def test_collecting_again_reuses_the_proposal(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+
+    for _ in range(2):
+        client.ok(
+            "get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1, refresh=True
+        )
+
+    listed = client.ok("list_object_frames", job_id=job_id)
+    assert [f["version"] for f in listed["object_frames"]] == [1, 2]
+
+
+def test_no_check_without_a_frame_of_the_solve(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch, fake_scene
+) -> None:
+    def fuse(run_dir: Path, **_) -> FusedOutput:
+        path = run_dir / "evaluation" / "fused_dense_cloud-test.ply"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_ply(path, fake_scene.points, np.full((len(fake_scene.points), 3), 180, np.uint8))
+        return FusedOutput(path, len(fake_scene.points), 0.01, 3, reused=False)
+
+    monkeypatch.setattr(tools_evaluation, "fuse_run", fuse)
+    sparse = _ran(client, job_id)
+    preview = _bounded_preview(client, job_id, sparse, None)
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    assert evidence["frame_check"] is None
+    assert not any("runs out through" in n for n in evidence["notes"])
+    assert client.ok("list_object_frames", job_id=job_id)["object_frames"] == []
+
+
+def test_the_bounding_frame_comes_from_the_run_configuration(
+    client: McpClient, job_id: str, jobs_root: Path, monkeypatch
+) -> None:
+    _fuse_through_top(monkeypatch, jobs_root, job_id)
+    sparse = _ran(client, job_id)
+    _accepted_frame(client, job_id, sparse)
+    preview = _bounded_preview(client, job_id, sparse, 1)
+    client.ok(
+        "adjust_object_frame",
+        job_id=job_id,
+        version=1,
+        adjustments=[{"kind": "face", "face": "top", "fraction": 0.5}],
+        reason="a taller box",
+    )
+    client.ok("accept_object_frame", job_id=job_id, version=2, reason="r")
+
+    evidence = client.ok("get_evidence", job_id=job_id, experiment=preview, reason="r", tier=1)
+
+    assert evidence["measured_against"]["object_frame"] == 2
+    assert evidence["frame_check"]["frame_version"] == 1
+    assert evidence["frame_check"]["proposed_version"] == 3

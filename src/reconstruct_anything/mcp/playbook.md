@@ -54,6 +54,11 @@ is live a default sheet is not rendered (unless `gpu_while_running`): you get ti
 note, and can ask for the sheet once the run ends. Each image costs one from the job's image
 budget.
 
+A dense run's evidence checks the cloud against the frame that bounded it. When the cloud runs
+out through a face, the server proposes a grown frame (never accepted) and says so in the notes:
+look at it (`list_object_frames`), accept or adjust it, then re-run Meshing (OpenMVS: cut the
+deliverables again).
+
 ## Budgets
 
 - **Hard limits** (iterations, wall clock, GPU hours) are enforced by the server: a start whose

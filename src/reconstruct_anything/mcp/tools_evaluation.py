@@ -69,6 +69,7 @@ from ..evaluation.object_frame import (
     OBJECT_FRAMES,
     Adjustment,
     CameraRays,
+    FrameCheck,
     FrameParams,
     ObjectFrame,
     SfmIdentity,
@@ -76,7 +77,9 @@ from ..evaluation.object_frame import (
     accepted_frame_for,
     accepted_object_frame,
     adjust_object_frame,
+    check_frame,
     object_frame_sheet,
+    propose_grown_frame,
     propose_object_frame,
 )
 from ..evaluation.outputs import RunOutputs, locate_outputs, read_run_mesh, run_folders
@@ -186,6 +189,17 @@ def frame_of(job: Job, located: Located, version: int | None) -> ObjectFrame | N
     return frame
 
 
+def bounding_frame(job: Job, located: Located) -> ObjectFrame | None:
+    """The frame that bounded the run's Meshing, when it had one, else the accepted frame
+    (deliverables are cut to it); None when the frame is not of the run's solve."""
+    bounds = located.experiment.record.configuration.object_frame
+    if bounds is None:
+        return frame_of(job, located, None)
+    version = int(bounds.frame.rsplit("-", 1)[1])
+    frame = OBJECT_FRAMES.load(job, version)
+    return frame if located.sfm is not None and frame.sfm == located.sfm else None
+
+
 # --- summaries ------------------------------------------------------------------------------
 
 
@@ -252,6 +266,39 @@ def _reprojection_line(record: ReprojectionRecord) -> dict[str, Any]:
     return {"id": record.id, "source": record.source, **_scores(record.report)}
 
 
+def _frame_check_summary(check: FrameCheck | None) -> dict[str, Any] | None:
+    if check is None:
+        return None
+    return {
+        "frame_version": check.frame_version,
+        "cloud": check.cloud,
+        "proposed_version": check.proposed_version,
+        "faces": [
+            {
+                "face": f.face,
+                "beyond": f.beyond,
+                "share": round(f.share, 4),
+                "fraction": round(f.fraction, 4),
+                "move": round(f.move, 4),
+            }
+            for f in check.faces
+            if f.fraction is not None and f.move is not None
+        ],
+    }
+
+
+def _frame_check_note(check: FrameCheck, *, openmvs: bool) -> str:
+    flagged = [f for f in check.faces if f.fraction is not None and f.move is not None]
+    names = " and ".join(f.face for f in flagged)
+    moves = ", ".join(f"{f.face} out by {f.move:.4f} ({f.fraction:.0%})" for f in flagged)
+    then = "then cut the deliverables again" if openmvs else "then re-run Meshing"
+    return (
+        f"the dense cloud runs out through the {names} {'face' if len(flagged) == 1 else 'faces'} "
+        f"of object frame {check.frame_version}: proposed object frame {check.proposed_version}, "
+        f"which moves {moves}; accept it (accept_object_frame) or adjust it, {then}"
+    )
+
+
 def evidence_summary(job: Job, evidence: Evidence, tier: Tier) -> dict[str, Any]:
     shown = evidence.at_tier(tier)
     metrics = evidence.metrics
@@ -279,6 +326,7 @@ def evidence_summary(job: Job, evidence: Evidence, tier: Tier) -> dict[str, Any]
         "reprojections": [_reprojection_line(r) for r in shown.reprojections],
         "sampling": shown.sampling_note(),
         "reference_problems": list(check_references(job, evidence)),
+        "frame_check": _frame_check_summary(evidence.frame_check),
     }
     if tier >= 2:
         summary["renders"] = [
@@ -451,17 +499,45 @@ def register(server: MCPServer, services: Services) -> None:
         frame = frame_of(job, located, None)
         metrics = evaluate_experiment(job, located.id, region=frame, install=install)
         artefacts = list(artefacts_from_outputs(job, located.outputs))
+        cloud: tuple[Path, str] | None = None
+        if located.outputs.dense_cloud_ply is not None:
+            cloud = (located.outputs.dense_cloud_ply, f"dense_cloud:{located.outputs.engine}")
         if fuse and fusable(located):
             try:
-                artefacts.append(fused_artefact(job, committed_fused_cloud(job, located)))
+                fused = committed_fused_cloud(job, located)
+                artefacts.append(fused_artefact(job, fused))
+                cloud = (fused.path, "fused_dense_cloud:meshroom")
             except FusionError as err:
                 notes.append(f"no fused dense cloud: {_fusion_failure(job, located, err)}")
+        bounding = bounding_frame(job, located)
+        frame_check: FrameCheck | None = None
+        if cloud is not None and bounding is not None:
+            path, key = cloud
+            frame_check = check_frame(
+                bounding,
+                read_ply_points(path).points,
+                cloud=key,
+                frame_version=bounding.version,
+            )
+            if frame_check.grown:
+                proposed = propose_grown_frame(
+                    job,
+                    bounding,
+                    frame_check,
+                    reason=f"dense-cloud check of experiment {located.id}",
+                )
+                assert proposed is not None
+                frame_check = frame_check.model_copy(update={"proposed_version": proposed.version})
+                notes.append(
+                    _frame_check_note(frame_check, openmvs=located.outputs.engine == "openmvs")
+                )
         evidence = collect_evidence(
             job,
             located.id,
             metrics=metrics,
             frame_version=None if frame is None else frame.version,
             sfm=located.sfm,
+            frame_check=frame_check,
             artefacts=artefacts,
             reason=reason,
         )
