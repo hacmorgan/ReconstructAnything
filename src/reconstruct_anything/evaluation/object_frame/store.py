@@ -9,6 +9,7 @@ from ...capture.sampling import SampleResult
 from ...job import DocumentStore, Job
 from ...job.ledger import Actor
 from ...render.renderer import SceneRenderer
+from .dense_check import FrameCheck
 from .derive import adjust_geometry, derive_object_frame
 from .model import (
     MODEL_CONFIG,
@@ -85,6 +86,21 @@ def adjust_object_frame(
         parent=version,
         adjustments=adjustments,
     )
+
+
+def propose_grown_frame(
+    job: Job, base: ObjectFrame, check: FrameCheck, *, reason: str
+) -> ObjectFrame | None:
+    """Record the check's flagged faces as one new version of `base`, or None when none are
+    flagged. A version that already makes these adjustments to `base` is reused, so repeated
+    collections do not pile up versions. It is never accepted."""
+    if not check.grown:
+        return None
+    adjustments = check.adjustments()
+    for frame in OBJECT_FRAMES.list(job).documents:
+        if frame.parent == base.version and frame.adjustments == adjustments:
+            return frame
+    return adjust_object_frame(job, base.version, adjustments, actor="server", reason=reason)
 
 
 def accept_object_frame(

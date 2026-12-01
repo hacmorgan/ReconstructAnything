@@ -30,6 +30,8 @@ from reconstruct_anything.evaluation.evidence import (
 )
 from reconstruct_anything.evaluation.object_frame import (
     FaceAdjustment,
+    FaceCheck,
+    FrameCheck,
     ObjectFrame,
     SfmIdentity,
     adjust_object_frame,
@@ -608,3 +610,34 @@ def test_hashes_are_reused_until_the_file_changes(tmp_path: Path, monkeypatch) -
 
     path.write_bytes(b"v 1 1 1\nv 2 2 2\n")
     assert evidence_module._sha256(path) != first and len(hashed) == 2
+
+
+def _frame_check() -> FrameCheck:
+    return FrameCheck(
+        frame_version=1,
+        cloud="dense",
+        points_checked=1000,
+        share_threshold=0.5,
+        min_points=50,
+        inner_band=0.05,
+        faces=(FaceCheck(face="front", beyond=500, inner=100, share=0.8, fraction=0.2, move=0.5),),
+    )
+
+
+def test_evidence_records_the_frame_check(job: Job) -> None:
+    root = propose(job)
+    check = _frame_check()
+
+    evidence = collect_evidence(job, root, metrics=metrics(root), frame_check=check, reason="r")
+
+    assert evidence.frame_check == check
+    assert load_evidence(job, evidence.version).frame_check == check
+
+
+def test_evidence_without_a_frame_check_loads(job: Job) -> None:
+    root = propose(job)
+    evidence = collect_evidence(job, root, metrics=metrics(root), reason="r")
+
+    document = evidence.model_dump(mode="json", exclude={"frame_check"})
+
+    assert Evidence.model_validate(document).frame_check is None

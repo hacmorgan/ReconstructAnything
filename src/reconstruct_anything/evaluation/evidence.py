@@ -47,7 +47,7 @@ from ..experiments.experiment import (
 from ..job import Actor, DocumentStore, Job, NotRecordedError
 from ..storage.retention import retention
 from .metrics import ExperimentMetrics, MetricDeltas, metric_deltas
-from .object_frame import OBJECT_FRAMES, SfmIdentity, Target
+from .object_frame import OBJECT_FRAMES, FrameCheck, SfmIdentity, Target
 from .outputs import RunOutputs
 from .reprojection import MaskSetRef, Reprojection
 from .views import FrameSource, RenderKind, ViewFrame, ViewSheet, ViewTile
@@ -313,6 +313,7 @@ class Evidence(BaseModel):
     # What the numbers were measured against: the Object Frame and the solve.
     frame_version: PositiveInt | None = None
     sfm: SfmIdentity | None = None
+    frame_check: FrameCheck | None = None
     artefacts: tuple[Artefact, ...] = ()
     renders: tuple[RenderRecord, ...] = ()
     reprojections: tuple[ReprojectionRecord, ...] = ()
@@ -536,6 +537,7 @@ def collect_evidence(
     metrics: ExperimentMetrics | None,
     frame_version: int | None = None,
     sfm: SfmIdentity | None = None,
+    frame_check: FrameCheck | None = None,
     artefacts: Iterable[Artefact] = (),
     actor: Actor = "agent",
     reason: str,
@@ -559,6 +561,7 @@ def collect_evidence(
             metrics=metrics,
             frame_version=frame_version,
             sfm=sfm,
+            frame_check=frame_check,
             artefacts=artefacts,
             renders=previous.renders if previous else (),
             reprojections=previous.reprojections if previous else (),

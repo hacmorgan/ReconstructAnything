@@ -16,6 +16,8 @@ from reconstruct_anything.evaluation.object_frame import (
     OBJECT_FRAMES,
     CameraRays,
     FaceAdjustment,
+    FaceCheck,
+    FrameCheck,
     FrameGeometry,
     FrameParams,
     IncludeNeighbour,
@@ -34,6 +36,7 @@ from reconstruct_anything.evaluation.object_frame import (
     meshing_bounds,
     object_frame_sheet,
     point_roles,
+    propose_grown_frame,
     propose_object_frame,
     record_object_frame,
     rotation_from_euler_yxz,
@@ -337,6 +340,52 @@ def test_adjusting_records_a_new_version_with_its_history(job: Job) -> None:
     assert second.dimensions[0] == pytest.approx(first.dimensions[0] * 1.1)
     assert OBJECT_FRAMES.load(job, 1) == first
     assert OBJECT_FRAMES.latest(job) == second
+
+
+def _check(base: int, *, flagged: bool) -> FrameCheck:
+    faces = tuple(
+        FaceCheck(
+            face=face,
+            beyond=500 if flagged and face == "front" else 0,
+            inner=100,
+            share=0.8 if flagged and face == "front" else 0.0,
+            fraction=0.2 if flagged and face == "front" else None,
+            move=0.5 if flagged and face == "front" else None,
+        )
+        for face in ("front", "back")
+    )
+    return FrameCheck(
+        frame_version=base,
+        cloud="dense",
+        points_checked=1000,
+        share_threshold=0.5,
+        min_points=50,
+        inner_band=0.05,
+        faces=faces,
+    )
+
+
+def test_a_grown_check_records_one_proposed_version(job: Job) -> None:
+    base = _propose(job, synthetic_scene()).frame
+    check = _check(base.version, flagged=True)
+    recorded = len(OBJECT_FRAMES.recorded(job))
+
+    first = propose_grown_frame(job, base, check, reason="loose parts")
+    again = propose_grown_frame(job, base, check, reason="loose parts")
+
+    assert first is not None and again == first
+    assert len(OBJECT_FRAMES.recorded(job)) == recorded + 1
+    assert first.parent == base.version
+    assert first.adjustments == check.adjustments()
+    assert accepted_object_frame(job) is None
+
+
+def test_a_check_with_nothing_flagged_records_nothing(job: Job) -> None:
+    base = _propose(job, synthetic_scene()).frame
+    recorded = OBJECT_FRAMES.recorded(job)
+
+    assert propose_grown_frame(job, base, _check(1, flagged=False), reason="r") is None
+    assert OBJECT_FRAMES.recorded(job) == recorded
 
 
 def test_accepting_a_version(job: Job) -> None:

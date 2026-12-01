@@ -41,6 +41,7 @@ from .store import (
     accepted_frame_for,
     accepted_object_frame,
     adjust_object_frame,
+    propose_grown_frame,
     propose_object_frame,
     record_object_frame,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "meshing_bounds",
     "object_frame_sheet",
     "point_roles",
+    "propose_grown_frame",
     "propose_object_frame",
     "record_object_frame",
     "rotation_from_euler_yxz",
