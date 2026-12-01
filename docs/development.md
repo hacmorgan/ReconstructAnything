@@ -15,19 +15,26 @@ uv run ruff check .
 ## Hosts
 
 - This machine: where code is edited. Unit tests run here.
-- `enzo` (Arch Linux, GPU, photogrammetry engine): a git working copy at
-  `~/src/personal/ReconstructAnything`, pushed to from the `enzo` remote.
+- `diegbro_wifi` (Ubuntu 24.04, RTX PRO 500 Blackwell 6 GiB, the engine host from 2026-12-01):
+  a git working copy at `~/src/personal/ReconstructAnything`, pushed to from the `diegbro`
+  remote. Other sessions share this host: message them before long GPU or CPU runs.
+- `enzo` (Arch Linux, GTX 980 4 GiB, the first engine host): the same layout, from the `enzo`
+  remote.
 
-`scripts/sync-enzo.sh` pushes the current branch (committed state only) to enzo, checks it out
-there and runs `uv sync`.
+Each engine host has Meshroom at `~/opt/meshroom-2025.1.0` and its source tag at
+`~/opt/meshroom-src-2025.1.0` (diegbro's are copies of enzo's), and the OpenMVS image
+`reconstruct-anything/openmvs:2.4.0-cpu` (diegbro's was loaded from enzo's with `docker save`).
+
+`scripts/sync-host.sh <remote>` pushes the current branch (committed state only) to that host,
+checks it out there and runs `uv sync`.
 
 ## Engine tests
 
-Tests marked `engine` or `gpu` are skipped unless `RA_ENGINE_TESTS=1`. Run them on enzo:
+Tests marked `engine` or `gpu` are skipped unless `RA_ENGINE_TESTS=1`. Run them on the engine host:
 
 ```sh
-scripts/sync-enzo.sh
-ssh enzo 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 uv run pytest -q'
+scripts/sync-host.sh diegbro
+ssh diegbro_wifi 'cd ~/src/personal/ReconstructAnything && RA_ENGINE_TESTS=1 ~/.local/bin/uv run pytest -q'
 ```
 
 ## OpenMVS dense engine
@@ -84,7 +91,7 @@ Read-only resources: `recipes://library`, `recipes://{recipe_id}`, `jobs://{job_
 
 ### Live check: approvals in Claude Code on enzo
 
-With the user at enzo's desktop, after syncing (`scripts/sync-enzo.sh`, clean tree, no run using
+With the user at enzo's desktop, after syncing (`scripts/sync-host.sh enzo`, clean tree, no run using
 the checkout). Uses a throwaway jobs root and a folder of a few non-private photos.
 
 1. `ssh enzo`, then `cd ~/src/personal/ReconstructAnything && uv run pytest tests/mcp -q`.

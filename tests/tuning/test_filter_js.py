@@ -86,8 +86,11 @@ def _write_package(
 def _node(tmp_path: Path, script: str, *args: str) -> object:
     runner = tmp_path / "runner.mjs"
     runner.write_text(script)
+    # Node before 22 reads a bare .js file as CommonJS and rejects filter.js's `export`.
+    module = tmp_path / "filter.mjs"
+    module.write_bytes(FILTER_JS.read_bytes())
     done = subprocess.run(
-        ["node", str(runner), FILTER_JS.as_uri(), *args],
+        ["node", str(runner), module.as_uri(), *args],
         capture_output=True,
         text=True,
         check=False,
