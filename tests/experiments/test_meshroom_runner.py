@@ -1061,9 +1061,11 @@ def test_engine_forced_out_of_gpu_memory_is_classified_and_not_retried(
         Stage.S3,
         {
             "DepthMap.downscale": 1,
-            # 2000 x 2000 fits a 6 GiB card (about 4.6 GB); 3000 x 3000 needs about twice that.
-            "DepthMap.tiling.tileBufferWidth": 3000,
-            "DepthMap.tiling.tileBufferHeight": 3000,
+            "DepthMap.tiling.tileBufferWidth": 2000,
+            "DepthMap.tiling.tileBufferHeight": 2000,
+            # At the default sgmScale of 2 these fit a 6 GiB card (about 4.6 GB); SGM at full
+            # resolution needs about four times that.
+            "DepthMap.sgm.sgmScale": 1,
             "DepthMap.sgm.sgmMaxDepths": 5000,
         },
         policy,
