@@ -68,6 +68,8 @@ from reconstruct_anything.storage import StoragePolicy
 
 S = ExperimentState
 PLENTY = 500 * GB
+# Engine tests set floors from the real disk's free space, which can exceed PLENTY.
+BOUNDLESS = 2**60
 GIB = 2**30
 S1_NODES = tuple(n.name for n in NODES.values() if n.phase is Stage.S1)
 
@@ -886,7 +888,7 @@ def queue_engine(
         policy=policy,
         reason="testing",
         override_reason="engine test",
-        free_space=lambda _: PLENTY,
+        free_space=lambda _: BOUNDLESS,
         job_bytes=0,
     )
     return record.id
@@ -1059,8 +1061,9 @@ def test_engine_forced_out_of_gpu_memory_is_classified_and_not_retried(
         Stage.S3,
         {
             "DepthMap.downscale": 1,
-            "DepthMap.tiling.tileBufferWidth": 2000,
-            "DepthMap.tiling.tileBufferHeight": 2000,
+            # 2000 x 2000 fits a 6 GiB card (about 4.6 GB); 3000 x 3000 needs about twice that.
+            "DepthMap.tiling.tileBufferWidth": 3000,
+            "DepthMap.tiling.tileBufferHeight": 3000,
             "DepthMap.sgm.sgmMaxDepths": 5000,
         },
         policy,
